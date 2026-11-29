@@ -18,6 +18,90 @@ export interface CommercePaymentWake {
   readonly wokeAt: number;
 }
 
+/**
+ * Asks `GET /v1/checkout/wakes` for `{ wakes, hasMore, nextCursor }`.
+ * Older Commerce builds decode the list as a bare array and never send this
+ * header, so a request without it keeps that array.
+ */
+export const WAKE_PAGE_HEADER = Object.freeze({ name: "X-Dinkus-Payments-Include", value: "wake-page" });
+
+/** One page of unacknowledged wakes. `nextCursor` is null when `hasMore` is false. */
+export interface WakeListPage {
+  readonly wakes: readonly CommercePaymentWake[];
+  readonly hasMore: boolean;
+  readonly nextCursor: string | null;
+}
+
+interface WakeCursorPosition {
+  readonly eventId: string;
+  readonly wokeAt: number;
+}
+
+const WAKE_CURSOR_MAX_LENGTH = 1024;
+
+function encodeBase64Url(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/u, "");
+}
+
+function decodeBase64Url(value: string): Uint8Array {
+  if (!/^[A-Za-z0-9_-]+$/u.test(value)) throw new WakeError("invalid_wake_cursor");
+  const padded = value + "=".repeat((4 - (value.length % 4)) % 4);
+  let binary: string;
+  try { binary = atob(padded.replaceAll("-", "+").replaceAll("_", "/")); }
+  catch { throw new WakeError("invalid_wake_cursor"); }
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+  return bytes;
+}
+
+function canonicalWakeCursor(bindingRef: string, position: WakeCursorPosition): string {
+  return JSON.stringify({ bindingRef, eventId: position.eventId, v: 1, wokeAt: position.wokeAt });
+}
+
+function isWakeCursorPosition(bindingRef: string, position: WakeCursorPosition): boolean {
+  return bindingRef.length >= 1 && bindingRef.length <= 200 &&
+    /^evt_[A-Za-z0-9]+$/u.test(position.eventId) && position.eventId.length <= 200 &&
+    Number.isSafeInteger(position.wokeAt);
+}
+
+/** Opaque position after `(wokeAt, eventId)` for one binding. Clients pass it back unchanged. */
+export function encodeWakeListCursor(bindingRef: string, position: WakeCursorPosition): string {
+  if (!isWakeCursorPosition(bindingRef, position)) throw new WakeError("invalid_wake_cursor");
+  return encodeBase64Url(new TextEncoder().encode(canonicalWakeCursor(bindingRef, position)));
+}
+
+/** Rejects a cursor that was edited, reordered, or minted for another binding. */
+export function decodeWakeListCursor(cursor: string, bindingRef: string): WakeCursorPosition {
+  if (cursor.length < 1 || cursor.length > WAKE_CURSOR_MAX_LENGTH || bindingRef.length < 1 || bindingRef.length > 200) {
+    throw new WakeError("invalid_wake_cursor");
+  }
+  let text: string;
+  try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(decodeBase64Url(cursor)); }
+  catch (error) {
+    if (error instanceof WakeError) throw error;
+    throw new WakeError("invalid_wake_cursor");
+  }
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); }
+  catch { throw new WakeError("invalid_wake_cursor"); }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new WakeError("invalid_wake_cursor");
+  const record = parsed as Record<string, unknown>;
+  if (Object.keys(record).sort().join() !== "bindingRef,eventId,v,wokeAt") throw new WakeError("invalid_wake_cursor");
+  const eventId = record.eventId;
+  const wokeAt = record.wokeAt;
+  if (record.v !== 1 || record.bindingRef !== bindingRef || typeof eventId !== "string" || typeof wokeAt !== "number") {
+    throw new WakeError("invalid_wake_cursor");
+  }
+  const position = { eventId, wokeAt };
+  if (!isWakeCursorPosition(bindingRef, position) || text !== canonicalWakeCursor(bindingRef, position) ||
+      cursor !== encodeWakeListCursor(bindingRef, position)) {
+    throw new WakeError("invalid_wake_cursor");
+  }
+  return position;
+}
+
 export type ReconciliationResult = true | "reconciled" | false | "pending" | "unknown";
 
 export class WakeError extends Error {}

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { assertWakeContext, consumeWakeBatch, WakeError } from "../src/checkout/wakes.ts";
+import { assertWakeContext, consumeWakeBatch, decodeWakeListCursor, encodeWakeListCursor, WakeError } from "../src/checkout/wakes.ts";
 
 const first = {
   eventId: "evt_one",
@@ -212,4 +212,34 @@ test("pending and failed reconciliation release the store for retries", async ()
     { inspected: 1, acknowledged: 0 },
     { inspected: 1, acknowledged: 1 },
   ]);
+});
+
+function cursorToken(value) {
+  return Buffer.from(JSON.stringify(value), "utf8").toString("base64url");
+}
+
+test("a wake cursor is a stable position on one binding and rejects tampering", () => {
+  const position = { eventId: "evt_boundary", wokeAt: 1_800_000_000_100 };
+  const cursor = encodeWakeListCursor("binding-one", position);
+  assert.equal(cursor, encodeWakeListCursor("binding-one", position));
+  assert.deepEqual(decodeWakeListCursor(cursor, "binding-one"), position);
+  assert.equal(cursor, cursorToken({ bindingRef: "binding-one", eventId: position.eventId, v: 1, wokeAt: position.wokeAt }));
+  const rejected = [
+    "",
+    "not-a-cursor",
+    cursor.slice(0, -1),
+    `${cursor}=`,
+    cursorToken({ eventId: position.eventId, wokeAt: position.wokeAt, v: 1, bindingRef: "binding-one" }),
+    cursorToken({ bindingRef: "binding-one", eventId: position.eventId, v: 1, wokeAt: position.wokeAt, extra: true }),
+    cursorToken({ bindingRef: "binding-two", eventId: position.eventId, v: 1, wokeAt: position.wokeAt }),
+    cursorToken({ bindingRef: "binding-one", eventId: "notice", v: 1, wokeAt: position.wokeAt }),
+    cursorToken({ bindingRef: "binding-one", eventId: position.eventId, v: 2, wokeAt: position.wokeAt }),
+    cursorToken({ bindingRef: "binding-one", eventId: position.eventId, v: 1, wokeAt: 1.5 }),
+    ` ${cursor}`,
+  ];
+  for (const value of rejected) {
+    assert.throws(() => decodeWakeListCursor(value, "binding-one"), /invalid_wake_cursor/, value);
+  }
+  assert.throws(() => decodeWakeListCursor(cursor, "binding-two"), /invalid_wake_cursor/);
+  assert.throws(() => encodeWakeListCursor("binding-one", { eventId: "evt_", wokeAt: 1 }), /invalid_wake_cursor/);
 });

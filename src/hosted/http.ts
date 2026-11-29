@@ -3,7 +3,7 @@ import { AuthorizeNetWebhookError } from "../authorize-net/webhook.js";
 import { CheckoutError, validatePaymentRequest } from "../checkout/sessions.js";
 import { isPlayground, PLAYGROUND_IP_LIMIT, PLAYGROUND_RATE_LIMIT_ERROR } from "../checkout/playground.js";
 import { WebhookError } from "../checkout/webhook.js";
-import { assertCommercePaymentWake, WakeError, type CommercePaymentWake } from "../checkout/wakes.js";
+import { assertCommercePaymentWake, decodeWakeListCursor, WAKE_PAGE_HEADER, WakeError, type CommercePaymentWake, type WakeListPage } from "../checkout/wakes.js";
 import type { PaymentOutcome, PaymentRequest } from "../commerce/checkout-port.js";
 import type { Principal, createConnectionService } from "./connection.js";
 import { BUSINESS_COUNTRY_HEADER, businessCountry } from "../business-country.js";
@@ -30,7 +30,7 @@ export type CheckoutContext = { clientIp?: string; origin?: string };
 const PLAYGROUND_ROUTES = new Set(["/v1/checkout/session", "/v1/checkout/lookup", "/v1/checkout/receipt"]);
 const PLAYGROUND_SESSION_ID = /^cs_test_[A-Za-z0-9]{1,200}$/;
 type WakeApi = {
-  list(bindingRef: string, limit: number): Promise<readonly CommercePaymentWake[]>;
+  list(bindingRef: string, limit: number, cursor?: string): Promise<WakeListPage>;
   acknowledge(wake: CommercePaymentWake): Promise<boolean>;
 };
 
@@ -163,6 +163,7 @@ function checkoutErrorStatus(error: unknown): number {
   if (error.message === PLAYGROUND_RATE_LIMIT_ERROR) return 429;
   if (error.message === "stripe_mode_mismatch" || error.message === "playground_unconfigured" || error.message === "diagnostic_unavailable") return 503;
   if (error.message === "connection_owner_mismatch") return 403;
+  if (error.message === "invalid_wake_cursor") return 400;
   // Thrown inside the store's Durable Object; only the message survives RPC.
   if (error.message === "store_origin_missing") return 409;
   if (error instanceof WakeError && error.message === "invalid_wake") return 400;
@@ -288,15 +289,24 @@ export function createHostedHandler(options: {
         if (!options.wakes) return respond({ error: "not_found" }, 404);
         const refs = searchParams.getAll("bindingRef");
         const limits = searchParams.getAll("limit");
+        const cursors = searchParams.getAll("cursor");
         const queryKeys = [...searchParams.keys()];
-        if (queryKeys.some(key => key !== "bindingRef" && key !== "limit") ||
-            refs.length !== 1 || refs[0].length < 1 || refs[0].length > 200 || limits.length > 1 ||
-            (searchParams.size !== 1 && searchParams.size !== 2)) {
+        if (queryKeys.some(key => key !== "bindingRef" && key !== "limit" && key !== "cursor") ||
+            refs.length !== 1 || refs[0].length < 1 || refs[0].length > 200 || limits.length > 1 || cursors.length > 1) {
           return respond({ error: "invalid_wake_query" }, 400);
         }
         const limit = limits.length === 0 ? 25 : /^(?:[1-9][0-9]?|100)$/.test(limits[0]) ? Number(limits[0]) : NaN;
         if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) return respond({ error: "invalid_batch_limit" }, 400);
-        return respond(await options.wakes(principal).list(refs[0], limit));
+        // Refuse a bad cursor before wake storage. A continuation must not acknowledge or rewrite older rows.
+        let cursor: string | undefined;
+        if (cursors.length === 1) {
+          cursor = cursors[0];
+          try { decodeWakeListCursor(cursor, refs[0]); }
+          catch { return respond({ error: "invalid_wake_cursor" }, 400); }
+        }
+        const page = await options.wakes(principal).list(refs[0], limit, cursor);
+        const paged = cursor !== undefined || request.headers.get(WAKE_PAGE_HEADER.name) === WAKE_PAGE_HEADER.value;
+        return respond(paged ? page : page.wakes);
       }
       if (pathname === "/v1/checkout/wakes/ack") {
         if (!options.wakes || searchParams.size) return respond({ error: "unexpected_input" }, 400);
