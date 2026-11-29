@@ -19,5 +19,5 @@ export default defineConfig({
       PAYMENT_PROVIDER: "stripe",
     } },
   })],
-  test: { include: ["tests/runtime/self-hosting.test.ts"], maxWorkers: 1 },
+  test: { include: ["tests/runtime/self-hosting.test.ts", "tests/runtime/self-hosting-upgrade.test.ts"], maxWorkers: 1 },
 });
