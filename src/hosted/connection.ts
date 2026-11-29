@@ -255,8 +255,12 @@ export function createConnectionService(options: {
     const record = read(principal);
     if (!record || record.bindingRef !== bindingRef) return null;
     if ((await status(principal)).state !== "ready") return null;
-    if (providerId === "stripe" && record.stripeAccountId) return { bindingRef, providerId, stripeAccountId: record.stripeAccountId, mode };
-    if (providerId === "authorize_net" && record.authorizeNetMerchantId) return { bindingRef, providerId, authorizeNetMerchantId: record.authorizeNetMerchantId, mode };
+    // Re-read after the readiness call: the recipient returned here is the one
+    // a new attempt pins, so it must be the current record's, not a stale read.
+    const current = read(principal);
+    if (!current || current.bindingRef !== bindingRef) return null;
+    if (providerId === "stripe" && current.stripeAccountId) return { bindingRef, providerId, stripeAccountId: current.stripeAccountId, mode };
+    if (providerId === "authorize_net" && current.authorizeNetMerchantId) return { bindingRef, providerId, authorizeNetMerchantId: current.authorizeNetMerchantId, mode };
     throw new ConnectionError("binding_missing_provider_field");
   }
   // Existing-attempt reads must keep the original recipient after readiness

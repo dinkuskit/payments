@@ -513,6 +513,11 @@ export function createCheckoutSessionService(options: {
     const currentBinding = await options.existingBinding(principal, request.bindingRef);
     if (!currentBinding) throw new CheckoutError("binding_mismatch");
     if (currentBinding.providerId !== "stripe") throw new CheckoutError("binding_provider_mismatch");
+    // The re-read is the authority for the recipient pinned below, so it must
+    // name this request's binding in this service's mode, never a foreign one.
+    if (currentBinding.bindingRef !== request.bindingRef || currentBinding.mode !== options.mode) {
+      throw new CheckoutError("binding_mismatch");
+    }
     const claimedAtMs = now();
     const handoff = paymentRequestHandoff(request);
     if (!handoff) throw new CheckoutError("invalid_request");
