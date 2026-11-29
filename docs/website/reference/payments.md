@@ -66,6 +66,8 @@ The amount includes `currency: "USD"` and integer `minor` text. `paidAt` is mill
 
 If the page is waiting for Commerce, check that the site's scheduler is actually invoking Commerce's five-minute reconciliation hook. An activation hook in source is not proof that a deployed host has its Cron Trigger configured. Inspect the existing order before placing a replacement order.
 
+When more payment notices are waiting than fit on one page, Payments can hand them over page by page without acknowledging or dropping the earlier ones. A caller that sends `X-Dinkus-Payments-Include: wake-page`, or passes `cursor` from the previous page, receives `{ wakes, hasMore, nextCursor }` in `(received_at, event_id)` order and can follow `nextCursor` until `hasMore` is false; a malformed cursor returns `400` and leaves every notice in place. Payments supports the continuation, but only a Commerce caller that opts into pagination sees past the first page — a caller that sends neither the header nor a cursor keeps receiving the same JSON array as before.
+
 A shopper who opens Stripe's payment page and leaves without submitting a card can check out again once that page expires, about half an hour after it opened: no card was tried, so nothing can be charged. If a card was tried, Payments waits until Stripe shows the payment as cancelled or failed before the cart lets the shopper check out again.
 
 If the page asks for Sign in again or Connect again, follow it, then press Check connection. The page's sign-in is separate from checkout's own store key. If the payment service cannot authenticate with Stripe, reconnecting the page does not repair the service-side problem; contact the operator.
