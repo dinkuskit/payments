@@ -29,7 +29,9 @@ const declinedTry = { responseCode: 2, transactionStatus: "declined", authAmount
 
 function harness() {
   const records = new Map();
-  const state = { clock: 1_800_000_000_000, reads: [], mints: 0, paidTwice: [], onRead: null, mintGate: null };
+  const state = { clock: 1_800_000_000_000, reads: [], mints: 0, paidTwice: [], onRead: null, mintGate: null, mintWaiters: [] };
+  // Resolves the moment the mint count reaches `count`: an explicit signal, never a timed poll.
+  state.untilMints = count => state.mints >= count ? Promise.resolve() : new Promise(resolve => state.mintWaiters.push({ count, resolve }));
   const transactions = {};
   const gateway = createAuthorizeNetGateway({
     ...credentials,
@@ -44,6 +46,8 @@ function harness() {
       }
       state.mints += 1;
       const token = `token-${state.mints}`;
+      for (const waiter of state.mintWaiters.filter(w => state.mints >= w.count)) waiter.resolve();
+      state.mintWaiters = state.mintWaiters.filter(w => state.mints < w.count);
       if (state.mintGate) await state.mintGate;
       return { messages: { resultCode: "Ok" }, token };
     } },
@@ -209,7 +213,7 @@ test("G1-04: two tabs opening the card form at once get the same one, and only o
   const first = port.payPage(session.sessionId);
   const second = port.payPage(session.sessionId);
   // Wait until both visits are minting (each first reads its record), however long that takes on this machine.
-  for (let turns = 0; state.mints < 3 && turns < 1000; turns++) await new Promise(resolve => setTimeout(resolve, 1));
+  await state.untilMints(3);
   assert.equal(state.mints, 3);
   release();
   const [a, b] = await Promise.all([first, second]);
@@ -334,7 +338,7 @@ test("payPage sends the shopper back instead of handing out a form if a try land
     state.mintGate = new Promise(resolve => { release = resolve; });
     const pending = port.payPage(session.sessionId);
     // The notice lands only once the visit is minting its card form.
-    for (let turns = 0; state.mints < 2 && turns < 1000; turns++) await new Promise(resolve => setTimeout(resolve, 1));
+    await state.untilMints(2);
     assert.equal(state.mints, 2);
     transactions[1101] = paidTry;
     port.recordTransaction(payment.attemptId, "1101");
@@ -423,7 +427,7 @@ test("payPage sees a payment notice even when later notices rotate the try list 
     let release;
     h.state.mintGate = new Promise(resolve => { release = resolve; });
     const pending = h.port.payPage(session.sessionId);
-    for (let turns = 0; h.state.mints < 2 && turns < 1000; turns++) await new Promise(resolve => setTimeout(resolve, 1));
+    await h.state.untilMints(2);
     assert.equal(h.state.mints, 2);
     rotate(h.port);
     release();
