@@ -258,10 +258,12 @@ export interface FulfillmentSqlStorage {
 export function createSqlFulfillmentDeliveryStore(sql: FulfillmentSqlStorage): FulfillmentDeliveryStore {
   return {
     claim(key, claimToken, nowMs, leaseMs) {
+      // Durable Object SQLite counts index writes in rowsWritten, so one
+      // inserted row reports more than 1 there; zero still means ignored.
       const inserted = sql.exec(
         "INSERT OR IGNORE INTO fulfillment_deliveries (idempotency_key,claim_token,claimed_at,delivered_at) VALUES (?,?,?,NULL)",
         key, claimToken, nowMs,
-      ).rowsWritten === 1;
+      ).rowsWritten >= 1;
       if (inserted) return { state: "claimed" };
       const row = sql.exec(
         "SELECT claimed_at AS claimedAt, delivered_at AS deliveredAt FROM fulfillment_deliveries WHERE idempotency_key=?",
@@ -274,7 +276,7 @@ export function createSqlFulfillmentDeliveryStore(sql: FulfillmentSqlStorage): F
       const taken = sql.exec(
         "UPDATE fulfillment_deliveries SET claim_token=?, claimed_at=? WHERE idempotency_key=? AND delivered_at IS NULL AND claimed_at<=?",
         claimToken, nowMs, key, nowMs - leaseMs,
-      ).rowsWritten === 1;
+      ).rowsWritten >= 1;
       return taken ? { state: "claimed" } : { state: "in_flight" };
     },
     release(key, claimToken) {
