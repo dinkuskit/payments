@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { CREATION_RETRY_WINDOW_MS, CheckoutError, createCheckoutSessionService, requestFingerprint, validatePaymentRequest } from "../src/checkout/sessions.ts";
+import Stripe from "stripe";
+import { CREATION_RETRY_WINDOW_MS, CheckoutError, NotCreatedError, createCheckoutSessionService, requestFingerprint, validatePaymentRequest } from "../src/checkout/sessions.ts";
 import { createConnectionService } from "../src/hosted/connection.ts";
 import { createHostedHandler } from "../src/hosted/http.ts";
 
@@ -1320,4 +1321,114 @@ test("Sales tax counts as a Stripe line when the request is first checked", asyn
   // 99 lines and the tax line make 100, which Stripe takes.
   assert.equal((await f.checkout().ensureSessionFor(owner, cart(99, "attempt-99-taxed"))).outcome, "open");
   assert.equal(f.attempts.get("attempt-99-taxed").chargeLines.length, 100);
+});
+
+function belowMinimum(attemptId) {
+  return request({ attemptId, lines: [{ catalogItemId: "sku-1", quantity: 1, name: "Hat", unitPrice: { currency: "USD", minor: "49" } }], total: { currency: "USD", minor: "49" } });
+}
+
+test("Stripe amount_too_small is a durable not-created rejection that unfreezes the cart and never creates again", async () => {
+  const f = fixture(); await f.ready();
+  const small = belowMinimum("attempt-below-minimum");
+  // The Stripe adapter classifies the provider's conclusive HTTP 400
+  // `amount_too_small` as NotCreatedError (proven at the adapter level).
+  const good = f.provider.createSession;
+  f.provider.createSession = async input => { f.calls.push(["create", structuredClone(input)]); throw new NotCreatedError("amount_too_small"); };
+  const rejected = await f.checkout().ensureSessionFor(owner, small);
+  assert.deepEqual(rejected, { outcome: "not-created", attemptId: "attempt-below-minimum" });
+  const record = f.attempts.get("attempt-below-minimum");
+  assert.equal(record.terminalRejection, "amount_too_small");
+  assert.equal(record.stripeSessionId, null);
+  assert.equal(record.redirectUrl, null);
+  // After eviction (a fresh service over the same durable store), lookup and
+  // retry answer not-created with zero further provider contact.
+  assert.equal(f.calls.filter(call => call[0] === "create").length, 1);
+  assert.deepEqual(await f.checkout().lookupFor(owner, small), { outcome: "not-created", attemptId: "attempt-below-minimum" });
+  assert.deepEqual(await f.checkout().ensureSessionFor(owner, small), { outcome: "not-created", attemptId: "attempt-below-minimum" });
+  assert.deepEqual(await f.checkout().lookupAttemptFor(owner, "attempt-below-minimum"), { outcome: "not-created", attemptId: "attempt-below-minimum" });
+  assert.equal(f.calls.filter(call => call[0] === "create").length, 1);
+  assert.equal(f.calls.filter(call => call[0] === "retrieve").length, 0);
+  // The shopper increases the quantity and checks out again: a fresh $0.98 attempt is unaffected.
+  f.provider.createSession = good;
+  const raised = request({ attemptId: "attempt-raised", lines: [{ catalogItemId: "sku-1", quantity: 2, name: "Hat", unitPrice: { currency: "USD", minor: "49" } }], total: { currency: "USD", minor: "98" } });
+  const opened = await f.checkout().ensureSessionFor(owner, raised);
+  assert.equal(opened.outcome, "open");
+  assert.equal(opened.total.minor, "98");
+  assert.equal(f.calls.filter(call => call[0] === "create").length, 2);
+  assert.deepEqual(await f.checkout().lookupFor(owner, small), { outcome: "not-created", attemptId: "attempt-below-minimum" });
+  assert.equal(f.attempts.get("attempt-below-minimum").stripeSessionId, null);
+});
+
+test("a not-created rejection stays terminal past the creation-retry bound", async () => {
+  const f = fixture(); await f.ready();
+  const small = belowMinimum("attempt-terminal-old");
+  f.provider.createSession = async input => { f.calls.push(["create", structuredClone(input)]); throw new NotCreatedError("amount_too_small"); };
+  assert.equal((await f.checkout().ensureSessionFor(owner, small)).outcome, "not-created");
+  f.advance(CREATION_RETRY_WINDOW_MS);
+  const creates = f.calls.filter(call => call[0] === "create").length;
+  assert.deepEqual(await f.checkout().ensureSessionFor(owner, small), { outcome: "not-created", attemptId: "attempt-terminal-old" });
+  assert.deepEqual(await f.checkout().lookupFor(owner, small), { outcome: "not-created", attemptId: "attempt-terminal-old" });
+  assert.equal(f.calls.filter(call => call[0] === "create").length, creates);
+});
+
+test("a $0.50 checkout at the processor minimum creates normally", async () => {
+  const f = fixture(); await f.ready();
+  const half = request({ attemptId: "attempt-half", lines: [{ catalogItemId: "sku-1", quantity: 1, name: "Hat", unitPrice: { currency: "USD", minor: "50" } }], total: { currency: "USD", minor: "50" } });
+  const created = await f.checkout().ensureSessionFor(owner, half);
+  assert.equal(created.outcome, "open");
+  assert.equal(created.total.minor, "50");
+  assert.equal((await f.checkout().lookupFor(owner, half)).outcome, "open");
+  assert.equal(f.attempts.get("attempt-half").stripeSessionId, "cs_one");
+});
+
+test("a lost $0.50 creation response stays unknown and a same-key retry recovers the one existing session", async () => {
+  const f = fixture(); await f.ready();
+  const half = request({ attemptId: "attempt-half-lost", lines: [{ catalogItemId: "sku-1", quantity: 1, name: "Hat", unitPrice: { currency: "USD", minor: "50" } }], total: { currency: "USD", minor: "50" } });
+  const good = f.provider.createSession;
+  f.provider.createSession = async input => { await good(input); throw Error("lost"); };
+  assert.deepEqual(await f.checkout().ensureSessionFor(owner, half), { outcome: "unknown" });
+  const record = f.attempts.get("attempt-half-lost");
+  assert.equal(record.stripeSessionId, null);
+  assert.equal(Object.hasOwn(record, "terminalRejection"), false);
+  f.provider.createSession = good;
+  const recovered = await f.checkout().ensureSessionFor(owner, half);
+  assert.equal(recovered.outcome, "open");
+  assert.equal(f.sessions.size, 1);
+  const creates = f.calls.filter(call => call[0] === "create");
+  assert.equal(creates.length, 2);
+  assert.ok(creates.every(call => call[1].idempotencyKey === "dinkus-checkout:attempt-half-lost"));
+});
+
+test("a generic Stripe 400 without amount_too_small stays unknown and keeps the claim", async () => {
+  const f = fixture(); await f.ready();
+  const half = request({ attemptId: "attempt-generic-400", lines: [{ catalogItemId: "sku-1", quantity: 1, name: "Hat", unitPrice: { currency: "USD", minor: "50" } }], total: { currency: "USD", minor: "50" } });
+  const good = f.provider.createSession;
+  f.provider.createSession = async input => {
+    f.calls.push(["create", structuredClone(input)]);
+    throw new Stripe.errors.StripeInvalidRequestError({ code: "parameter_missing", message: "missing required parameter", type: "invalid_request_error", statusCode: 400 });
+  };
+  assert.deepEqual(await f.checkout().ensureSessionFor(owner, half), { outcome: "unknown" });
+  const record = f.attempts.get("attempt-generic-400");
+  assert.equal(record.stripeSessionId, null);
+  assert.equal(Object.hasOwn(record, "terminalRejection"), false);
+  f.provider.createSession = good;
+  const recovered = await f.checkout().ensureSessionFor(owner, half);
+  assert.equal(recovered.outcome, "open");
+  assert.ok(f.calls.filter(call => call[0] === "create").every(call => call[1].idempotencyKey === "dinkus-checkout:attempt-generic-400"));
+});
+
+test("a Stripe API 500 stays unknown and keeps the claim for a same-key retry", async () => {
+  const f = fixture(); await f.ready();
+  const half = request({ attemptId: "attempt-api-500", lines: [{ catalogItemId: "sku-1", quantity: 1, name: "Hat", unitPrice: { currency: "USD", minor: "50" } }], total: { currency: "USD", minor: "50" } });
+  const good = f.provider.createSession;
+  f.provider.createSession = async input => {
+    f.calls.push(["create", structuredClone(input)]);
+    throw new Stripe.errors.StripeAPIError({ message: "internal error", type: "api_error", statusCode: 500 });
+  };
+  assert.deepEqual(await f.checkout().ensureSessionFor(owner, half), { outcome: "unknown" });
+  assert.deepEqual(await f.checkout().lookupFor(owner, half), { outcome: "unknown" });
+  assert.equal(Object.hasOwn(f.attempts.get("attempt-api-500"), "terminalRejection"), false);
+  f.provider.createSession = good;
+  assert.equal((await f.checkout().ensureSessionFor(owner, half)).outcome, "open");
+  assert.equal((await f.checkout().lookupFor(owner, half)).outcome, "open");
 });

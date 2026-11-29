@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import Stripe from "stripe";
 import { storeReturnPages } from "../src/checkout/return-pages.ts";
-import { createCheckoutSessionService, requestFingerprint, STRIPE_MIN_EXPIRES_AT_SECONDS } from "../src/checkout/sessions.ts";
+import { NotCreatedError, createCheckoutSessionService, requestFingerprint, STRIPE_MIN_EXPIRES_AT_SECONDS } from "../src/checkout/sessions.ts";
 import { createStripeCheckout, TEST_MODE_CARD_MESSAGE } from "../src/stripe/checkout.ts";
 
 test("storeReturnPages builds /checkout/success and /checkout from principal.siteOrigin across providers", () => {
@@ -540,4 +540,54 @@ test("a taxed checkout charges its sales tax as one Sales tax line after shippin
   short.pricing.finalTotal = usd("650"); short.total = usd("650"); short.attemptId = "short";
   await assert.rejects(provider.createSession(short), /invalid_pricing_mapping/);
   assert.equal(calls.length, 2);
+});
+
+function createInput(overrides = {}) {
+  return {
+    attemptId: "attempt-small",
+    bindingRef: "bind",
+    siteId: "site",
+    stripeAccountId: "acct_one",
+    lines: [{ catalogItemId: "sku-1", quantity: 1, name: "Hat", unitPrice: { currency: "USD", minor: "49" } }],
+    total: { currency: "USD", minor: "49" },
+    expiresAtSeconds: 1800001860,
+    successUrl: "https://store.example.invalid/checkout/return",
+    cancelUrl: "https://store.example.invalid/checkout",
+    idempotencyKey: "dinkus-checkout:attempt-small",
+    ...overrides,
+  };
+}
+
+// Stripe validates deterministically BEFORE creating a Checkout Session, so
+// HTTP 400 `amount_too_small` is the one conclusive pre-creation rejection.
+test("HTTP 400 amount_too_small is conclusive: the adapter surfaces not-created", async () => {
+  const httpClient = Stripe.createFetchHttpClient(async () => new Response(JSON.stringify({
+    error: { message: "This amount is too small to make a charge.", type: "invalid_request_error", code: "amount_too_small", param: "amount" },
+  }), { status: 400, headers: { "content-type": "application/json" } }));
+  const provider = createStripeCheckout({ apiKey: "sk_test_synthetic_fixture", mode: "test", httpClient });
+  await assert.rejects(provider.createSession(createInput()),
+    error => error instanceof NotCreatedError && error.code === "amount_too_small");
+});
+
+test("generic Stripe failures are never conclusive pre-creation rejections", async () => {
+  // A generic 400 (any other code) stays ambiguous: the caller must keep the claim.
+  const generic400 = Stripe.createFetchHttpClient(async () => new Response(JSON.stringify({
+    error: { message: "Missing required param.", type: "invalid_request_error", code: "parameter_missing", param: "expires_at" },
+  }), { status: 400, headers: { "content-type": "application/json" } }));
+  await assert.rejects(
+    createStripeCheckout({ apiKey: "sk_test_synthetic_fixture", mode: "test", httpClient: generic400 }).createSession(createInput()),
+    error => !(error instanceof NotCreatedError) && error instanceof Stripe.errors.StripeInvalidRequestError,
+  );
+  const api500 = Stripe.createFetchHttpClient(async () => new Response(JSON.stringify({
+    error: { message: "Internal error.", type: "api_error" },
+  }), { status: 500, headers: { "content-type": "application/json" } }));
+  await assert.rejects(
+    createStripeCheckout({ apiKey: "sk_test_synthetic_fixture", mode: "test", httpClient: api500 }).createSession(createInput()),
+    error => !(error instanceof NotCreatedError) && error instanceof Stripe.errors.StripeAPIError,
+  );
+  const down = Stripe.createFetchHttpClient(async () => { throw new Error("socket hang up"); });
+  await assert.rejects(
+    createStripeCheckout({ apiKey: "sk_test_synthetic_fixture", mode: "test", httpClient: down }).createSession(createInput()),
+    error => !(error instanceof NotCreatedError) && error instanceof Stripe.errors.StripeConnectionError,
+  );
 });
