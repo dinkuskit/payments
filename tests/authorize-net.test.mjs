@@ -21,7 +21,7 @@ import {
   transactionOutcome,
 } from "../src/authorize-net/checkout.ts";
 import { createHostedHandler } from "../src/hosted/http.ts";
-import { authorizeNetPayPagePath, matchAuthorizeNetPaySession } from "../src/hosted/manifest.ts";
+import { authorizeNetPayPagePath, matchAuthorizeNetPaySession, matchAuthorizeNetWebhookSite } from "../src/hosted/manifest.ts";
 import {
   createAuthorizeNetWebhookHandler,
   verifyAuthorizeNetReturn,
@@ -711,10 +711,19 @@ test("unpaid is final only after the last card form can no longer be used, and a
 });
 
 test("the pay page route posts the token without putting it in a URL", async () => {
-  assert.equal(authorizeNetPayPagePath("store a/b"), "/v1/pay/authorize-net/store%20a%2Fb");
-  assert.deepEqual(matchAuthorizeNetPaySession("/v1/pay/authorize-net/store%20a/abc.def"), { siteId: "store a", sessionId: "abc.def" });
-  for (const path of ["/v1/pay/authorize-net/store", "/v1/pay/authorize-net/store/a/b", "/v1/pay/authorize-net//abc", "/v1/pay/authorize-net/%2F/abc", "/v1/pay/authorize-net/%E0/abc"]) {
+  const sessionId = `${"0a".repeat(16)}.attempt-one`;
+  assert.equal(authorizeNetPayPagePath("store-a_1"), "/v1/pay/authorize-net/store-a_1");
+  assert.throws(() => authorizeNetPayPagePath("store a/b"), /invalid_site_path_segment/);
+  assert.deepEqual(matchAuthorizeNetPaySession(`/v1/pay/authorize-net/store-a/${sessionId}`), { siteId: "store-a", sessionId });
+  // A store name DinkusKit.com never mints, or a malformed session, is refused before any store is looked up.
+  for (const path of ["/v1/pay/authorize-net/store", "/v1/pay/authorize-net/store/a/b", "/v1/pay/authorize-net//abc", `/v1/pay/authorize-net/%2F/${sessionId}`,
+    `/v1/pay/authorize-net/%E0/${sessionId}`, `/v1/pay/authorize-net/store%20a/${sessionId}`, `/v1/pay/authorize-net/${"s".repeat(201)}/${sessionId}`,
+    "/v1/pay/authorize-net/store-a/abc.def"]) {
     assert.equal(matchAuthorizeNetPaySession(path), null, path);
+  }
+  assert.equal(matchAuthorizeNetWebhookSite("/v1/webhooks/authorize-net/store-a"), "store-a");
+  for (const path of ["/v1/webhooks/authorize-net/store%20a", "/v1/webhooks/authorize-net/caf%C3%A9", `/v1/webhooks/authorize-net/${"s".repeat(201)}`]) {
+    assert.equal(matchAuthorizeNetWebhookSite(path), null, path);
   }
   const seen = [];
   let page = post('tok"<en>');
@@ -723,9 +732,9 @@ test("the pay page route posts the token without putting it in a URL", async () 
     service: () => { throw new Error("unused"); },
     authorizeNetPayPage: async (site, sessionId) => { seen.push([site, sessionId]); return page; },
   });
-  const url = `https://payments.example${authorizeNetPayPagePath(siteId)}/abc.attempt-one`;
+  const url = `https://payments.example${authorizeNetPayPagePath(siteId)}/${sessionId}`;
   const response = await handle(new Request(url));
-  assert.deepEqual(seen, [[siteId, "abc.attempt-one"]]);
+  assert.deepEqual(seen, [[siteId, sessionId]]);
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("cache-control"), "no-store");
   assert.equal(response.headers.get("referrer-policy"), "no-referrer");
@@ -803,8 +812,9 @@ test("a checkout stored before the pay page keeps its session and still reconcil
   status = { responseCode: 1, transactionStatus: "capturedPendingSettlement" };
   assert.deepEqual(await port.lookup(payment), { outcome: "paid", attemptId: payment.attemptId, total: payment.total, session: legacySession, paymentId: "123" });
   assert.deepEqual(await port.payPage(`${"0".repeat(32)}.${payment.attemptId}`), { action: "not_found" });
-  // Both tries read as paid here, so the record keeps the first and notes the second as paid twice.
-  assert.deepEqual(records.get(payment.attemptId), { ...preChangeRecord, transactionId: "124", transactionIds: ["123", "124"], paidId: "123", alsoPaid: ["124"] });
+  // Both tries read as paid here, so the record keeps the first and notes the second as paid twice. The one
+  // notice since the upgrade starts the record's notice count.
+  assert.deepEqual(records.get(payment.attemptId), { ...preChangeRecord, transactionId: "124", transactionIds: ["123", "124"], paidId: "123", alsoPaid: ["124"], notices: 1 });
   // ensureSession resolves the stored transaction authoritatively (1), then one lookup reads 123 (1) and the
   // next reads both tries (2).
   assert.equal(calls, 4);

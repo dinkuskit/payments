@@ -344,6 +344,8 @@ export interface AuthorizeNetAttemptRecord {
   settled?: string[];
   transactionId: string | null;
   transactionIds?: string[];
+  /** How many payment notices this checkout has had. The try list is bounded and can rotate back to the same ids, so a count says a notice landed. */
+  notices?: number;
   createdAt: number;
   expiresAt: number;
   bindingRef?: string;
@@ -523,7 +525,8 @@ export function createAuthorizeNetPaymentPort(options: {
       const alsoPaid = [...new Set([...before, ...paid])].filter(id => id !== paidId).slice(0, AUTHORIZE_NET_ALSO_PAID_PER_ATTEMPT);
       const tried = transactionsOf(current), wasSettled = current.settled ?? [];
       // Only tries still on the list are kept, so the list stays as short as the try list.
-      const settled = tried.filter(id => wasSettled.includes(id) || read.includes(id) && id !== paidId && !alsoPaid.includes(id));
+      // A paid try beyond the alsoPaid cap is already decided, so count it read instead of retrying it.
+      const settled = tried.filter(id => wasSettled.includes(id) || (read.includes(id) || paid.includes(id)) && id !== paidId && !alsoPaid.includes(id));
       // A full try list drops its oldest try, so the read list can change while keeping its length.
       const resettled = settled.length !== wasSettled.length || settled.some(id => !wasSettled.includes(id));
       if (current.paidId !== paidId || alsoPaid.length !== before.length || resettled) {
@@ -589,7 +592,8 @@ export function createAuthorizeNetPaymentPort(options: {
       // Re-check store state after awaiting the gateway so a concurrent settlement, late try, or refreshed
       // card token never produces a stale open or expired-unpaid result.
       if (current.paidId) return { outcome: "paid", ...currentFields, paymentId: current.paidId };
-      if (!sameTransactionList(transactionsOf(current), transactionsOf(existing))) return { outcome: "unknown" };
+      if ((current.notices ?? 0) !== (existing.notices ?? 0) ||
+          !sameTransactionList(transactionsOf(current), transactionsOf(existing))) return { outcome: "unknown" };
       // Every try so far is unpaid. The shopper can still try again until the checkout ends, and a card form
       // opened just before the end stays usable for a while after it.
       const at = seconds();
@@ -697,15 +701,20 @@ export function createAuthorizeNetPaymentPort(options: {
       if (record.paidId) return back;
       if (seconds() >= record.expiresAt) return ended;
       let latest = record;
-      if (transactionsOf(record).length > 0) {
+      const seenTries = transactionsOf(record), seenNotices = record.notices ?? 0;
+      // A notice that landed while this visit was waiting on Authorize.net. The count catches a notice
+      // even when later notices rotate the bounded try list back to the ids this visit read.
+      const noticed = (value: AuthorizeNetAttemptRecord) => (value.notices ?? 0) !== seenNotices || transactionsOf(value).some(id => !seenTries.includes(id));
+      if (seenTries.length > 0) {
         let result;
         try { result = await tries(attemptId, record, total); }
         catch { return back; }
         if ("paid" in result) await settle(attemptId, result.paid, result.read);
         if (!("unpaid" in result)) return back;
+        // A payment notice can land while earlier tries are being read.
         const current = read(attemptId);
         if (!current?.sessionId || !sameText(current.sessionId, sessionId)) return { action: "not_found" };
-        if (current.paidId || !sameTransactionList(transactionsOf(current), transactionsOf(record))) return back;
+        if (current.paidId || noticed(current) || !sameTransactionList(transactionsOf(current), seenTries)) return back;
         if (seconds() >= current.expiresAt) return ended;
         latest = current;
       }
@@ -728,7 +737,7 @@ export function createAuthorizeNetPaymentPort(options: {
       const shown = options.store.transaction(tx => {
         const current = tx.read(attemptId);
         if (!current || current.sessionId !== record.sessionId) return null;
-        if (current.paidId || !sameTransactionList(transactionsOf(current), transactionsOf(latest))) return back;
+        if (current.paidId || noticed(current) || !sameTransactionList(transactionsOf(current), transactionsOf(latest))) return back;
         if ((current.tokenAt ?? current.createdAt) !== (latest.tokenAt ?? latest.createdAt)) {
           return usable(current) ? current.token : null;
         }
@@ -759,7 +768,7 @@ export function createAuthorizeNetPaymentPort(options: {
           const resolvedIndex = ids.findIndex(resolved);
           ids.splice(resolvedIndex >= 0 ? resolvedIndex : 0, 1);
         }
-        tx.write(attemptId, { ...current, transactionId: ids.at(-1) ?? transactionId, transactionIds: ids });
+        tx.write(attemptId, { ...current, transactionId: ids.at(-1) ?? transactionId, transactionIds: ids, notices: (current.notices ?? 0) + 1 });
       });
     },
   };
