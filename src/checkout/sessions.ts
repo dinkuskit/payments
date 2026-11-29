@@ -508,6 +508,8 @@ export function createCheckoutSessionService(options: {
   lookupAttemptFor(principal: Principal, attemptId: string): Promise<PaymentOutcome>;
   readAttempt(attemptId: string): AttemptRecord | null;
   retrieveAndMatch(record: AttemptRecord): Promise<void>;
+  /** True only when the authoritative provider lookup proves the attempt paid (a succeeded PaymentIntent). */
+  confirmPaid(record: AttemptRecord): Promise<boolean>;
   forPrincipal(principal: Principal): CheckoutPaymentPort;
 } {
   const now = options.now ?? Date.now;
@@ -630,6 +632,17 @@ export function createCheckoutSessionService(options: {
     assertProviderSession(persistSession(record, session), session);
   }
 
+  /**
+   * The authoritative paid check, shared with lookup: retrieves the Session
+   * and its PaymentIntent and reports paid only for a succeeded
+   * PaymentIntent. A Session snapshot that says paid while the PaymentIntent
+   * is still processing, missing, or unreachable maps to `unknown` in
+   * `interpret`, so this returns false and the caller keeps the retry.
+   */
+  async function confirmPaid(record: AttemptRecord): Promise<boolean> {
+    return (await mappedOutcome(record)).outcome === "paid";
+  }
+
   async function createOrRecover(record: AttemptRecord): Promise<PaymentOutcome> {
     if (record.stripeSessionId) return mappedOutcome(record);
     if (now() - record.claimedAtMs >= CREATION_RETRY_WINDOW_MS) return unknown();
@@ -729,6 +742,7 @@ export function createCheckoutSessionService(options: {
     lookupAttemptFor,
     readAttempt: attemptId => options.store.transaction(tx => tx.read(attemptId)),
     retrieveAndMatch,
+    confirmPaid,
     forPrincipal: principal => ({
       pricingSchema: CHECKOUT_PRICING_SCHEMA,
       ensureSession: request => ensureSessionFor(principal, request),

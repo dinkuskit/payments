@@ -36,6 +36,9 @@ type WakeApi = {
 
 const MAX_CHECKOUT_BODY_BYTES = 128 * 1024;
 
+/** Fulfillment outcomes Stripe must retry: a live claim, an unconfirmed payment, or a failed delivery. */
+const RETRYABLE_FULFILLMENT_ERRORS = new Set(["fulfillment_in_flight", "payment_not_confirmed", "fulfillment_delivery_failed"]);
+
 const PAY_PAGE_SCRIPT = "document.forms[0].submit();";
 const HOSTED_FORM_ORIGINS = "https://test.authorize.net https://accept.authorize.net";
 
@@ -196,6 +199,10 @@ export function createHostedHandler(options: {
         await options.webhook(new Uint8Array(await request.arrayBuffer()), signature, request.headers.get("stripe-account"));
         return respond({ received: true });
       } catch (error) {
+        // Fulfillment is still in flight, unconfirmed, or undelivered: answer
+        // retryably so Stripe redelivers, never a success. Matched by message
+        // because the error class does not survive the Durable Object RPC.
+        if (error instanceof Error && RETRYABLE_FULFILLMENT_ERRORS.has(error.message)) return respond({ error: error.message }, 503);
         if (error instanceof WebhookError) return respond({ error: error.message }, error.message === "raw_payload_required" || error.message === "missing_signature" ? 400 : 409);
         if (error instanceof CheckoutError) return respond({ error: error.message }, 409);
         if (error instanceof Error && /signature/i.test(error.message)) return respond({ error: "invalid_signature" }, 400);

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import Stripe from "stripe";
 import {
@@ -11,14 +12,19 @@ import {
   createFulfillmentDispatcher,
   createFulfillmentPayload,
   createInMemoryFulfillmentDeliveryStore,
+  createSiteBoundFulfillmentPort,
+  createSqlFulfillmentDeliveryStore,
+  FulfillmentError,
   signFulfillmentPayload,
   validateFulfillmentUrl,
   verifyFulfillmentSignature,
+  FULFILLMENT_CLAIM_LEASE_MS,
   FULFILLMENT_IDEMPOTENCY_HEADER,
   FULFILLMENT_SIGNATURE_HEADER,
 } from "../src/checkout/fulfillment.ts";
 import { createCheckoutSessionService, requestFingerprint, validatePaymentRequest } from "../src/checkout/sessions.ts";
 import { createStripeWebhookVerifier, createWebhookHandler } from "../src/checkout/webhook.ts";
+import { createHostedHandler } from "../src/hosted/http.ts";
 import { createStripeCheckout } from "../src/stripe/checkout.ts";
 
 // Assemble synthetic fixtures so static scanners never see a contiguous credential literal.
@@ -201,7 +207,7 @@ test("the dispatcher signs, dedupes by deterministic idempotency key, and releas
   const calls = [];
   let fail = true;
   const dispatcher = createFulfillmentDispatcher({
-    url: "https://ledger.example/hook", secret: "fulfillment-secret", store: createInMemoryFulfillmentDeliveryStore(),
+    url: "https://ledger.example/hook", secret: "fulfillment-secret", siteId: "store-a", store: createInMemoryFulfillmentDeliveryStore(),
     now: () => 1800000000000,
     fetch: async (url, init) => {
       calls.push({ url, init });
@@ -224,7 +230,7 @@ test("the dispatcher signs, dedupes by deterministic idempotency key, and releas
   assert.deepEqual(sent.entitlementMetadata, { account_id: "cust_42", sku: "credits-100" });
 });
 
-test("verified paid completion wakes then fulfills once, duplicates never double-credit, unpaid never fulfills", async () => {
+test("verified paid completion wakes, confirms, then fulfills once; repeats and unpaid events send nothing more", async () => {
   const secret = testWebhookSecret("synthetic", "fixture");
   const verifier = createStripeWebhookVerifier({ apiKey: testStripeKey("synthetic", "fixture"), webhookSecret: secret });
   const record = {
@@ -234,13 +240,14 @@ test("verified paid completion wakes then fulfills once, duplicates never double
   const order = [];
   const ledgerCalls = [];
   const dispatcher = createFulfillmentDispatcher({
-    url: "https://ledger.example/hook", secret: "fulfillment-secret", store: createInMemoryFulfillmentDeliveryStore(),
+    url: "https://ledger.example/hook", secret: "fulfillment-secret", siteId: "store-a", store: createInMemoryFulfillmentDeliveryStore(),
     fetch: async (_url, init) => { ledgerCalls.push(init); return new Response("ok"); },
   });
   const handle = createWebhookHandler({
     verify: (bytes, header) => verifier.verify(bytes, header),
     readAttempt: () => record,
     retrieveAndMatch: async () => { order.push("retrieve"); },
+    confirmPaid: async () => { order.push("confirm"); return true; },
     wake: { async wake() { order.push("wake"); } },
     fulfillment: { deliver: async p => { order.push("fulfill"); return dispatcher.deliver(p); } },
     mode: "test",
@@ -259,7 +266,7 @@ test("verified paid completion wakes then fulfills once, duplicates never double
   await send(event("evt_open1", "checkout.session.completed", "complete", "unpaid"));
   await send(event("evt_exp1", "checkout.session.expired", "expired", "unpaid"));
   assert.equal(ledgerCalls.length, 1);
-  assert.deepEqual(order.slice(0, 3), ["retrieve", "wake", "fulfill"]);
+  assert.deepEqual(order.slice(0, 4), ["retrieve", "wake", "confirm", "fulfill"]);
   assert.equal(JSON.parse(ledgerCalls[0].body).idempotencyKey, "stripe:evt_paid1");
 
   // Without a configured hook the same paid event only wakes.
@@ -274,4 +281,270 @@ test("verified paid completion wakes then fulfills once, duplicates never double
   const body = event("evt_paid2", "checkout.session.completed", "complete", "paid");
   await noHook(new TextEncoder().encode(body), Stripe.webhooks.generateTestHeaderString({ payload: body, secret }), "acct_one");
   assert.equal(wakes, 1);
+});
+
+const payloadForSite = (siteId, providerEventId) => createFulfillmentPayload({
+  providerEventId, attemptId: "attempt-ent", bindingRef: "bind-ent", siteId,
+  amountMinor: "1200", mode: "test", entitlementMetadata: { account_id: "cust_42" },
+});
+
+test("fulfillment is bound to the opted-in site before claiming, signing, or sending, including after authorization is withdrawn", async () => {
+  const calls = [];
+  let authorized = true;
+  const store = createInMemoryFulfillmentDeliveryStore();
+  const dispatcher = createFulfillmentDispatcher({
+    url: "https://ledger.example/hook", secret: "fulfillment-secret", siteId: "store-a",
+    authorizeSite: () => authorized, store, now: () => 1800000000000,
+    fetch: async (url, init) => { calls.push({ url, init }); return new Response("ok"); },
+  });
+  // Store B's paid event is refused with zero requests to store A's endpoint.
+  await assert.rejects(dispatcher.deliver(payloadForSite("store-b", "evt_siteb1")), /fulfillment_site_not_authorized/);
+  assert.equal(calls.length, 0);
+  // The refusal happened before claiming: the key was never claimed.
+  assert.deepEqual(await store.claim("stripe:evt_siteb1", "probe-token", 1800000000000, FULFILLMENT_CLAIM_LEASE_MS), { state: "claimed" });
+  // Store A's event is delivered with a valid signature.
+  assert.equal((await dispatcher.deliver(payloadForSite("store-a", "evt_sitea1"))).delivered, true);
+  assert.equal(calls.length, 1);
+  const headers = new Headers(calls[0].init.headers);
+  assert.equal(headers.get(FULFILLMENT_IDEMPOTENCY_HEADER.toLowerCase()), "stripe:evt_sitea1");
+  assert.equal(await verifyFulfillmentSignature(calls[0].init.body, headers.get(FULFILLMENT_SIGNATURE_HEADER.toLowerCase()), "fulfillment-secret", { nowSeconds: 1800000000 }), true);
+  assert.equal(JSON.parse(calls[0].init.body).siteId, "store-a");
+  // A retry after store A's authorization is withdrawn sends nothing.
+  authorized = false;
+  await assert.rejects(dispatcher.deliver(payloadForSite("store-a", "evt_sitea2")), /fulfillment_site_not_authorized/);
+  assert.equal(calls.length, 1);
+  // The site-bound port keeps other stores wake-only: zero requests, no error.
+  authorized = true;
+  const port = createSiteBoundFulfillmentPort(dispatcher, "store-a");
+  assert.equal(await port.deliver(payloadForSite("store-b", "evt_siteb2")), undefined);
+  assert.equal(calls.length, 1);
+  assert.equal((await port.deliver(payloadForSite("store-a", "evt_sitea3"))).delivered, true);
+  assert.equal(calls.length, 2);
+});
+
+test("an unfinished claim blocks retryably inside its lease, then is taken over under the same idempotency key", async () => {
+  const store = createInMemoryFulfillmentDeliveryStore();
+  const t0 = 1800000000000;
+  let clock = t0;
+  const calls = [];
+  // A crashed Worker: the claim committed, complete and release never ran.
+  assert.deepEqual(await store.claim("stripe:evt_paid1", "crashed-token", t0, FULFILLMENT_CLAIM_LEASE_MS), { state: "claimed" });
+  const dispatcher = createFulfillmentDispatcher({
+    url: "https://ledger.example/hook", secret: "fulfillment-secret", siteId: "store-a", store,
+    now: () => clock, newClaimToken: () => "retry-token",
+    fetch: async (_url, init) => { calls.push(init); return new Response("ok"); },
+  });
+  // Inside the lease the retry fails retryably instead of claiming success.
+  clock = t0 + 1000;
+  await assert.rejects(dispatcher.deliver(payload()), /fulfillment_in_flight/);
+  assert.equal(calls.length, 0);
+  // After the lease lapses the retry takes the claim over and delivers.
+  clock = t0 + FULFILLMENT_CLAIM_LEASE_MS;
+  assert.deepEqual(await dispatcher.deliver(payload()), { delivered: true, idempotencyKey: "stripe:evt_paid1", status: 200 });
+  assert.equal(calls.length, 1);
+  assert.equal(new Headers(calls[0].headers).get(FULFILLMENT_IDEMPOTENCY_HEADER.toLowerCase()), "stripe:evt_paid1");
+  // A completed delivery is final: later repeats are clean duplicates.
+  assert.deepEqual(await dispatcher.deliver(payload()), { delivered: false, duplicate: true, idempotencyKey: "stripe:evt_paid1" });
+  assert.equal(calls.length, 1);
+});
+
+test("a stale claim token cannot release or complete a newer claim", async () => {
+  const store = createInMemoryFulfillmentDeliveryStore();
+  const t0 = 1800000000000, lease = FULFILLMENT_CLAIM_LEASE_MS, key = "stripe:evt_paid1";
+  assert.deepEqual(await store.claim(key, "old-token", t0, lease), { state: "claimed" });
+  assert.deepEqual(await store.claim(key, "new-token", t0 + lease, lease), { state: "claimed" });
+  await store.release(key, "old-token");
+  assert.deepEqual(await store.claim(key, "third-token", t0 + lease + 1, lease), { state: "in_flight" });
+  await store.complete(key, "old-token");
+  assert.deepEqual(await store.claim(key, "third-token", t0 + lease + 2, lease), { state: "in_flight" });
+  await store.complete(key, "new-token");
+  assert.deepEqual(await store.claim(key, "third-token", t0 + lease + 3, lease), { state: "already_delivered" });
+});
+
+function sqlDeliveryStore() {
+  const db = new DatabaseSync(":memory:");
+  db.exec("CREATE TABLE fulfillment_deliveries (idempotency_key TEXT PRIMARY KEY, claim_token TEXT, claimed_at INTEGER NOT NULL, delivered_at INTEGER)");
+  const sql = {
+    exec(query, ...binds) {
+      const statement = db.prepare(query);
+      if (/^\s*SELECT/i.test(query)) {
+        const rows = statement.all(...binds);
+        return { rowsWritten: 0, toArray: () => rows };
+      }
+      return { rowsWritten: Number(statement.run(...binds).changes), toArray: () => [] };
+    },
+  };
+  return { db, store: createSqlFulfillmentDeliveryStore(sql) };
+}
+
+test("the durable SQL claim store recovers a crashed Worker's unfinished row and fences stale tokens", async () => {
+  const { db, store } = sqlDeliveryStore();
+  const t0 = 1800000000000, lease = FULFILLMENT_CLAIM_LEASE_MS, key = "stripe:evt_paid1";
+  // Crash after INSERT OR IGNORE commits, before complete or release.
+  assert.deepEqual(await store.claim(key, "crashed-token", t0, lease), { state: "claimed" });
+  const row = () => db.prepare("SELECT claim_token AS token, claimed_at AS claimedAt, delivered_at AS deliveredAt FROM fulfillment_deliveries WHERE idempotency_key=?").get(key);
+  assert.equal(row().deliveredAt, null);
+  // A fresh retry inside the lease sees in_flight, never a false duplicate.
+  assert.deepEqual(await store.claim(key, "retry-token", t0 + 1000, lease), { state: "in_flight" });
+  // After the lease the conditional UPDATE hands the row to the fresh token.
+  assert.deepEqual(await store.claim(key, "retry-token", t0 + lease, lease), { state: "claimed" });
+  assert.equal(row().token, "retry-token");
+  assert.equal(row().claimedAt, t0 + lease);
+  // The crashed Worker's token can no longer release or complete the row.
+  await store.release(key, "crashed-token");
+  assert.equal(row().token, "retry-token");
+  await store.complete(key, "crashed-token");
+  assert.equal(row().deliveredAt, null);
+  await store.complete(key, "retry-token");
+  assert.equal(typeof row().deliveredAt, "number");
+  assert.deepEqual(await store.claim(key, "later-token", t0 + lease + 1, lease), { state: "already_delivered" });
+  db.close();
+});
+
+test("confirmPaid proves paid only from a succeeded PaymentIntent, not the session snapshot", async () => {
+  const attempts = new Map();
+  let session = {
+    id: "cs_ent", url: "https://checkout.stripe.com/c/pay/cs_ent", status: "open", paymentStatus: "unpaid",
+    amountTotal: 1200, currency: "usd", created: 1800000000, expiresAt: 1800001860, livemode: false, paymentIntentId: null,
+    metadata: { dinkus_attempt: "attempt-ent", dinkus_binding: "bind-ent", dinkus_site: "store-a", storefront_account_id: "cust_42" },
+    paymentMethodTypes: ["card"],
+  };
+  let intentStatus = "processing", intentFails = false;
+  const service = createCheckoutSessionService({
+    store: { transaction: fn => fn({ read: id => structuredClone(attempts.get(id) ?? null), write: v => attempts.set(v.attemptId, structuredClone(v)) }) },
+    readyBinding: async () => ({ bindingRef: "bind-ent", providerId: "stripe", stripeAccountId: "acct_one", mode: "test" }),
+    existingBinding: () => ({ bindingRef: "bind-ent", providerId: "stripe", stripeAccountId: "acct_one", mode: "test" }),
+    provider: {
+      createSession: async () => session,
+      retrieveSession: async () => session,
+      retrievePaymentIntent: async () => {
+        if (intentFails) throw new Error("stripe_unavailable");
+        return { id: "pi_ent", status: intentStatus, amount: 1200, currency: "usd", latestCharge: { state: "known", status: "succeeded" } };
+      },
+    },
+    mode: "test",
+    successUrl: "https://store.example/return",
+    cancelUrl: "https://store.example/cancel",
+    now: () => 1800000000000,
+  });
+  const principal = { accountId: "issuer:merchant-a", siteId: "store-a" };
+  await service.ensureSessionFor(principal, payment({ entitlementMetadata: { account_id: "cust_42" } }));
+  // The webhook snapshot now says complete/paid; the PaymentIntent decides.
+  session = { ...session, status: "complete", paymentStatus: "paid", paymentIntentId: "pi_ent" };
+  assert.equal(await service.confirmPaid(service.readAttempt("attempt-ent")), false);
+  intentFails = true;
+  assert.equal(await service.confirmPaid(service.readAttempt("attempt-ent")), false);
+  intentFails = false;
+  intentStatus = "succeeded";
+  assert.equal(await service.confirmPaid(service.readAttempt("attempt-ent")), true);
+});
+
+test("a complete/paid event whose authoritative check cannot confirm payment sends nothing and stays retryable", async () => {
+  const secret = testWebhookSecret("synthetic", "fixture");
+  const verifier = createStripeWebhookVerifier({ apiKey: testStripeKey("synthetic", "fixture"), webhookSecret: secret });
+  const record = {
+    attemptId: "attempt-ent", bindingRef: "bind-ent", stripeAccountId: "acct_one", mode: "test", siteId: "store-a",
+    amountMinor: "1200", stripeSessionId: "cs_ent", entitlementMetadata: { account_id: "cust_42" },
+  };
+  const ledgerCalls = [];
+  let wakes = 0, confirmed = false;
+  const dispatcher = createFulfillmentDispatcher({
+    url: "https://ledger.example/hook", secret: "fulfillment-secret", siteId: "store-a", store: createInMemoryFulfillmentDeliveryStore(),
+    fetch: async (_url, init) => { ledgerCalls.push(init); return new Response("ok"); },
+  });
+  const handle = createWebhookHandler({
+    verify: (bytes, header) => verifier.verify(bytes, header),
+    readAttempt: () => record,
+    retrieveAndMatch: async () => {},
+    confirmPaid: async () => confirmed,
+    wake: { async wake() { wakes++; } },
+    fulfillment: dispatcher,
+    mode: "test",
+  });
+  const body = JSON.stringify({
+    id: "evt_paid7", object: "event", type: "checkout.session.completed", livemode: false, account: "acct_one",
+    data: { object: {
+      object: "checkout.session", id: "cs_ent", livemode: false, status: "complete", payment_status: "paid",
+      metadata: { dinkus_attempt: "attempt-ent", dinkus_binding: "bind-ent", dinkus_site: "store-a", storefront_account_id: "cust_42" },
+    } },
+  });
+  const send = () => handle(new TextEncoder().encode(body), Stripe.webhooks.generateTestHeaderString({ payload: body, secret }), "acct_one");
+  // Still processing or unavailable upstream: zero fulfillment requests.
+  await assert.rejects(send(), /payment_not_confirmed/);
+  assert.equal(ledgerCalls.length, 0);
+  assert.equal(wakes, 1);
+  // Once the authoritative check confirms payment, the retry delivers.
+  confirmed = true;
+  await send();
+  assert.equal(ledgerCalls.length, 1);
+  // Fulfillment without an authoritative check wired fails closed too.
+  const noConfirm = createWebhookHandler({
+    verify: (bytes, header) => verifier.verify(bytes, header),
+    readAttempt: () => record,
+    retrieveAndMatch: async () => {},
+    wake: { async wake() {} },
+    fulfillment: dispatcher,
+    mode: "test",
+  });
+  const other = body.replace("evt_paid7", "evt_paid8");
+  await assert.rejects(
+    noConfirm(new TextEncoder().encode(other), Stripe.webhooks.generateTestHeaderString({ payload: other, secret }), "acct_one"),
+    /payment_not_confirmed/,
+  );
+  assert.equal(ledgerCalls.length, 1);
+});
+
+test("a paid event for a store that did not opt in only wakes and sends nothing to the opted-in endpoint", async () => {
+  const secret = testWebhookSecret("synthetic", "fixture");
+  const verifier = createStripeWebhookVerifier({ apiKey: testStripeKey("synthetic", "fixture"), webhookSecret: secret });
+  const recordB = {
+    attemptId: "attempt-ent", bindingRef: "bind-ent", stripeAccountId: "acct_one", mode: "test", siteId: "store-b",
+    amountMinor: "1200", stripeSessionId: "cs_ent", entitlementMetadata: { account_id: "cust_42" },
+  };
+  const ledgerCalls = [];
+  let wakes = 0;
+  const dispatcher = createFulfillmentDispatcher({
+    url: "https://ledger.example/hook", secret: "fulfillment-secret", siteId: "store-a", store: createInMemoryFulfillmentDeliveryStore(),
+    fetch: async (_url, init) => { ledgerCalls.push(init); return new Response("ok"); },
+  });
+  const handle = createWebhookHandler({
+    verify: (bytes, header) => verifier.verify(bytes, header),
+    readAttempt: () => recordB,
+    retrieveAndMatch: async () => {},
+    confirmPaid: async () => true,
+    wake: { async wake() { wakes++; } },
+    fulfillment: createSiteBoundFulfillmentPort(dispatcher, "store-a"),
+    mode: "test",
+  });
+  const body = JSON.stringify({
+    id: "evt_paid9", object: "event", type: "checkout.session.completed", livemode: false, account: "acct_one",
+    data: { object: {
+      object: "checkout.session", id: "cs_ent", livemode: false, status: "complete", payment_status: "paid",
+      metadata: { dinkus_attempt: "attempt-ent", dinkus_binding: "bind-ent", dinkus_site: "store-b", storefront_account_id: "cust_42" },
+    } },
+  });
+  await handle(new TextEncoder().encode(body), Stripe.webhooks.generateTestHeaderString({ payload: body, secret }), "acct_one");
+  assert.equal(wakes, 1);
+  assert.equal(ledgerCalls.length, 0);
+});
+
+test("HTTP answers 503, not success, while fulfillment is in flight or payment is unconfirmed", async () => {
+  let failure = "fulfillment_in_flight";
+  const handle = createHostedHandler({
+    authenticate: async () => { throw new Error("unused"); },
+    service: () => { throw new Error("unused"); },
+    webhook: async () => { throw new FulfillmentError(failure); },
+  });
+  const request = () => handle(new Request("https://service.invalid/v1/webhooks/stripe", {
+    method: "POST",
+    headers: { "stripe-signature": "t=1,v1=fixture", "stripe-account": "acct_one" },
+    body: "{}",
+  }));
+  const inFlight = await request();
+  assert.equal(inFlight.status, 503);
+  assert.deepEqual(await inFlight.json(), { error: "fulfillment_in_flight" });
+  failure = "payment_not_confirmed";
+  const unconfirmed = await request();
+  assert.equal(unconfirmed.status, 503);
+  assert.deepEqual(await unconfirmed.json(), { error: "payment_not_confirmed" });
 });

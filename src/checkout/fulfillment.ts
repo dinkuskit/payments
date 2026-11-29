@@ -1,15 +1,24 @@
 /**
- * Signed, idempotent post-payment fulfillment delivery (dinkuskit/payments#125).
+ * Signed post-payment fulfillment delivery (dinkuskit/payments#125).
  *
- * When a store configures a fulfillment endpoint, Payments POSTs one JSON
- * payload per verified paid Stripe Checkout completion so an external
- * digital ledger can credit the entitlement named by the attempt's
- * entitlement metadata. Deliveries are signed with HMAC-SHA256 in the
- * Stripe-style `t=<unix seconds>,v1=<hex>` header over `<timestamp>.<body>`,
- * carry the deterministic idempotency key `stripe:<provider event id>`, and
- * are claimed before sending so a duplicate provider event never
- * double-credits. Commerce reconciliation stays authoritative for orders;
- * this hook only notifies.
+ * When one store opts in, Payments POSTs one JSON payload per verified paid
+ * Stripe Checkout completion for that store only, so an external digital
+ * ledger can credit the entitlement named by the attempt's entitlement
+ * metadata. The recipient is bound to the single site that opted in: a
+ * payload for a different site is refused before claiming, signing, or
+ * network I/O, so one store's endpoint never receives another store's paid
+ * events. Deliveries are signed with HMAC-SHA256 in the Stripe-style
+ * `t=<unix seconds>,v1=<hex>` header over `<timestamp>.<body>` and carry the
+ * deterministic idempotency key `stripe:<provider event id>`.
+ *
+ * Delivery is at-least-once. Sender-side claiming stops a duplicate
+ * provider event from being sent twice in the normal path, but a receiver
+ * can commit a credit and then lose its response (or exceed the delivery
+ * timeout), after which the same notice is sent again. Receivers MUST
+ * therefore atomically deduplicate on `X-Dinkus-Idempotency-Key` — record
+ * the key in the same transaction as the credit and treat a repeat key as
+ * already credited. Commerce reconciliation stays authoritative for
+ * orders; this hook only notifies.
  */
 import { canonicalizeEntitlementMetadata, type EntitlementMetadata } from "./entitlement-metadata.js";
 import type { Mode } from "../hosted/connection.js";
@@ -22,6 +31,13 @@ export const FULFILLMENT_EVENT_TYPE = "payments.fulfillment.paid";
 export const FULFILLMENT_SIGNATURE_TOLERANCE_SECONDS = 300;
 export const FULFILLMENT_TIMEOUT_MS = 5000;
 export const FULFILLMENT_MAX_BODY_BYTES = 16 * 1024;
+/**
+ * How long one delivery claim owns its idempotency key. A Worker that dies
+ * after claiming but before completing or releasing leaves the claim
+ * recoverable: once the lease lapses, a provider retry atomically takes the
+ * claim over and delivers under the same stable idempotency key.
+ */
+export const FULFILLMENT_CLAIM_LEASE_MS = 60000;
 
 export interface FulfillmentPayload {
   readonly type: typeof FULFILLMENT_EVENT_TYPE;
@@ -170,22 +186,103 @@ export function validateFulfillmentUrl(raw: string, options: { allowLocalhost?: 
 }
 
 /**
- * Delivery claim store. `claim` must be atomic: it returns true only for the
- * first caller for a key. A failed send `release`s the claim so the
- * provider's retry can deliver; a 2xx `complete`s it permanently.
+ * The outcome of one atomic claim attempt. `already_delivered` is final.
+ * `in_flight` means a live claim inside its lease owns the key: the caller
+ * must fail retryably, never report the notice as delivered. `claimed`
+ * covers a fresh claim and the takeover of a claim whose lease lapsed
+ * (its Worker died before completing or releasing).
+ */
+export type FulfillmentClaimResult =
+  | { state: "claimed" }
+  | { state: "already_delivered" }
+  | { state: "in_flight" };
+
+/**
+ * Delivery claim store. Each claim carries a unique per-attempt
+ * `claimToken` and a lease: `claim` must be atomic, must report a completed
+ * delivery as `already_delivered`, a live in-flight claim as `in_flight`,
+ * and must hand a stale claim (claimed at or before `nowMs - leaseMs`)
+ * over to the new token. `release` and `complete` are fenced on the token
+ * so a slow earlier Worker cannot release or finish a newer claim.
  */
 export interface FulfillmentDeliveryStore {
-  claim(idempotencyKey: string): boolean | Promise<boolean>;
-  release(idempotencyKey: string): void | Promise<void>;
-  complete(idempotencyKey: string): void | Promise<void>;
+  claim(idempotencyKey: string, claimToken: string, nowMs: number, leaseMs: number): FulfillmentClaimResult | Promise<FulfillmentClaimResult>;
+  release(idempotencyKey: string, claimToken: string): void | Promise<void>;
+  complete(idempotencyKey: string, claimToken: string): void | Promise<void>;
 }
 
 export function createInMemoryFulfillmentDeliveryStore(): FulfillmentDeliveryStore {
-  const claimed = new Set<string>();
+  const rows = new Map<string, { claimToken: string; claimedAt: number; deliveredAt: number | null }>();
   return {
-    claim: key => claimed.has(key) ? false : (claimed.add(key), true),
-    release: key => { claimed.delete(key); },
-    complete: () => {},
+    claim(key, claimToken, nowMs, leaseMs) {
+      const row = rows.get(key);
+      if (!row) {
+        rows.set(key, { claimToken, claimedAt: nowMs, deliveredAt: null });
+        return { state: "claimed" };
+      }
+      if (row.deliveredAt !== null) return { state: "already_delivered" };
+      if (nowMs - row.claimedAt < leaseMs) return { state: "in_flight" };
+      row.claimToken = claimToken;
+      row.claimedAt = nowMs;
+      return { state: "claimed" };
+    },
+    release(key, claimToken) {
+      const row = rows.get(key);
+      if (row && row.deliveredAt === null && row.claimToken === claimToken) rows.delete(key);
+    },
+    complete(key, claimToken) {
+      const row = rows.get(key);
+      if (row && row.deliveredAt === null && row.claimToken === claimToken) row.deliveredAt = Date.now();
+    },
+  };
+}
+
+export type FulfillmentDeliveryRow = Record<string, string | number | null> & {
+  claimedAt: number;
+  deliveredAt: number | null;
+};
+
+/** The slice of Durable Object SQLite the durable claim store needs. */
+export interface FulfillmentSqlStorage {
+  exec(query: string, ...binds: Array<string | number | null>): { rowsWritten: number; toArray(): FulfillmentDeliveryRow[] };
+}
+
+/**
+ * Durable claim store over the `fulfillment_deliveries` table
+ * (`idempotency_key` primary key, `claim_token`, `claimed_at`,
+ * `delivered_at`). Takeover is one conditional UPDATE keyed on the lapsed
+ * lease, and `complete`/`release` match the claim token, so a crashed
+ * Worker's unfinished row is recovered by the provider's retry instead of
+ * swallowing every later delivery as a false duplicate.
+ */
+export function createSqlFulfillmentDeliveryStore(sql: FulfillmentSqlStorage): FulfillmentDeliveryStore {
+  return {
+    claim(key, claimToken, nowMs, leaseMs) {
+      const inserted = sql.exec(
+        "INSERT OR IGNORE INTO fulfillment_deliveries (idempotency_key,claim_token,claimed_at,delivered_at) VALUES (?,?,?,NULL)",
+        key, claimToken, nowMs,
+      ).rowsWritten === 1;
+      if (inserted) return { state: "claimed" };
+      const row = sql.exec(
+        "SELECT claimed_at AS claimedAt, delivered_at AS deliveredAt FROM fulfillment_deliveries WHERE idempotency_key=?",
+        key,
+      ).toArray()[0];
+      // A missing row here lost a release race; fail retryably, not delivered.
+      if (!row) return { state: "in_flight" };
+      if (row.deliveredAt !== null) return { state: "already_delivered" };
+      if (nowMs - row.claimedAt < leaseMs) return { state: "in_flight" };
+      const taken = sql.exec(
+        "UPDATE fulfillment_deliveries SET claim_token=?, claimed_at=? WHERE idempotency_key=? AND delivered_at IS NULL AND claimed_at<=?",
+        claimToken, nowMs, key, nowMs - leaseMs,
+      ).rowsWritten === 1;
+      return taken ? { state: "claimed" } : { state: "in_flight" };
+    },
+    release(key, claimToken) {
+      sql.exec("DELETE FROM fulfillment_deliveries WHERE idempotency_key=? AND claim_token=? AND delivered_at IS NULL", key, claimToken);
+    },
+    complete(key, claimToken) {
+      sql.exec("UPDATE fulfillment_deliveries SET delivered_at=? WHERE idempotency_key=? AND claim_token=? AND delivered_at IS NULL", Date.now(), key, claimToken);
+    },
   };
 }
 
@@ -196,25 +293,48 @@ export type FulfillmentDeliveryResult =
 export function createFulfillmentDispatcher(options: {
   url: string;
   secret: string;
+  /** The one site whose store opted in to this endpoint; every other site is refused before claiming, signing, or network I/O. */
+  siteId: string;
+  /** Re-checked on each delivery, so a retry after authorization is withdrawn is refused before network I/O. */
+  authorizeSite?: (siteId: string) => boolean | Promise<boolean>;
   store: FulfillmentDeliveryStore;
   fetch?: (url: string, init: RequestInit) => Promise<Response>;
   now?: () => number;
   timeoutMs?: number;
+  leaseMs?: number;
+  newClaimToken?: () => string;
   allowLocalhost?: boolean;
 }): { deliver(payload: FulfillmentPayload): Promise<FulfillmentDeliveryResult> } {
   const url = validateFulfillmentUrl(options.url, { allowLocalhost: options.allowLocalhost });
   if (!options.secret) throw new FulfillmentError("fulfillment_secret_missing");
+  if (typeof options.siteId !== "string" || options.siteId.length === 0 || options.siteId.length > 200) {
+    throw new FulfillmentError("invalid_fulfillment_site");
+  }
   const timeoutMs = options.timeoutMs ?? FULFILLMENT_TIMEOUT_MS;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 30000) throw new FulfillmentError("invalid_fulfillment_timeout");
+  const leaseMs = options.leaseMs ?? FULFILLMENT_CLAIM_LEASE_MS;
+  if (!Number.isSafeInteger(leaseMs) || leaseMs < 1000 || leaseMs > 600000) throw new FulfillmentError("invalid_fulfillment_lease");
   const doFetch = options.fetch ?? ((target: string, init: RequestInit) => fetch(target, init));
   const now = options.now ?? Date.now;
+  const newClaimToken = options.newClaimToken ?? (() => crypto.randomUUID());
   return {
     async deliver(payload) {
       if (payload.idempotencyKey !== fulfillmentIdempotencyKey(payload.providerEventId)) throw new FulfillmentError("invalid_fulfillment_payload");
       const body = serializeFulfillmentPayload(payload);
-      if (!await options.store.claim(payload.idempotencyKey)) {
+      // Recipient binding is decided before the claim, the signature, and
+      // the request: another store's event is never signed or sent here.
+      const authorized = payload.siteId === options.siteId &&
+        (options.authorizeSite ? await options.authorizeSite(payload.siteId) : true);
+      if (!authorized) throw new FulfillmentError("fulfillment_site_not_authorized");
+      const claimToken = newClaimToken();
+      if (typeof claimToken !== "string" || claimToken.length === 0 || claimToken.length > 200) throw new FulfillmentError("invalid_fulfillment_claim");
+      const claim = await options.store.claim(payload.idempotencyKey, claimToken, now(), leaseMs);
+      if (claim.state === "already_delivered") {
         return { delivered: false, duplicate: true, idempotencyKey: payload.idempotencyKey };
       }
+      // A live claim owns this key; its outcome is not known yet, so the
+      // provider must retry rather than record a false success.
+      if (claim.state === "in_flight") throw new FulfillmentError("fulfillment_in_flight");
       try {
         const signature = await signFulfillmentPayload(body, options.secret, Math.floor(now() / 1000));
         const response = await doFetch(url.href, {
@@ -229,12 +349,28 @@ export function createFulfillmentDispatcher(options: {
           body,
         });
         if (response.status < 200 || response.status >= 300) throw new FulfillmentError("fulfillment_delivery_failed");
-        await options.store.complete(payload.idempotencyKey);
+        await options.store.complete(payload.idempotencyKey, claimToken);
         return { delivered: true, idempotencyKey: payload.idempotencyKey, status: response.status };
       } catch (error) {
-        await options.store.release(payload.idempotencyKey);
+        await options.store.release(payload.idempotencyKey, claimToken);
         throw error instanceof FulfillmentError ? error : new FulfillmentError("fulfillment_delivery_failed");
       }
     },
+  };
+}
+
+/**
+ * The fulfillment port for one opted-in site: payloads for every other
+ * site resolve without touching the dispatcher, so stores that did not
+ * opt in keep wake-only behavior and their events are never signed or
+ * sent to the opted-in store's endpoint.
+ */
+export function createSiteBoundFulfillmentPort(
+  dispatcher: { deliver(payload: FulfillmentPayload): Promise<FulfillmentDeliveryResult> },
+  siteId: string,
+): { deliver(payload: FulfillmentPayload): Promise<FulfillmentDeliveryResult | undefined> } {
+  if (typeof siteId !== "string" || siteId.length === 0 || siteId.length > 200) throw new FulfillmentError("invalid_fulfillment_site");
+  return {
+    deliver: payload => payload.siteId === siteId ? dispatcher.deliver(payload) : Promise.resolve(undefined),
   };
 }

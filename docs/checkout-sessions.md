@@ -96,11 +96,24 @@ Existing onboarding times stay milliseconds.
   without entitlement metadata keep their previous canonical form,
   fingerprint, and Stripe wire bytes. Legacy requests cannot carry it.
   Authorize.net has no metadata channel and ignores it.
-- Stores may opt in to a post-payment fulfillment webhook for external
-  digital ledgers by setting both `FULFILLMENT_WEBHOOK_URL` and
-  `FULFILLMENT_WEBHOOK_SECRET` on the hosted Worker (setting only one fails
-  closed). After the authoritative retrieve and the durable wake, a verified
-  `checkout.session.completed` whose session is `complete`/`paid` POSTs one
+- One store may opt in to a post-payment fulfillment webhook for an
+  external digital ledger by setting `FULFILLMENT_WEBHOOK_URL`,
+  `FULFILLMENT_WEBHOOK_SECRET`, and `FULFILLMENT_WEBHOOK_SITE_ID` on the
+  hosted Worker (setting some but not all fails closed). The URL and secret
+  are Worker-wide, so the site id binds the recipient to the single store
+  that opted in: the binding is read fresh on each webhook and checked
+  against the event's store before claiming, signing, or network I/O, so
+  another store's paid events, amounts, and entitlement metadata are never
+  signed or sent to that endpoint, and a retry after the binding is
+  withdrawn or moved sends nothing. Stores that did not opt in keep
+  wake-only behavior. After the authoritative retrieve and the durable
+  wake, a verified `checkout.session.completed` whose incoming session is
+  `complete`/`paid` is only a candidate: Payments then runs the same
+  authoritative lookup as checkout status, which proves paid only from a
+  succeeded PaymentIntent, and dispatches nothing while that check is
+  still processing, unavailable, or otherwise unconfirmed — the webhook
+  instead fails retryably (HTTP 503, `payment_not_confirmed`) so Stripe
+  redelivers once the payment settles. A confirmed payment POSTs one
   bounded JSON payload (`payments.fulfillment.paid`) carrying the
   deterministic idempotency key `stripe:<provider event id>`, `attemptId`,
   binding, site, USD amount, mode plus `testMode`, and the validated
@@ -113,12 +126,27 @@ Existing onboarding times stay milliseconds.
   HTTP, credentials, fragments, and loopback/private/link-local hosts are
   rejected (loopback HTTP only behind the dispatcher's explicit
   `allowLocalhost` development opt-in). Delivery is claimed in the
-  `fulfillment_deliveries` table before sending, completed on a 2xx, and
-  released on failure, so a duplicate provider event never double-credits
-  and a failed delivery is retried by Stripe's webhook retry (a failed
-  fulfillment is not HTTP 200, while wake insertion dedupes the retry).
-  Commerce reconciliation remains authoritative for orders; the hook only
-  notifies, and with no endpoint configured behavior is unchanged.
+  `fulfillment_deliveries` table before sending under a unique claim token
+  with a 60-second lease: a row with `delivered_at` set is final and a
+  duplicate provider event then succeeds without resending; a row still
+  inside its lease makes the webhook fail retryably (HTTP 503,
+  `fulfillment_in_flight`), never a false success; once the lease lapses —
+  for example the Worker died after claiming but before completing — a
+  retry atomically takes the claim over and delivers under the same stable
+  idempotency key, while `complete` and `release` stay fenced on the claim
+  token so a slow earlier Worker cannot finish or free a newer claim. A
+  failed send releases its own claim, so Stripe's webhook retry redelivers
+  (a failed fulfillment is not HTTP 200, while wake insertion dedupes the
+  retry). **Delivery is at-least-once, not exactly-once.** A ledger can
+  commit a credit and then lose its response or exceed the five-second
+  delivery timeout, after which Payments sends the same notice again, so
+  sender-side claiming alone cannot promise one credit. Receivers MUST
+  atomically deduplicate on `X-Dinkus-Idempotency-Key`: record the key in
+  the same transaction as the credit (for example insert-if-absent on a
+  unique key) and answer a repeat key as already credited without crediting
+  again. Commerce reconciliation remains authoritative for orders; the
+  hook only notifies, and with no endpoint configured behavior is
+  unchanged.
 - Webhooks verify the original `Uint8Array` with Stripe
   `constructEventAsync` (WebCrypto) before any event field is read. Connected
   account events require signed `event.account`. The `Stripe-Account` header

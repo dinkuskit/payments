@@ -2,7 +2,7 @@ import Stripe from "stripe";
 import type { Mode } from "../hosted/connection.js";
 import type { AttemptRecord } from "./sessions.js";
 import type { WakeContext } from "./wakes.js";
-import { createFulfillmentPayload, type FulfillmentPayload } from "./fulfillment.js";
+import { createFulfillmentPayload, FulfillmentError, type FulfillmentPayload } from "./fulfillment.js";
 
 export class WebhookError extends Error {}
 
@@ -46,6 +46,12 @@ export function createWebhookHandler(options: {
   verify(payload: Uint8Array, signature: string): Promise<Stripe.Event>;
   readAttempt(attemptId: string): AttemptRecord | null;
   retrieveAndMatch(record: AttemptRecord): Promise<void>;
+  /**
+   * The authoritative paid check (the lookup path's succeeded-PaymentIntent
+   * proof). Required for fulfillment: without it, or when it cannot confirm
+   * payment yet, no fulfillment notice is claimed, signed, or sent.
+   */
+  confirmPaid?(record: AttemptRecord): Promise<boolean>;
   wake: WakePort;
   mode: Mode;
   /** Opt-in: absent means no fulfillment delivery and unchanged wake-only behavior. */
@@ -77,12 +83,18 @@ export function createWebhookHandler(options: {
       mode: record.mode,
     };
     await options.wake.wake(context);
-    // Fulfillment fires only on a verified paid completion, after the
-    // authoritative retrieve above and the durable wake. A delivery failure
-    // propagates so Stripe retries; wake insertion and the fulfillment
-    // claim both dedupe that retry.
+    // Fulfillment fires only on a paid completion the authoritative lookup
+    // confirms: the incoming snapshot's complete/paid shape selects the
+    // candidate, then `confirmPaid` must prove a succeeded PaymentIntent
+    // before the notice is claimed, signed, or sent. While payment is
+    // still processing or the lookup is unavailable the handler fails
+    // retryably, so Stripe redelivers once the payment settles; wake
+    // insertion dedupes that retry. A delivery failure likewise propagates.
     if (options.fulfillment && event.type === "checkout.session.completed" &&
         session.status === "complete" && session.payment_status === "paid") {
+      if (!options.confirmPaid || !await options.confirmPaid(record)) {
+        throw new FulfillmentError("payment_not_confirmed");
+      }
       await options.fulfillment.deliver(createFulfillmentPayload({
         providerEventId: event.id,
         attemptId: record.attemptId,

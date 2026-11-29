@@ -2,7 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { storeReturnPages, type ReturnPages } from "../checkout/return-pages.js";
 import { CheckoutError, createCheckoutSessionService, type AttemptRecord } from "../checkout/sessions.js";
 import { createStripeWebhookVerifier, createWebhookHandler, WebhookError } from "../checkout/webhook.js";
-import { createFulfillmentDispatcher, FulfillmentError } from "../checkout/fulfillment.js";
+import { createFulfillmentDispatcher, createSiteBoundFulfillmentPort, createSqlFulfillmentDeliveryStore, FulfillmentError, type FulfillmentDeliveryRow } from "../checkout/fulfillment.js";
 import { assertCommercePaymentWake, assertWakeContext, consumeWakeBatch, WakeError, type CommercePaymentWake, type ReconciliationResult, type WakeContext, type WakeEventStore } from "../checkout/wakes.js";
 import { ConnectionError, createConnectionService, type CheckoutBinding, type Connection, type Principal, type Status, type TestOrderEvidence } from "../hosted/connection.js";
 import { createAccountAuthenticator } from "../hosted/auth.js";
@@ -84,7 +84,11 @@ export class PaymentConnection extends DurableObject<Env> {
     sql.exec("CREATE TABLE IF NOT EXISTS playground_rate_hits (bucket TEXT NOT NULL, at INTEGER NOT NULL)");
     sql.exec("CREATE INDEX IF NOT EXISTS playground_rate_hits_bucket ON playground_rate_hits (bucket, at)");
     // Fulfillment claims keyed by the deterministic idempotency key; a row with delivered_at set is final.
-    sql.exec("CREATE TABLE IF NOT EXISTS fulfillment_deliveries (idempotency_key TEXT PRIMARY KEY, claimed_at INTEGER NOT NULL, delivered_at INTEGER)");
+    // An unfinished row is a leased claim: claim_token fences its owner and claimed_at bounds the lease.
+    sql.exec("CREATE TABLE IF NOT EXISTS fulfillment_deliveries (idempotency_key TEXT PRIMARY KEY, claim_token TEXT, claimed_at INTEGER NOT NULL, delivered_at INTEGER)");
+    if (!sql.exec<{ name: string }>("PRAGMA table_info(fulfillment_deliveries)").toArray().some(column => column.name === "claim_token")) {
+      sql.exec("ALTER TABLE fulfillment_deliveries ADD COLUMN claim_token TEXT");
+    }
     this.wakeEvents = {
       pending: batchLimit => sql.exec<WakeRow>(
         "SELECT event_id AS eventId, attempt_id AS attemptId, site_id AS siteId, binding_ref AS bindingRef, stripe_account_id AS stripeAccountId, authorize_net_merchant_id AS authorizeNetMerchantId, mode FROM checkout_wake_events WHERE acknowledged_at IS NULL AND set_aside_at IS NULL ORDER BY received_at ASC LIMIT ?",
@@ -553,23 +557,30 @@ export class PaymentConnection extends DurableObject<Env> {
     const checkout = this.checkout();
     const sql = this.ctx.storage.sql;
     const verifier = createStripeWebhookVerifier({ apiKey: this.env.STRIPE_API_KEY, webhookSecret: this.env.STRIPE_WEBHOOK_SECRET });
+    // The endpoint and its secret are Worker-wide, so delivery also needs the
+    // one site that opted in; read fresh on each webhook so a retry after the
+    // binding is withdrawn or moved is refused before signing or network I/O.
     const fulfillmentUrl = this.env.FULFILLMENT_WEBHOOK_URL, fulfillmentSecret = this.env.FULFILLMENT_WEBHOOK_SECRET;
-    if (Boolean(fulfillmentUrl) !== Boolean(fulfillmentSecret)) throw new FulfillmentError("fulfillment_unconfigured");
-    const fulfillment = fulfillmentUrl && fulfillmentSecret ? (() => {
+    const fulfillmentSiteId = this.env.FULFILLMENT_WEBHOOK_SITE_ID;
+    const fulfillmentSettings = [fulfillmentUrl, fulfillmentSecret, fulfillmentSiteId];
+    if (fulfillmentSettings.some(Boolean) && !fulfillmentSettings.every(Boolean)) throw new FulfillmentError("fulfillment_unconfigured");
+    if (fulfillmentSiteId === PLAYGROUND_SITE_ID) throw new FulfillmentError("fulfillment_unconfigured");
+    const fulfillment = fulfillmentUrl && fulfillmentSecret && fulfillmentSiteId ? (() => {
       const dispatcher = createFulfillmentDispatcher({
-        url: fulfillmentUrl, secret: fulfillmentSecret,
-        store: {
-          claim: key => sql.exec("INSERT OR IGNORE INTO fulfillment_deliveries (idempotency_key,claimed_at,delivered_at) VALUES (?, ?,NULL)", key, Date.now()).rowsWritten === 1,
-          release: key => { sql.exec("DELETE FROM fulfillment_deliveries WHERE idempotency_key=? AND delivered_at IS NULL", key); },
-          complete: key => { sql.exec("UPDATE fulfillment_deliveries SET delivered_at=? WHERE idempotency_key=?", Date.now(), key); },
-        },
+        url: fulfillmentUrl, secret: fulfillmentSecret, siteId: fulfillmentSiteId,
+        store: createSqlFulfillmentDeliveryStore({
+          exec: (query, ...binds) => sql.exec<FulfillmentDeliveryRow>(query, ...binds),
+        }),
       });
-      return { deliver: (payload: Parameters<typeof dispatcher.deliver>[0]) => payload.siteId === PLAYGROUND_SITE_ID ? Promise.resolve() : dispatcher.deliver(payload) };
+      // Stores that did not opt in keep wake-only behavior: their paid events
+      // are never signed or sent to the opted-in store's endpoint.
+      return createSiteBoundFulfillmentPort(dispatcher, fulfillmentSiteId);
     })() : undefined;
     await createWebhookHandler({
       verify: (bytes, header) => verifier.verify(bytes, header),
       readAttempt: attemptId => checkout.readAttempt(attemptId),
       retrieveAndMatch: record => checkout.retrieveAndMatch(record),
+      confirmPaid: record => checkout.confirmPaid(record),
       wake: {
         async wake(context) {
           assertWakeContext(context);
