@@ -39,7 +39,11 @@ Chain of evidence:
 | Generic 400 / 500 / lost response / network at $0.50 | still `unknown`, claim kept with no terminal marker; same-key retry recovers the one session | *generic Stripe 400…*, *Stripe API 500…*, *lost $0.50 creation response…*, *generic Stripe failures are never conclusive* |
 | $0.50 exactly at the minimum | creates normally (`open`) | *a $0.50 checkout at the processor minimum creates normally* |
 | Absence (no attempt) | still `unknown`, never an invented `not-created` fence | pre-existing *lookup absence then ensureSession cannot invent a terminal not-created fence* (still green) |
+| Rows already in `checkout_attempts` before `terminalRejection` existed (main `c38d719` claim shape, inserted as SQL `value`) | an open row loads and settles paid with the same stored fields; a session-less row recovers one same-key session and gains no marker; a below-minimum row answers `unknown` until Stripe refuses again, then `not-created`, and a new $0.98 attempt opens | *pre-change checkout rows still load, settle, and recover…* |
 
-Results (this branch): `npm test` 352/352, `test:runtime` 46/46,
+Results (this branch): `npm test` 353/353, `test:runtime` 46/46,
 `test:plugin-runtime` 37/37, `typecheck` clean, `audit:repo` clean,
 `bin/verify-payments quick` passed, `build` + `plugin:validate` passed.
+The compatibility repair re-ran `npm test` (353/353), `npm run typecheck`,
+`npm run audit:repo` (`public_repository_contract=clean`), and `git diff --check`.
+The runtime, plugin-runtime, quick, and build counts above are from the previous head.
