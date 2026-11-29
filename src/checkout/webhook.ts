@@ -42,6 +42,14 @@ export function createWebhookHandler(options: {
   retrieveAndMatch(record: AttemptRecord): Promise<void>;
   wake: WakePort;
   mode: Mode;
+  /**
+   * Self-hosted direct mode (docs/self-hosting.md): events on the key's own
+   * account carry no `account` field, because no connected account exists.
+   * The signed destination, attempt/binding/site metadata, and lookup still
+   * bind the event to its stored attempt. Connect mode (the hosted default)
+   * still requires the signed `account` to equal the bound account.
+   */
+  direct?: boolean;
 }) {
   return async (payload: Uint8Array, signature: string, stripeAccountHeader: string | null): Promise<void> => {
     const event = await options.verify(payload, signature);
@@ -56,9 +64,16 @@ export function createWebhookHandler(options: {
     if (session.metadata?.dinkus_binding !== record.bindingRef) throw new WebhookError("binding_mismatch");
     if (session.metadata?.dinkus_site !== record.siteId) throw new WebhookError("site_mismatch");
     if (event.livemode !== (options.mode === "live") || session.livemode !== event.livemode) throw new WebhookError("mode_mismatch");
-    if (!event.account) throw new WebhookError("account_unsigned");
-    if (event.account !== record.stripeAccountId) throw new WebhookError("account_mismatch");
-    if (stripeAccountHeader && stripeAccountHeader !== event.account) throw new WebhookError("account_mismatch");
+    if (options.direct === true) {
+      // Own-account events carry neither `account` nor a Stripe-Account header;
+      // a present value must still name the bound account.
+      if (event.account && event.account !== record.stripeAccountId) throw new WebhookError("account_mismatch");
+      if (stripeAccountHeader && stripeAccountHeader !== record.stripeAccountId) throw new WebhookError("account_mismatch");
+    } else {
+      if (!event.account) throw new WebhookError("account_unsigned");
+      if (event.account !== record.stripeAccountId) throw new WebhookError("account_mismatch");
+      if (stripeAccountHeader && stripeAccountHeader !== event.account) throw new WebhookError("account_mismatch");
+    }
     await options.retrieveAndMatch(record);
     const context: WakeContext = {
       eventId: event.id,

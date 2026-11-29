@@ -4,7 +4,7 @@ import { CheckoutError, createCheckoutSessionService, type AttemptRecord } from 
 import { createStripeWebhookVerifier, createWebhookHandler, WebhookError } from "../checkout/webhook.js";
 import { assertCommercePaymentWake, assertWakeContext, consumeWakeBatch, WakeError, type CommercePaymentWake, type ReconciliationResult, type WakeContext, type WakeEventStore } from "../checkout/wakes.js";
 import { ConnectionError, createConnectionService, type CheckoutBinding, type Connection, type Principal, type Status, type TestOrderEvidence } from "../hosted/connection.js";
-import { createAccountAuthenticator } from "../hosted/auth.js";
+import { assertIdentityConfiguration, createAccountAuthenticator } from "../hosted/auth.js";
 import { createHostedHandler } from "../hosted/http.js";
 import { authorizeNetPayPagePath } from "../hosted/manifest.js";
 import { payPageAttemptId } from "../authorize-net/checkout.js";
@@ -23,6 +23,7 @@ import {
   playgroundTenantLimit,
 } from "../checkout/playground.js";
 import { createStripeOnboarding } from "../stripe/onboarding.js";
+import { createStripeDirectOnboarding } from "../stripe/direct.js";
 import {
   authorizeNetEndpoints,
   authorizeNetStoreTag,
@@ -46,6 +47,16 @@ const SAME_PAID_CHECKOUT = "w.attempt_id=p.attempt_id AND w.binding_ref=p.bindin
 
 function receivingAccount(binding: CheckoutBinding): string {
   return binding.providerId === "authorize_net" ? binding.authorizeNetMerchantId : binding.stripeAccountId;
+}
+
+/**
+ * Self-hosted direct mode (docs/self-hosting.md): the Stripe secret key is
+ * the receiving account's own key and no Connect platform exists, so the
+ * onboarding return/refresh URLs are not required. Only the exact value
+ * "true" enables it; every other value keeps the hosted Connect behavior.
+ */
+function stripeDirect(env: Env): boolean {
+  return (env.STRIPE_DIRECT_MODE as string) === "true" && (env.PAYMENT_PROVIDER as string) !== "authorize_net";
 }
 
 export class PaymentConnection extends DurableObject<Env> {
@@ -121,7 +132,10 @@ export class PaymentConnection extends DurableObject<Env> {
           accountStatus: async () => { throw new ConnectionError("stripe_unconfigured"); },
           createLink: async () => { throw new ConnectionError("stripe_unconfigured"); },
         }
-        : createStripeOnboarding({ apiKey: this.env.STRIPE_API_KEY, mode: "test", returnUrl: this.env.ONBOARDING_RETURN_URL, refreshUrl: this.env.ONBOARDING_REFRESH_URL }),
+        : stripeDirect(this.env)
+          // Direct mode binds the account the secret key owns; it never creates a Connect account.
+          ? createStripeDirectOnboarding({ apiKey: this.env.STRIPE_API_KEY, mode: "test" })
+          : createStripeOnboarding({ apiKey: this.env.STRIPE_API_KEY, mode: "test", returnUrl: this.env.ONBOARDING_RETURN_URL, refreshUrl: this.env.ONBOARDING_REFRESH_URL }),
       providerId: (this.env.PAYMENT_PROVIDER as string) === "authorize_net" ? "authorize_net" : "stripe",
       authorizeNetMerchantId: (this.env.AUTHORIZE_NET_MERCHANT_ID as string) || this.env.AUTHORIZE_NET_API_LOGIN_ID,
     });
@@ -147,7 +161,7 @@ export class PaymentConnection extends DurableObject<Env> {
       provider: playground
         // Fails closed with stripe_mode_mismatch unless the playground key is sk_test_.
         ? createStripeCheckout({ apiKey: assertPlaygroundStripeKey(this.env.STRIPE_PLAYGROUND_SECRET_KEY), mode: "test", ownAccountId: PLAYGROUND_STRIPE_ACCOUNT_ID })
-        : createStripeCheckout({ apiKey: this.env.STRIPE_API_KEY, mode: "test" }),
+        : createStripeCheckout({ apiKey: this.env.STRIPE_API_KEY, mode: "test", ...(stripeDirect(this.env) ? { direct: true as const } : {}) }),
     });
   }
   /**
@@ -321,7 +335,8 @@ export class PaymentConnection extends DurableObject<Env> {
   }
   async connectionDiagnostics(principal: Principal) { return this.connection().diagnostics(principal); }
   async providerIdentityDiagnostic(principal: Principal): Promise<ProviderIdentityDiagnostic> {
-    if ((this.env.PAYMENT_PROVIDER as string) === "authorize_net") {
+    // Connect-only diagnostic: in direct mode the key is the merchant's own.
+    if (stripeDirect(this.env) || (this.env.PAYMENT_PROVIDER as string) === "authorize_net") {
       throw new ConnectionError("diagnostic_unavailable");
     }
     const operatorAccount = this.env.STRIPE_DIAGNOSTIC_OPERATOR_ACCOUNT;
@@ -554,6 +569,7 @@ export class PaymentConnection extends DurableObject<Env> {
       verify: (bytes, header) => verifier.verify(bytes, header),
       readAttempt: attemptId => checkout.readAttempt(attemptId),
       retrieveAndMatch: record => checkout.retrieveAndMatch(record),
+      ...(stripeDirect(this.env) ? { direct: true as const } : {}),
       wake: {
         async wake(context) {
           assertWakeContext(context);
@@ -710,11 +726,21 @@ export default {
       });
     }
     const authorizeNet = (env.PAYMENT_PROVIDER as string) === "authorize_net";
-    const issuerConfigured = Boolean(env.ACCOUNT_ISSUER && env.ACCOUNT_AUDIENCE && env.ACCOUNT_JWKS_URL);
+    const identity = { issuer: env.ACCOUNT_ISSUER, audience: env.ACCOUNT_AUDIENCE, jwksUrl: env.ACCOUNT_JWKS_URL };
+    const issuerConfigured = Boolean(identity.issuer && identity.audience && identity.jwksUrl);
     const authorizeNetConfigured = env.AUTHORIZE_NET_MODE === "test" && Boolean(env.AUTHORIZE_NET_API_LOGIN_ID && env.AUTHORIZE_NET_TRANSACTION_KEY && env.AUTHORIZE_NET_SIGNATURE_KEY);
-    const stripeConfigured = Boolean(env.STRIPE_API_KEY && env.ONBOARDING_RETURN_URL && env.ONBOARDING_REFRESH_URL);
+    // Direct self-hosted Stripe needs no Connect platform secrets (onboarding
+    // return/refresh URLs); connect mode requires them, as before.
+    const stripeConfigured = stripeDirect(env) ? Boolean(env.STRIPE_API_KEY) : Boolean(env.STRIPE_API_KEY && env.ONBOARDING_RETURN_URL && env.ONBOARDING_REFRESH_URL);
     if (!issuerConfigured || (authorizeNet ? !authorizeNetConfigured : !stripeConfigured)) {
       return Response.json({ error: "payments_service_unconfigured" }, { status: 503, headers: { "Cache-Control": "no-store" } });
+    }
+    // Invalid or non-HTTPS identity settings fail closed with a clear code,
+    // before any pass is trusted.
+    try {
+      assertIdentityConfiguration(identity);
+    } catch {
+      return Response.json({ error: "invalid_identity_configuration" }, { status: 503, headers: { "Cache-Control": "no-store" } });
     }
     try {
       return await createHostedHandler({

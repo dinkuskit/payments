@@ -23,3 +23,5 @@
   session/status behavior, actual local installation proof and seeded harness limits.
 - [CLI specification](CLI-SPEC.md): `dinkus-payments` command-line client for
   the hosted API, its output contract, non-goals, and locked decisions.
+- [Self-hosting](self-hosting.md): run the Payments Worker on your own
+  Cloudflare account with your own pass-service issuer and merchant keys.

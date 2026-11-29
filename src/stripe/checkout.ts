@@ -47,10 +47,16 @@ export function createStripeCheckout(options: {
    * sandbox), calls for that account go direct, without a Stripe-Account header.
    */
   ownAccountId?: string;
+  /**
+   * Self-hosted direct mode (docs/self-hosting.md): the key is the receiving
+   * account's own secret key, so no call carries a Stripe-Account header.
+   * Connect mode (the hosted default) always sends one for the bound account.
+   */
+  direct?: boolean;
 }): CheckoutProvider {
   if (!options.apiKey.startsWith(options.mode === "test" ? "sk_test_" : "sk_live_")) throw new Error("stripe_mode_mismatch");
   const accountOption = (stripeAccountId: string) =>
-    options.ownAccountId !== undefined && stripeAccountId === options.ownAccountId ? {} : { stripeAccount: stripeAccountId };
+    options.direct === true || (options.ownAccountId !== undefined && stripeAccountId === options.ownAccountId) ? {} : { stripeAccount: stripeAccountId };
   const stripe = createStripeClient(options.apiKey, options.mode, options.httpClient);
   return {
     async createSession(input) {

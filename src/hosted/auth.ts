@@ -5,8 +5,24 @@ import { SITE_ID_PATTERN } from "./manifest.js";
 
 type Scope = "payments:admin" | "payments:checkout";
 
+/**
+ * The owner-configured sign-in identity, validated before any pass is read.
+ * A self-hosted deployment points this at its own pass service; the hosted
+ * deployment leaves the account-service values in place. Anything that is
+ * not an HTTPS URL without embedded credentials fails closed, never with a
+ * low-level URL parsing error.
+ */
+export function assertIdentityConfiguration(config: { issuer: string; audience: string; jwksUrl: string }): void {
+  for (const value of [config.issuer, config.jwksUrl]) {
+    let url: URL;
+    try { url = new URL(value); } catch { throw new Error("invalid_identity_configuration"); }
+    if (url.protocol !== "https:" || !url.hostname || url.username || url.password || url.hash) throw new Error("invalid_identity_configuration");
+  }
+  if (typeof config.audience !== "string" || !config.audience) throw new Error("invalid_identity_configuration");
+}
+
 export function createAccountAuthenticator(config: { issuer: string; audience: string; jwksUrl: string }, key?: JWTVerifyGetKey) {
-  if (new URL(config.issuer).protocol !== "https:" || new URL(config.jwksUrl).protocol !== "https:" || !config.audience) throw new Error("invalid_identity_configuration");
+  assertIdentityConfiguration(config);
   const resolveKey = key ?? createRemoteJWKSet(new URL(config.jwksUrl));
   return async (request: Request, scope: Scope | readonly Scope[]): Promise<Principal> => {
     const bearer = request.headers.get("authorization")?.match(/^Bearer ([^\s]+)$/i)?.[1];

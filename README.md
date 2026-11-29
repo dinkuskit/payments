@@ -129,6 +129,10 @@ npm ci
 bin/verify-payments full
 ```
 
+To run this Worker on your own Cloudflare account instead of the hosted
+service, follow [the self-hosting guide](docs/self-hosting.md) and the
+`wrangler.selfhost.jsonc` template it starts from.
+
 Under construction. MIT licensed.
 
 ## Local verification

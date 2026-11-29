@@ -15,5 +15,11 @@ export default defineConfig({
       AUTHORIZE_NET_MERCHANT_ID: "synthetic-merchant",
     } },
   })],
-  test: { include: ["tests/runtime/*.test.ts"], maxWorkers: 1 },
+  test: {
+    include: ["tests/runtime/*.test.ts"],
+    // The self-hosted runtime runs only under vitest.selfhost.config.ts,
+    // which supplies its own issuer and direct-Stripe bindings.
+    exclude: ["**/node_modules/**", "**/dist/**", "**/cypress/**", "**/.{idea,git,cache,output,temp}/**", "tests/runtime/self-hosting.test.ts"],
+    maxWorkers: 1,
+  },
 });
