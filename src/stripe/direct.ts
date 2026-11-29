@@ -14,13 +14,31 @@ const record = (value: unknown): value is Record<string, unknown> => !!value && 
 export function createStripeDirectOnboarding(options: { apiKey: string; mode: Mode; httpClient?: Stripe.HttpClient }): OnboardingProvider {
   if (!options.apiKey.startsWith(options.mode === "test" ? "sk_test_" : "sk_live_")) throw new Error("stripe_mode_mismatch");
   const stripe = createStripeClient(options.apiKey, options.mode, options.httpClient);
+  // Cached per provider instance (one key, one Worker): resolve the key's own
+  // account once; a failure clears the cache so a retry can re-resolve.
+  let ownAccountPromise: Promise<string> | null = null;
+  const resolveOwnAccount = (): Promise<string> => {
+    if (!ownAccountPromise) {
+      ownAccountPromise = (async () => {
+        const account = await stripe.accounts.retrieveCurrent();
+        if (!record(account) || account.object !== "account" || !validId(account.id)) throw new Error("invalid_direct_account");
+        return account.id;
+      })();
+      // A transient resolve failure must not poison later checks.
+      ownAccountPromise.catch(() => { ownAccountPromise = null; });
+    }
+    return ownAccountPromise;
+  };
   return {
     async createAccount() {
-      const account = await stripe.accounts.retrieveCurrent();
-      if (!record(account) || account.object !== "account" || !validId(account.id)) throw new Error("invalid_direct_account");
-      return account.id;
+      return resolveOwnAccount();
     },
     async accountStatus(accountId) {
+      // Verify the key's own account before reporting readiness on any other
+      // account. A stored Connect binding to a different account (e.g. acct_A)
+      // must never be reported ready when the key belongs to acct_P.
+      const own = await resolveOwnAccount();
+      if (own !== accountId) throw new Error("stripe_account_binding_mismatch");
       const account = await stripe.accounts.retrieve(accountId);
       const fields: Record<string, unknown> = record(account) ? account : {};
       if (fields.object !== "account" || fields.id !== accountId) throw new Error("invalid_account_status");

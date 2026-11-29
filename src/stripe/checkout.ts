@@ -58,8 +58,30 @@ export function createStripeCheckout(options: {
   const accountOption = (stripeAccountId: string) =>
     options.direct === true || (options.ownAccountId !== undefined && stripeAccountId === options.ownAccountId) ? {} : { stripeAccount: stripeAccountId };
   const stripe = createStripeClient(options.apiKey, options.mode, options.httpClient);
+  // Direct mode guard: resolve the key's own account once (GET /v1/account)
+  // and reject a persisted binding to any other account BEFORE any checkout
+  // session create/read I/O. The stored recipient is never overwritten.
+  let ownAccountPromise: Promise<string> | null = null;
+  const assertDirectBinding = async (stripeAccountId: string): Promise<void> => {
+    if (options.direct !== true) return;
+    if (!ownAccountPromise) {
+      ownAccountPromise = (async () => {
+        const account = await stripe.accounts.retrieveCurrent();
+        if (!account || (account as { object?: unknown }).object !== "account" ||
+            typeof (account as { id?: unknown }).id !== "string" ||
+            !/^acct_[A-Za-z0-9]{1,200}$/.test((account as { id: string }).id)) {
+          throw new Error("invalid_direct_account");
+        }
+        return (account as { id: string }).id;
+      })();
+      ownAccountPromise.catch(() => { ownAccountPromise = null; });
+    }
+    const own = await ownAccountPromise;
+    if (own !== stripeAccountId) throw new Error("stripe_account_binding_mismatch");
+  };
   return {
     async createSession(input) {
+      await assertDirectBinding(input.stripeAccountId);
       const priced = input.pricing ? createPricedChargeLines(input.lines, input.pricing, input.total.minor, input.mappingVersion) : undefined;
       if (input.chargeLines && JSON.stringify(input.chargeLines) !== JSON.stringify(priced)) throw new Error("invalid_pricing_mapping");
       const lineItems = priced
@@ -94,9 +116,11 @@ export function createStripeCheckout(options: {
       return asSession(session);
     },
     async retrieveSession(sessionId, stripeAccountId) {
+      await assertDirectBinding(stripeAccountId);
       return asSession(await stripe.checkout.sessions.retrieve(sessionId, { expand: ["payment_intent"] }, accountOption(stripeAccountId)));
     },
     async retrievePaymentIntent(paymentIntentId, stripeAccountId): Promise<ProviderPaymentIntent> {
+      await assertDirectBinding(stripeAccountId);
       const intent = await stripe.paymentIntents.retrieve(paymentIntentId, { expand: ["latest_charge"] }, accountOption(stripeAccountId));
       return {
         id: intent.id,
