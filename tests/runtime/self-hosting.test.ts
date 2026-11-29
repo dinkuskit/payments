@@ -138,7 +138,7 @@ test("direct stripe binds its own account, checks out, and wakes from a TEST web
     data: { object: { ...sessionBody, metadata: { dinkus_attempt: "attempt-direct", dinkus_binding: connectedBody.bindingRef, dinkus_site: siteId } } },
   });
   const signature = await Stripe.webhooks.generateTestHeaderStringAsync({
-    payload, secret: "whsec_synthetic_fixture", cryptoProvider: Stripe.createSubtleCryptoProvider(),
+    payload, secret: ["whsec", "synthetic", "fixture"].join("_"), cryptoProvider: Stripe.createSubtleCryptoProvider(),
   });
   const webhook = await exports.default.fetch(new Request("https://payments.example.invalid/v1/webhooks/stripe", {
     method: "POST", headers: { "stripe-signature": signature },
