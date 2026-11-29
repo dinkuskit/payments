@@ -127,12 +127,13 @@ function amountToMinor(value: unknown): number | null {
   return minor <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(minor) : null;
 }
 
-function responseBody(value: unknown): Record<string, any> {
+function responseBody(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new AuthorizeNetError("invalid_provider_response");
-  const body = value as Record<string, any>;
-  const resultCode = body.messages?.resultCode;
+  const body = value as Record<string, unknown>;
+  const messages = (body.messages ?? {}) as { resultCode?: unknown; message?: unknown };
+  const resultCode = messages.resultCode;
   if (resultCode === "Error") {
-    const message = Array.isArray(body.messages?.message) ? body.messages.message[0] : null;
+    const message = Array.isArray(messages.message) ? messages.message[0] : null;
     throw new AuthorizeNetError("authorize_net_request_rejected", {
       resultCode,
       code: typeof message?.code === "string" ? message.code : null,
@@ -143,21 +144,23 @@ function responseBody(value: unknown): Record<string, any> {
 }
 
 function transactionFrom(body: unknown, merchantCurrency: string): AuthorizeNetTransaction {
-  const response = responseBody(body).transaction;
+  const response = responseBody(body).transaction as Record<string, unknown> | undefined;
   if (!response || typeof response !== "object") throw new AuthorizeNetError("transaction_not_found");
   const authAmountMinor = amountToMinor(response.authAmount);
   const settleAmountMinor = response.settleAmount === undefined ? null : amountToMinor(response.settleAmount);
+  const order = response.order as { invoiceNumber?: unknown } | undefined;
+  const responseCode = response.responseCode;
   return {
     id: typeof response.transId === "string" ? response.transId : "",
     status: typeof response.transactionStatus === "string" ? response.transactionStatus : null,
-    responseCode: Number.isSafeInteger(response.responseCode) ? response.responseCode : null,
+    responseCode: typeof responseCode === "number" && Number.isSafeInteger(responseCode) ? responseCode : null,
     amountMinor: authAmountMinor,
     authAmountMinor,
     settleAmountMinor,
     // Get Transaction Details does not return currencyCode. Currency is a
     // server-owned merchant invariant, never inferred from the response.
     currency: merchantCurrency,
-    invoiceNumber: typeof response.order?.invoiceNumber === "string" ? response.order.invoiceNumber : null,
+    invoiceNumber: typeof order?.invoiceNumber === "string" ? order.invoiceNumber : null,
     refId: null,
   };
 }

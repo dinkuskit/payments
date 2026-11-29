@@ -224,6 +224,73 @@ test("a conditional ACK that changes zero rows is not counted", async () => {
   });
 });
 
+test("deferred rows and malformed rows share one exact settlement budget", async () => {
+  const events = [
+    { ...first, eventId: "evt_pending" },
+    { ...first, eventId: "evt_ready1" },
+    { ...first, eventId: "evt_ready2" },
+    { ...first, eventId: "evt_ready3" },
+    { ...first, eventId: "evt_ready4" },
+  ];
+  const durable = store(events);
+  const seen = [];
+  const result = await consumeWakeBatch(durable, async context => {
+    seen.push(context.eventId);
+    if (context.eventId === "evt_pending") return "pending";
+    return true;
+  }, 2);
+  assert.deepEqual(result, { inspected: 3, acknowledged: 2 });
+  assert.deepEqual(seen, ["evt_pending", "evt_ready1", "evt_ready2"]);
+  assert.deepEqual([...durable.acknowledged], ["evt_ready1", "evt_ready2"]);
+  const untouched = await consumeWakeBatch(durable, async context => {
+    seen.push(context.eventId);
+    if (context.eventId === "evt_pending") return "pending";
+    return true;
+  }, 2);
+  assert.deepEqual(untouched, { inspected: 3, acknowledged: 2 });
+  assert.deepEqual(seen.slice(-3), ["evt_pending", "evt_ready3", "evt_ready4"]);
+  assert.deepEqual([...durable.acknowledged], ["evt_ready1", "evt_ready2", "evt_ready3", "evt_ready4"]);
+
+  const bad = { ...first, eventId: "evt_bad", mode: "production" };
+  const mixed = store([
+    { ...first, eventId: "evt_deferred" },
+    { ...bad, eventId: "evt_bad" },
+    { ...first, eventId: "evt_readyA" },
+    { ...first, eventId: "evt_readyB" },
+    { ...first, eventId: "evt_readyC" },
+  ]);
+  const mixedSeen = [];
+  const mixedResult = await consumeWakeBatch(mixed, async context => {
+    mixedSeen.push(context.eventId);
+    if (context.eventId === "evt_deferred") return "unknown";
+    return true;
+  }, 2);
+  assert.deepEqual(mixedResult, { inspected: 3, acknowledged: 1 });
+  assert.deepEqual(mixedSeen, ["evt_deferred", "evt_readyA"]);
+  assert.deepEqual([...mixed.acknowledged], ["evt_readyA"]);
+  const secondMixed = await consumeWakeBatch(mixed, async context => {
+    mixedSeen.push(context.eventId);
+    if (context.eventId === "evt_deferred") return "unknown";
+    return true;
+  }, 2);
+  assert.deepEqual(secondMixed, { inspected: 3, acknowledged: 2 });
+  assert.deepEqual([...mixed.acknowledged], ["evt_readyA", "evt_readyB", "evt_readyC"]);
+
+  const malformedFirst = store([
+    { ...first, eventId: "evt_bad1", mode: "production" },
+    { ...first, eventId: "evt_good1" },
+    { ...first, eventId: "evt_good2" },
+  ]);
+  const seen3 = [];
+  const result3 = await consumeWakeBatch(malformedFirst, async context => {
+    seen3.push(context.eventId);
+    return true;
+  }, 2);
+  assert.deepEqual(result3, { inspected: 2, acknowledged: 1 });
+  assert.deepEqual(seen3, ["evt_good1"]);
+  assert.deepEqual([...malformedFirst.acknowledged], ["evt_good1"]);
+});
+
 test("pending and failed reconciliation release the store for retries", async () => {
   const durable = store([first]);
   let calls = 0;

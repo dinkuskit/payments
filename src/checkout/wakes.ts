@@ -106,13 +106,13 @@ async function consumeWakeBatchSerial(
       handled.add(event?.eventId);
       inspected++;
       // A malformed row is set aside on its own, so it cannot stop this batch or fill the next one.
-      try { assertWakeContext(event); } catch { store.setAside(event?.eventId); settled++; continue; }
+      try { assertWakeContext(event); } catch { store.setAside(event?.eventId); settled++; if (settled >= limit) break; continue; }
       const acknowledgement = Object.freeze({ ...event });
       const callbackContext: Readonly<WakeContext> = Object.freeze({ ...acknowledgement });
       try {
         const result = await reconcile(callbackContext);
         if (result === true || result === "reconciled") {
-          if (store.acknowledge(acknowledgement)) { acknowledged++; settled++; }
+          if (store.acknowledge(acknowledgement)) { acknowledged++; settled++; if (settled >= limit) break; }
         }
       } catch {
         // A failed reconciliation is retryable; the event remains pending.

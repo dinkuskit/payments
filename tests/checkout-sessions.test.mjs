@@ -1355,3 +1355,150 @@ test("Sales tax counts as a Stripe line when the request is first checked", asyn
   assert.equal((await f.checkout().ensureSessionFor(owner, cart(99, "attempt-99-taxed"))).outcome, "open");
   assert.equal(f.attempts.get("attempt-99-taxed").chargeLines.length, 100);
 });
+
+test("intended store and account reach creation through the real owner and provider boundary", async () => {
+  const f = fixture(); await f.ready();
+  const created = await f.checkout().ensureSessionFor(owner, request());
+  assert.equal(created.outcome, "open");
+  assert.equal(f.calls.filter(call => call[0] === "create").length, 1);
+  assert.equal(f.calls.filter(call => call[0] === "create")[0][1].stripeAccountId, "acct_one");
+  assert.equal(f.calls.filter(call => call[0] === "create")[0][1].siteId, owner.siteId);
+  const looked = await f.checkout().lookupFor(owner, request());
+  assert.equal(looked.outcome, "open");
+  assert.deepEqual(looked.session, created.session);
+  const byAttempt = await f.checkout().lookupAttemptFor(owner, "attempt-one");
+  assert.equal(byAttempt.outcome, "open");
+  assert.deepEqual(byAttempt.session, created.session);
+});
+
+test("wrong account or wrong store is rejected before any provider creation or recovery", async () => {
+  const f = fixture(); await f.ready();
+  const foreignSite = { accountId: "issuer:merchant-a", siteId: "store-other" };
+  const foreignAccount = { accountId: "issuer:merchant-b", siteId: "store-a" };
+  await assert.rejects(f.checkout().ensureSessionFor(foreignSite, request()), /connection_owner_mismatch|binding_mismatch/);
+  await assert.rejects(f.checkout().ensureSessionFor(foreignAccount, request()), /connection_owner_mismatch|binding_mismatch/);
+  assert.deepEqual(await f.checkout().lookupFor(foreignSite, request()), { outcome: "unknown" });
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.attempts.size, 0);
+
+  await f.checkout().ensureSessionFor(owner, request());
+  const calls = f.calls.length;
+  await assert.rejects(f.checkout().ensureSessionFor(foreignSite, request()), /connection_owner_mismatch|binding_mismatch/);
+  await assert.rejects(f.checkout().lookupFor(foreignAccount, request()), /connection_owner_mismatch|binding_mismatch/);
+  await assert.rejects(f.checkout().lookupAttemptFor(foreignSite, "attempt-one"), /connection_owner_mismatch|binding_mismatch/);
+  assert.equal(f.calls.length, calls);
+  assert.equal(f.calls.filter(call => call[0] === "create").length, 1);
+});
+
+test("authority revoked after the initial read is rejected before provider creation or recovery", async () => {
+  const f = fixture(); await f.ready();
+  let reads = 0;
+  const service = createCheckoutSessionService({
+    store: { transaction: fn => fn({
+      read: id => structuredClone(f.attempts.get(id) ?? null),
+      write: value => { f.attempts.set(value.attemptId, structuredClone(value)); },
+    }) },
+    readyBinding: async (principal, ref) => { reads++; return f.connectionService().checkoutBinding(principal, ref); },
+    existingBinding: async () => null,
+    provider: f.provider, mode: "test", successUrl, cancelUrl, now: () => f.time(),
+  });
+  await assert.rejects(service.ensureSessionFor(owner, request()), /binding_mismatch/);
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.attempts.size, 0);
+
+  const rotated = fixture(); await rotated.ready();
+  const rotateService = createCheckoutSessionService({
+    store: { transaction: fn => fn({
+      read: id => structuredClone(rotated.attempts.get(id) ?? null),
+      write: value => { rotated.attempts.set(value.attemptId, structuredClone(value)); },
+    }) },
+    readyBinding: async () => ({ bindingRef: "stripe_binding-one", providerId: "stripe", stripeAccountId: "acct_old", mode: "test" }),
+    existingBinding: async () => ({ bindingRef: "stripe_binding-one", providerId: "stripe", stripeAccountId: "acct_new", mode: "test" }),
+    provider: rotated.provider, mode: "test", successUrl, cancelUrl, now: () => rotated.time(),
+  });
+  assert.equal((await rotateService.ensureSessionFor(owner, request())).outcome, "open");
+  assert.equal(rotated.attempts.get("attempt-one").stripeAccountId, "acct_new");
+  const createdCalls = rotated.calls.length;
+  const revokedService = createCheckoutSessionService({
+    store: { transaction: fn => fn({
+      read: id => structuredClone(rotated.attempts.get(id) ?? null),
+      write: value => { rotated.attempts.set(value.attemptId, structuredClone(value)); },
+    }) },
+    readyBinding: async (principal, ref) => rotated.connectionService().checkoutBinding(principal, ref),
+    existingBinding: async () => null,
+    provider: rotated.provider, mode: "test", successUrl, cancelUrl, now: () => rotated.time(),
+  });
+  await assert.rejects(revokedService.ensureSessionFor(owner, request()), /binding_mismatch/);
+  await assert.rejects(revokedService.lookupFor(owner, request()), /binding_mismatch/);
+  await assert.rejects(revokedService.lookupAttemptFor(owner, "attempt-one"), /binding_mismatch/);
+  assert.equal(rotated.calls.length, createdCalls);
+  assert.equal(rotated.calls.filter(call => call[0] === "create").length, 1);
+});
+
+test("pre-change stored attempts load, read, and reconcile without data loss after upgrade", async () => {
+  const f = fixture(); await f.ready();
+  const claimedAtMs = f.time();
+  const expiresAt = Math.floor(claimedAtMs / 1000) + 1860;
+  const createdAt = expiresAt - 1860;
+  const old = {
+    attemptId: "attempt-legacy-stored",
+    bindingRef: "stripe_binding-one",
+    stripeAccountId: "acct_one",
+    mode: "test",
+    siteId: owner.siteId,
+    requestFingerprint: requestFingerprint(request({ attemptId: "attempt-legacy-stored" })),
+    lines: [{ catalogItemId: "sku-1", quantity: 2, name: "Hat", unitPrice: { currency: "USD", minor: "600" } }],
+    amountMinor: "1200",
+    currency: "USD",
+    claimedAtMs,
+    requestedExpiresAtSeconds: expiresAt,
+    providerCreatedAtSeconds: createdAt,
+    providerExpiresAtSeconds: expiresAt,
+    idempotencyKey: "dinkus-checkout:attempt-legacy-stored",
+    successUrl,
+    cancelUrl,
+    stripeSessionId: "cs_one",
+    redirectUrl: "https://checkout.stripe.com/c/pay/cs_one",
+    policyKind: "current-bounded-1800-1860",
+  };
+  f.attempts.set(old.attemptId, structuredClone(old));
+  f.sessions.set(old.idempotencyKey, {
+    id: "cs_one",
+    url: "https://checkout.stripe.com/c/pay/cs_one",
+    status: "open",
+    paymentStatus: "unpaid",
+    amountTotal: 1200,
+    currency: "usd",
+    created: createdAt,
+    expiresAt,
+    livemode: false,
+    paymentIntentId: null,
+    metadata: { dinkus_attempt: old.attemptId, dinkus_binding: old.bindingRef, dinkus_site: owner.siteId },
+    paymentMethodTypes: ["card"],
+  });
+  const before = structuredClone(f.attempts.get(old.attemptId));
+  const read = f.checkout().readAttempt(old.attemptId);
+  assert.deepEqual(read, before);
+  const looked = await f.checkout().lookupFor(owner, request({ attemptId: "attempt-legacy-stored" }));
+  assert.equal(looked.outcome, "open");
+  assert.equal(looked.session.sessionId, "cs_one");
+  assert.equal(looked.session.createdAt, createdAt);
+  assert.equal(looked.session.expiresAt, expiresAt);
+  const after = f.attempts.get(old.attemptId);
+  assert.equal(after.requestFingerprint, before.requestFingerprint);
+  assert.equal(after.idempotencyKey, before.idempotencyKey);
+  assert.equal(after.requestedExpiresAtSeconds, before.requestedExpiresAtSeconds);
+  const pending = structuredClone(old);
+  pending.attemptId = "attempt-legacy-pending";
+  pending.stripeSessionId = null;
+  pending.redirectUrl = null;
+  pending.providerCreatedAtSeconds = null;
+  pending.providerExpiresAtSeconds = null;
+  pending.requestedExpiresAtSeconds = expiresAt;
+  pending.idempotencyKey = "dinkus-checkout:attempt-legacy-pending";
+  pending.requestFingerprint = requestFingerprint(request({ attemptId: "attempt-legacy-pending" }));
+  f.attempts.set(pending.attemptId, structuredClone(pending));
+  const recovered = await f.checkout().ensureSessionFor(owner, request({ attemptId: "attempt-legacy-pending" }));
+  assert.equal(recovered.outcome, "open");
+  assert.equal(recovered.session.sessionId, "cs_one");
+});
