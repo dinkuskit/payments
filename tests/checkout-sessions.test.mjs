@@ -436,6 +436,40 @@ test("a new attempt needs the store's return pages, and a retry reuses the pinne
   assert.equal(f.calls.at(-1)[1].cancelUrl, cancelUrl);
 });
 
+test("a new claim pins the binding re-read after a rotation, not the stale ready binding", async () => {
+  const f = fixture(); await f.ready();
+  const stale = { bindingRef: "stripe_binding-one", providerId: "stripe", stripeAccountId: "acct_old", mode: "test" };
+  const current = { bindingRef: "stripe_binding-one", providerId: "stripe", stripeAccountId: "acct_new", mode: "test" };
+  const service = createCheckoutSessionService({
+    store: { transaction: fn => fn({
+      read: id => structuredClone(f.attempts.get(id) ?? null),
+      write: value => { f.attempts.set(value.attemptId, structuredClone(value)); },
+    }) },
+    readyBinding: async () => structuredClone(stale),
+    existingBinding: async () => structuredClone(current),
+    provider: f.provider, mode: "test", successUrl, cancelUrl, now: () => f.time(),
+  });
+  assert.equal((await service.ensureSessionFor(owner, request())).outcome, "open");
+  assert.equal(f.attempts.get("attempt-one").stripeAccountId, "acct_new");
+  assert.equal(f.calls.filter(call => call[0] === "create")[0][1].stripeAccountId, "acct_new");
+});
+
+test("a new claim fails closed when the binding re-read finds no binding", async () => {
+  const f = fixture(); await f.ready();
+  const service = createCheckoutSessionService({
+    store: { transaction: fn => fn({
+      read: id => structuredClone(f.attempts.get(id) ?? null),
+      write: value => { f.attempts.set(value.attemptId, structuredClone(value)); },
+    }) },
+    readyBinding: async () => ({ bindingRef: "stripe_binding-one", providerId: "stripe", stripeAccountId: "acct_old", mode: "test" }),
+    existingBinding: async () => null,
+    provider: f.provider, mode: "test", successUrl, cancelUrl, now: () => f.time(),
+  });
+  await assert.rejects(service.ensureSessionFor(owner, request()), /binding_mismatch/);
+  assert.equal(f.attempts.size, 0);
+  assert.equal(f.calls.filter(call => call[0] === "create").length, 0);
+});
+
 test("fingerprint compares canonical values and preserves Commerce line order", async () => {
   const f = fixture(); await f.ready();
   await f.checkout().ensureSessionFor(owner, request());

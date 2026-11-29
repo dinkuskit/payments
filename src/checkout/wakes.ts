@@ -90,21 +90,36 @@ async function consumeWakeBatchSerial(
   limit: number,
 ): Promise<{ inspected: number; acknowledged: number }> {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new WakeError("invalid_batch_limit");
-  const events = store.pending(limit);
+  let inspected = 0;
   let acknowledged = 0;
-  for (const event of events) {
-    // A malformed row is set aside on its own, so it cannot stop this batch or fill the next one.
-    try { assertWakeContext(event); } catch { store.setAside(event?.eventId); continue; }
-    const acknowledgement = Object.freeze({ ...event });
-    const callbackContext: Readonly<WakeContext> = Object.freeze({ ...acknowledgement });
-    try {
-      const result = await reconcile(callbackContext);
-      if (result === true || result === "reconciled") {
-        if (store.acknowledge(acknowledgement)) acknowledged++;
+  let settled = 0;
+  const handled = new Set<unknown>();
+  // A well-formed row that cannot advance yet stays at the head of the queue and
+  // would refill every later batch. Keep scanning past it until this call accounts
+  // for `limit` rows that left the queue, or the queue is exhausted; pending() is
+  // an oldest-first prefix, so widen the window to reach rows behind deferred ones.
+  let window = limit;
+  for (;;) {
+    const fresh = store.pending(window).filter(event => !handled.has(event?.eventId));
+    if (fresh.length === 0) break;
+    for (const event of fresh) {
+      handled.add(event?.eventId);
+      inspected++;
+      // A malformed row is set aside on its own, so it cannot stop this batch or fill the next one.
+      try { assertWakeContext(event); } catch { store.setAside(event?.eventId); settled++; continue; }
+      const acknowledgement = Object.freeze({ ...event });
+      const callbackContext: Readonly<WakeContext> = Object.freeze({ ...acknowledgement });
+      try {
+        const result = await reconcile(callbackContext);
+        if (result === true || result === "reconciled") {
+          if (store.acknowledge(acknowledgement)) { acknowledged++; settled++; }
+        }
+      } catch {
+        // A failed reconciliation is retryable; the event remains pending.
       }
-    } catch {
-      // A failed reconciliation is retryable; the event remains pending.
     }
+    if (settled >= limit) break;
+    window += fresh.length;
   }
-  return { inspected: events.length, acknowledged };
+  return { inspected, acknowledged };
 }

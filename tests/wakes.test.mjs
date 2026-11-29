@@ -58,14 +58,14 @@ test("false, pending, unknown, and thrown reconciliation results retain events",
 test("callback cannot mutate any association field before exact acknowledgement", async () => {
   const durable = store([first, { ...first, eventId: "evt_two" }]);
   for (const field of ["eventId", "attemptId", "siteId", "bindingRef", "stripeAccountId", "mode"]) {
-    let callbackContext;
+    const seen = [];
     assert.deepEqual(await consumeWakeBatch(durable, async context => {
-      callbackContext = context;
-      assert.deepEqual({ ...context }, first);
+      seen.push({ ...context });
+      assert.equal(Object.isFrozen(context), true);
       context[field] = "wrong-value";
       return true;
-    }, 1), { inspected: 1, acknowledged: 0 });
-    assert.deepEqual({ ...callbackContext }, first);
+    }, 1), { inspected: 2, acknowledged: 0 });
+    assert.deepEqual(seen, [first, { ...first, eventId: "evt_two" }]);
     assert.deepEqual([...durable.acknowledged], []);
   }
   assert.deepEqual(await consumeWakeBatch(durable, async context => {
@@ -139,6 +139,44 @@ test("malformed rows that fill a batch are set aside, so the next bounded call r
   assert.deepEqual(await consumeWakeBatch(one, reconcile, 1), { inspected: 1, acknowledged: 0 });
   assert.deepEqual(await consumeWakeBatch(one, reconcile, 1), { inspected: 1, acknowledged: 1 });
   assert.deepEqual([...one.acknowledged], ["evt_two"]);
+});
+
+test("unresolved head rows cannot monopolize a bounded batch", async () => {
+  const durable = store([
+    { ...first, eventId: "evt_stuck1" },
+    { ...first, eventId: "evt_stuck2" },
+    { ...first, eventId: "evt_ready1" },
+    { ...first, eventId: "evt_ready2" },
+  ]);
+  const seen = [];
+  const result = await consumeWakeBatch(durable, async context => {
+    seen.push(context.eventId);
+    if (context.eventId === "evt_stuck1") return "pending";
+    if (context.eventId === "evt_stuck2") throw new Error("commerce_down");
+    return true;
+  }, 2);
+  // Both stuck rows head the queue, so the batch scans past them instead of
+  // spending every slot on work that cannot advance, and reaches the ready rows.
+  assert.deepEqual(result, { inspected: 4, acknowledged: 2 });
+  assert.deepEqual(seen, ["evt_stuck1", "evt_stuck2", "evt_ready1", "evt_ready2"]);
+  assert.deepEqual([...durable.acknowledged], ["evt_ready1", "evt_ready2"]);
+  // The stuck rows stay pending and retry on the next call; order is intact.
+  assert.deepEqual(await consumeWakeBatch(durable, async () => "pending", 2), { inspected: 2, acknowledged: 0 });
+  assert.deepEqual([...durable.acknowledged], ["evt_ready1", "evt_ready2"]);
+});
+
+test("a stuck prefix longer than one batch still reaches the ready rows behind it", async () => {
+  const stuck = Array.from({ length: 30 }, (_, index) => ({ ...first, eventId: `evt_stuck${index}` }));
+  const ready = Array.from({ length: 5 }, (_, index) => ({ ...first, eventId: `evt_ready${index}` }));
+  const durable = store([...stuck, ...ready]);
+  const seen = [];
+  const result = await consumeWakeBatch(durable, async context => {
+    seen.push(context.eventId);
+    return context.eventId.startsWith("evt_stuck") ? "unknown" : true;
+  });
+  assert.deepEqual(result, { inspected: 35, acknowledged: 5 });
+  assert.deepEqual(seen, [...stuck, ...ready].map(event => event.eventId));
+  assert.deepEqual([...durable.acknowledged], ready.map(event => event.eventId));
 });
 
 test("overlapping consumers reconcile an event once and count only its ACK", async () => {
