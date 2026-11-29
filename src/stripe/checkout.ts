@@ -2,6 +2,7 @@ import Stripe from "stripe";
 import { createStripeClient } from "./onboarding.js";
 import type { CheckoutProvider, LatestCharge, ProviderPaymentIntent, ProviderSession } from "../checkout/sessions.js";
 import { createPricedChargeLines } from "../checkout/charge-lines.js";
+import { toStripeEntitlementMetadata, validateEntitlementMetadata } from "../checkout/entitlement-metadata.js";
 import type { Mode } from "../hosted/connection.js";
 
 function asSession(session: Stripe.Checkout.Session): ProviderSession {
@@ -69,6 +70,11 @@ export function createStripeCheckout(options: {
           },
         }));
       if (lineItems.length > 100) throw new Error("stripe_line_item_limit");
+      // Reserved keys are spread last: namespaced storefront metadata can never overwrite them.
+      const metadata = {
+        ...(input.entitlementMetadata ? toStripeEntitlementMetadata(validateEntitlementMetadata(input.entitlementMetadata)) : {}),
+        dinkus_attempt: input.attemptId, dinkus_binding: input.bindingRef, dinkus_site: input.siteId,
+      };
       // Preserve the pre-migration card-only Checkout contract on the pinned v1 API.
       const params: Stripe.Checkout.SessionCreateParams & { payment_method_types: ["card"] } = {
         mode: "payment",
@@ -77,8 +83,8 @@ export function createStripeCheckout(options: {
         success_url: input.successUrl,
         cancel_url: input.cancelUrl,
         client_reference_id: input.attemptId,
-        metadata: { dinkus_attempt: input.attemptId, dinkus_binding: input.bindingRef, dinkus_site: input.siteId },
-        payment_intent_data: { metadata: { dinkus_attempt: input.attemptId, dinkus_binding: input.bindingRef, dinkus_site: input.siteId } },
+        metadata,
+        payment_intent_data: { metadata },
         line_items: lineItems,
         // Stripe shows this beside its Pay button, so a shopper on a test store knows which card works.
         // Only attempts claimed with it pinned get it, so a same-key retry of an older attempt is unchanged.

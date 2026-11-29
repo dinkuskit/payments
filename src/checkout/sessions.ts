@@ -17,6 +17,7 @@ import {
 } from "../commerce/checkout-port.js";
 import type { CheckoutBinding, Mode, Principal } from "../hosted/connection.js";
 import { createPricedChargeLines, CURRENT_CHARGE_LINE_MAPPING, type ChargeLineMapping, type CheckoutChargeLine } from "./charge-lines.js";
+import { canonicalizeEntitlementMetadata, entitlementMetadataEqual, entitlementMetadataFromStripe, type EntitlementMetadata } from "./entitlement-metadata.js";
 
 export class CheckoutError extends Error {}
 
@@ -62,6 +63,8 @@ export interface AttemptRecord {
   chargeLines?: CheckoutChargeLine[];
   /** Pinned at claim so a same-key retry resends the exact original request; absent on older attempts. */
   checkoutText?: "test-card-v1";
+  /** Validated storefront entitlement metadata pinned at claim; absent on attempts that carry none. */
+  entitlementMetadata?: Record<string, string>;
 }
 
 export interface AttemptStore {
@@ -112,6 +115,7 @@ export interface CheckoutProvider {
     cancelUrl: string;
     idempotencyKey: string;
     testCardMessage?: boolean;
+    entitlementMetadata?: EntitlementMetadata;
   }): Promise<ProviderSession>;
   retrieveSession(sessionId: string, stripeAccountId: string): Promise<ProviderSession>;
   retrievePaymentIntent(paymentIntentId: string, stripeAccountId: string): Promise<ProviderPaymentIntent>;
@@ -178,6 +182,7 @@ function canonicalizeCurrentRequest(request: CurrentPaymentRequest): CurrentPaym
     lines: request.lines.map(canonicalizeLine),
     total: { currency: "USD", minor: request.total.minor },
     ...(request.pricing ? { pricing: canonicalizePricing(request.pricing) } : {}),
+    ...(request.entitlementMetadata ? { entitlementMetadata: canonicalizeEntitlementMetadata(request.entitlementMetadata) ?? {} } : {}),
     paymentWindow: {
       minSeconds: CURRENT_PAYMENT_WINDOW_MIN_SECONDS,
       maxSeconds: CURRENT_PAYMENT_WINDOW_MAX_SECONDS,
@@ -211,6 +216,7 @@ function currentFingerprint(canonical: CurrentPaymentRequest): string {
     lines: canonical.lines,
     total: canonical.total,
     ...(canonical.pricing ? { pricing: canonical.pricing } : {}),
+    ...(canonical.entitlementMetadata ? { entitlementMetadata: canonical.entitlementMetadata } : {}),
     paymentWindow: {
       minSeconds: canonical.paymentWindow.minSeconds,
       maxSeconds: canonical.paymentWindow.maxSeconds,
@@ -306,9 +312,13 @@ export function validatePaymentRequest(request: PaymentRequest): PaymentRequest 
   const handoff = paymentRequestHandoff(request);
   if (!handoff) throw new CheckoutError("invalid_request");
   const requestKeys = handoff.kind === "current-bounded-1800-1860"
-    ? ["attemptId", "bindingRef", "lines", "total", "paymentMethods", "paymentWindow", ...(Object.hasOwn(request, "pricing") ? ["pricing"] : [])]
+    ? ["attemptId", "bindingRef", "lines", "total", "paymentMethods", "paymentWindow", ...(Object.hasOwn(request, "pricing") ? ["pricing"] : []), ...(Object.hasOwn(request, "entitlementMetadata") ? ["entitlementMetadata"] : [])]
     : ["attemptId", "bindingRef", "lines", "total", "paymentMethods", "paymentWindowSeconds"];
   if (!exactKeys(request, requestKeys)) throw new CheckoutError("invalid_request");
+  if (Object.hasOwn(request, "entitlementMetadata") &&
+      (handoff.kind === "legacy-exact-1800" || !canonicalizeEntitlementMetadata(request.entitlementMetadata))) {
+    throw new CheckoutError("invalid_entitlement_metadata");
+  }
   if (!Array.isArray(request.paymentMethods) || request.paymentMethods.length !== 1 || request.paymentMethods[0] !== "card") {
     throw new CheckoutError("invalid_request");
   }
@@ -403,6 +413,7 @@ function assertBinding(record: AttemptRecord, binding: CheckoutBinding, request:
   if (record.pricing && request.pricing &&
       JSON.stringify(canonicalizePricing(record.pricing)) !== JSON.stringify(request.pricing)) throw new CheckoutError("request_mutation");
   if (record.amountMinor !== request.total.minor || record.currency !== request.total.currency) throw new CheckoutError("request_mutation");
+  if (!entitlementMetadataEqual(record.entitlementMetadata, request.entitlementMetadata)) throw new CheckoutError("request_mutation");
 }
 
 function assertProviderSession(record: AttemptRecord, session: ProviderSession) {
@@ -411,6 +422,9 @@ function assertProviderSession(record: AttemptRecord, session: ProviderSession) 
   if (session.currency !== "usd") throw new CheckoutError("currency_mismatch");
   if (String(session.amountTotal) !== record.amountMinor) throw new CheckoutError("amount_mismatch");
   if (session.metadata.dinkus_attempt !== record.attemptId || session.metadata.dinkus_binding !== record.bindingRef) {
+    throw new CheckoutError("session_mismatch");
+  }
+  if (record.entitlementMetadata && !entitlementMetadataEqual(entitlementMetadataFromStripe(session.metadata), record.entitlementMetadata)) {
     throw new CheckoutError("session_mismatch");
   }
   const created = epochSeconds(session.created);
@@ -541,6 +555,7 @@ export function createCheckoutSessionService(options: {
         pricing: canonicalizePricing(request.pricing), mappingVersion: CURRENT_CHARGE_LINE_MAPPING,
         chargeLines: createPricedChargeLines(request.lines, request.pricing, request.total.minor),
       } : {}),
+      ...(request.entitlementMetadata ? { entitlementMetadata: canonicalizeEntitlementMetadata(request.entitlementMetadata) ?? {} } : {}),
     };
     const currentBinding = await options.existingBinding(principal, request.bindingRef) ?? binding;
     return options.store.transaction(tx => {
@@ -559,6 +574,9 @@ export function createCheckoutSessionService(options: {
     if (session.currency !== "usd") throw new CheckoutError("currency_mismatch");
     if (String(session.amountTotal) !== record.amountMinor) throw new CheckoutError("amount_mismatch");
     if (session.metadata.dinkus_attempt !== record.attemptId || session.metadata.dinkus_binding !== record.bindingRef) {
+      throw new CheckoutError("session_mismatch");
+    }
+    if (record.entitlementMetadata && !entitlementMetadataEqual(entitlementMetadataFromStripe(session.metadata), record.entitlementMetadata)) {
       throw new CheckoutError("session_mismatch");
     }
     const sessionId = sessionIdOrThrow(session.id);
@@ -624,6 +642,7 @@ export function createCheckoutSessionService(options: {
         const original = validatePaymentRequest({
           attemptId: record.attemptId, bindingRef: record.bindingRef, lines: record.lines,
           total: { currency: record.currency, minor: record.amountMinor }, pricing: record.pricing,
+          ...(record.entitlementMetadata ? { entitlementMetadata: record.entitlementMetadata } : {}),
           paymentWindow: { minSeconds: 1800, maxSeconds: 1860 }, paymentMethods: ["card"],
         });
         if (record.policyKind !== "current-bounded-1800-1860" || requestFingerprint(original) !== record.requestFingerprint ||
@@ -649,6 +668,7 @@ export function createCheckoutSessionService(options: {
         cancelUrl: record.cancelUrl,
         idempotencyKey: record.idempotencyKey,
         ...(record.checkoutText === "test-card-v1" ? { testCardMessage: true } : {}),
+        ...(record.entitlementMetadata ? { entitlementMetadata: structuredClone(record.entitlementMetadata) } : {}),
       });
     } catch { return unknown(); }
     try { return interpret(persistSession(record, session), session, options.provider); }

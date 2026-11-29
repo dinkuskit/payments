@@ -81,6 +81,44 @@ Existing onboarding times stay milliseconds.
 - New checkout uses the readiness-gated `GET /v1/checkout-binding`. Existing
   attempts use `GET /v1/existing-binding` / `existingBinding`, which keep the
   original recipient after readiness regresses.
+- Current requests may carry bounded storefront entitlement metadata
+  (`entitlementMetadata`, payments#125): at most 8 string pairs, keys at most
+  29 characters matching `[a-z][a-z0-9_]*`, values at most 200 printable-ASCII
+  characters. Any key starting with `dinkus_` is rejected as
+  `invalid_entitlement_metadata` before provider contact. Validated metadata
+  is canonicalized (sorted), fingerprinted, and pinned on the attempt at
+  claim, so a same-key retry resends it exactly and a changed map is
+  `request_mutation`. On the Stripe Checkout Session (and its PaymentIntent)
+  each caller key is namespaced `storefront_<key>`; the reserved
+  `dinkus_attempt`/`dinkus_binding`/`dinkus_site` keys are written last and
+  can never be overwritten. A retrieved session whose `storefront_*` metadata
+  does not match the pinned map fails closed as `session_mismatch`. Requests
+  without entitlement metadata keep their previous canonical form,
+  fingerprint, and Stripe wire bytes. Legacy requests cannot carry it.
+  Authorize.net has no metadata channel and ignores it.
+- Stores may opt in to a post-payment fulfillment webhook for external
+  digital ledgers by setting both `FULFILLMENT_WEBHOOK_URL` and
+  `FULFILLMENT_WEBHOOK_SECRET` on the hosted Worker (setting only one fails
+  closed). After the authoritative retrieve and the durable wake, a verified
+  `checkout.session.completed` whose session is `complete`/`paid` POSTs one
+  bounded JSON payload (`payments.fulfillment.paid`) carrying the
+  deterministic idempotency key `stripe:<provider event id>`, `attemptId`,
+  binding, site, USD amount, mode plus `testMode`, and the validated
+  entitlement metadata (unprefixed). Deliveries are HMAC-SHA256 signed in
+  the `X-Dinkus-Fulfillment-Signature: t=<unix seconds>,v1=<hex>` header over
+  `<timestamp>.<body>` (the key also travels in `X-Dinkus-Idempotency-Key`);
+  consumers verify with the exported timing-safe
+  `verifyFulfillmentSignature`, which rejects tampered bodies and timestamps
+  outside a 300-second tolerance. The endpoint must be public HTTPS: plain
+  HTTP, credentials, fragments, and loopback/private/link-local hosts are
+  rejected (loopback HTTP only behind the dispatcher's explicit
+  `allowLocalhost` development opt-in). Delivery is claimed in the
+  `fulfillment_deliveries` table before sending, completed on a 2xx, and
+  released on failure, so a duplicate provider event never double-credits
+  and a failed delivery is retried by Stripe's webhook retry (a failed
+  fulfillment is not HTTP 200, while wake insertion dedupes the retry).
+  Commerce reconciliation remains authoritative for orders; the hook only
+  notifies, and with no endpoint configured behavior is unchanged.
 - Webhooks verify the original `Uint8Array` with Stripe
   `constructEventAsync` (WebCrypto) before any event field is read. Connected
   account events require signed `event.account`. The `Stripe-Account` header

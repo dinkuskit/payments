@@ -10,4 +10,7 @@ interface Env {
   STRIPE_DIAGNOSTIC_OPERATOR_ACCOUNT?: string;
   STRIPE_DIAGNOSTIC_OPERATOR_SITE?: string;
   STRIPE_DIAGNOSTIC_EXPECTED_ACCOUNT?: string;
+  /** Opt-in fulfillment endpoint for external digital ledgers; both must be set to enable delivery. */
+  FULFILLMENT_WEBHOOK_URL?: string;
+  FULFILLMENT_WEBHOOK_SECRET?: string;
 }

@@ -54,6 +54,8 @@ The owner journey also requires the matching #N (TEST) entry in Commerce Orders.
 
 A webhook wakes reconciliation; it is not a substitute for provider lookup. A shopper returning to the site is not payment confirmation. The evidence is tied to the provider, receiving account, and binding. Reconnecting to another receiving account requires fresh proof.
 
+A storefront can attach a small set of entitlement details (such as a customer account or a digital-credit item) to a Stripe checkout; Payments validates and carries them on the payment under its own `storefront_` names, separate from its reserved payment references. A store that runs an external digital ledger can also opt in to a signed fulfillment notice after a verified paid checkout: Payments sends one notice per payment event, signed so the ledger can check it really came from Payments, and marks it delivered so a repeated payment notice never credits twice. Commerce orders still come only from Commerce reconciliation.
+
 | `testOrder.state` | Meaning |
 | --- | --- |
 | `awaiting_notice` | Provider payment is confirmed; the corresponding notice has not arrived. |

@@ -100,6 +100,13 @@ interface PaymentRequestBase {
   total: Money;
   paymentMethods: readonly ["card"];
   pricing?: CheckoutPricingSnapshot;
+  /**
+   * Bounded storefront entitlement metadata (payments#125): at most 8
+   * string pairs, validated and namespaced `storefront_<key>` on the Stripe
+   * Checkout Session by Payments. Keys starting with `dinkus_` are rejected.
+   * Absent on requests that carry no entitlement.
+   */
+  entitlementMetadata?: Readonly<Record<string, string>>;
 }
 
 /** Current Commerce construction. New attempts use only this shape. */
@@ -116,6 +123,7 @@ export interface LegacyExact1800PaymentRequest extends PaymentRequestBase {
   paymentWindowSeconds: typeof LEGACY_EXACT_PAYMENT_WINDOW_SECONDS;
   paymentWindow?: never;
   pricing?: never;
+  entitlementMetadata?: never;
 }
 
 export type PaymentRequest = CurrentPaymentRequest | LegacyExact1800PaymentRequest;

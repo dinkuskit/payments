@@ -2,6 +2,7 @@ import Stripe from "stripe";
 import type { Mode } from "../hosted/connection.js";
 import type { AttemptRecord } from "./sessions.js";
 import type { WakeContext } from "./wakes.js";
+import { createFulfillmentPayload, type FulfillmentPayload } from "./fulfillment.js";
 
 export class WebhookError extends Error {}
 
@@ -36,12 +37,19 @@ function sessionObject(event: Stripe.Event): Stripe.Checkout.Session | null {
   return object as Stripe.Checkout.Session;
 }
 
+export interface FulfillmentPort {
+  /** Delivers one verified paid completion to the configured digital ledger. Must be idempotent on `payload.idempotencyKey`. */
+  deliver(payload: FulfillmentPayload): Promise<unknown>;
+}
+
 export function createWebhookHandler(options: {
   verify(payload: Uint8Array, signature: string): Promise<Stripe.Event>;
   readAttempt(attemptId: string): AttemptRecord | null;
   retrieveAndMatch(record: AttemptRecord): Promise<void>;
   wake: WakePort;
   mode: Mode;
+  /** Opt-in: absent means no fulfillment delivery and unchanged wake-only behavior. */
+  fulfillment?: FulfillmentPort;
 }) {
   return async (payload: Uint8Array, signature: string, stripeAccountHeader: string | null): Promise<void> => {
     const event = await options.verify(payload, signature);
@@ -69,5 +77,21 @@ export function createWebhookHandler(options: {
       mode: record.mode,
     };
     await options.wake.wake(context);
+    // Fulfillment fires only on a verified paid completion, after the
+    // authoritative retrieve above and the durable wake. A delivery failure
+    // propagates so Stripe retries; wake insertion and the fulfillment
+    // claim both dedupe that retry.
+    if (options.fulfillment && event.type === "checkout.session.completed" &&
+        session.status === "complete" && session.payment_status === "paid") {
+      await options.fulfillment.deliver(createFulfillmentPayload({
+        providerEventId: event.id,
+        attemptId: record.attemptId,
+        bindingRef: record.bindingRef,
+        siteId: record.siteId,
+        amountMinor: record.amountMinor,
+        mode: record.mode,
+        ...(record.entitlementMetadata ? { entitlementMetadata: record.entitlementMetadata } : {}),
+      }));
+    }
   };
 }
