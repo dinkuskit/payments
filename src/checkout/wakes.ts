@@ -69,7 +69,9 @@ function isWakeCursorPosition(bindingRef: string, position: WakeCursorPosition):
 /** Opaque position after `(wokeAt, eventId)` for one binding. Clients pass it back unchanged. */
 export function encodeWakeListCursor(bindingRef: string, position: WakeCursorPosition): string {
   if (!isWakeCursorPosition(bindingRef, position)) throw new WakeError("invalid_wake_cursor");
-  return encodeBase64Url(new TextEncoder().encode(canonicalWakeCursor(bindingRef, position)));
+  const encoded = encodeBase64Url(new TextEncoder().encode(canonicalWakeCursor(bindingRef, position)));
+  if (encoded.length > WAKE_CURSOR_MAX_LENGTH) throw new WakeError("invalid_wake_cursor");
+  return encoded;
 }
 
 /** Rejects a cursor that was edited, reordered, or minted for another binding. */

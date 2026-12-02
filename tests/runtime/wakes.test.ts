@@ -491,3 +491,37 @@ test("equal receipt times continue by event id, and a bad cursor changes nothing
   expect(await edited.json()).toEqual({ error: "invalid_wake_cursor" });
   expect(await wakeRows(route.stub)).toEqual(before);
 });
+
+test("set-aside malformed wake rows are skipped across pages and never block newer paid notices", async () => {
+  const siteId = crypto.randomUUID();
+  const route = await wakeRoute(siteId);
+  const valid = [
+    { eventId: "evt_first", attemptId: "attempt_first", wokeAt: 10 },
+    { eventId: "evt_second", attemptId: "attempt_second", wokeAt: 30 },
+  ];
+  await seedNotices(route.stub, siteId, valid, route.owner);
+  await runInDurableObject(route.stub, instance => {
+    const sql = (instance as any).ctx.storage.sql;
+    const insertQuarantined = "INSERT INTO checkout_wake_events (event_id,attempt_id,site_id,binding_ref,stripe_account_id,mode,received_at,acknowledged_at,set_aside_at) VALUES (?,?,?,?,?,?,?,NULL,?)";
+    sql.exec(insertQuarantined, "bad-before", "attempt_bad_before", siteId, bindingRef, accountId, "production", 5, 1_800_000_000_001);
+    sql.exec(insertQuarantined, "bad-boundary", "attempt_bad_boundary", siteId, bindingRef, accountId, "production", 20, 1_800_000_000_002);
+    sql.exec(insertQuarantined, "bad-trailing", "attempt_bad_trailing", siteId, bindingRef, accountId, "production", 40, 1_800_000_000_003);
+  });
+
+  const first = await route.stub.listWakePage(route.owner, bindingRef, 1);
+  expect(first).toEqual({
+    wakes: [wake("evt_first", "attempt_first", 10)],
+    hasMore: true,
+    nextCursor: encodeWakeListCursor(bindingRef, { eventId: "evt_first", wokeAt: 10 }),
+  });
+  const second = await route.stub.listWakePage(route.owner, bindingRef, 1, first.nextCursor);
+  expect(second).toEqual({
+    wakes: [wake("evt_second", "attempt_second", 30)],
+    hasMore: false,
+    nextCursor: null,
+  });
+  expect(await route.stub.listWakes(route.owner, bindingRef, 10)).toEqual([
+    wake("evt_first", "attempt_first", 10),
+    wake("evt_second", "attempt_second", 30),
+  ]);
+});

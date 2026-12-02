@@ -243,3 +243,25 @@ test("a wake cursor is a stable position on one binding and rejects tampering", 
   assert.throws(() => decodeWakeListCursor(cursor, "binding-two"), /invalid_wake_cursor/);
   assert.throws(() => encodeWakeListCursor("binding-one", { eventId: "evt_", wokeAt: 1 }), /invalid_wake_cursor/);
 });
+
+test("encodeWakeListCursor enforces the same maximum cursor length as decodeWakeListCursor", () => {
+  const utf8Binding = "\u2603".repeat(200);
+  const atLimit = { eventId: `evt_${"a".repeat(117)}`, wokeAt: 1 };
+  const exactCursor = encodeWakeListCursor(utf8Binding, atLimit);
+  assert.equal(exactCursor.length, 1024);
+  assert.deepEqual(decodeWakeListCursor(exactCursor, utf8Binding), atLimit);
+
+  const overUtf8 = { eventId: `evt_${"a".repeat(118)}`, wokeAt: 1 };
+  assert.throws(() => encodeWakeListCursor(utf8Binding, overUtf8), /invalid_wake_cursor/);
+  assert.throws(
+    () => decodeWakeListCursor(cursorToken({ bindingRef: utf8Binding, eventId: overUtf8.eventId, v: 1, wokeAt: overUtf8.wokeAt }), utf8Binding),
+    /invalid_wake_cursor/,
+  );
+
+  const escapedBinding = "\u0000".repeat(200);
+  assert.throws(() => encodeWakeListCursor(escapedBinding, { eventId: "evt_one", wokeAt: 1 }), /invalid_wake_cursor/);
+  assert.throws(
+    () => decodeWakeListCursor(cursorToken({ bindingRef: escapedBinding, eventId: "evt_one", v: 1, wokeAt: 1 }), escapedBinding),
+    /invalid_wake_cursor/,
+  );
+});

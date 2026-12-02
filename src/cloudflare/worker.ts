@@ -493,11 +493,11 @@ export class PaymentConnection extends DurableObject<Env> {
     if (!binding) throw new WakeError("binding_not_found");
     const rows = position
       ? this.ctx.storage.sql.exec<WakeRow>(
-        `SELECT ${WAKE_LIST_COLUMNS} FROM checkout_wake_events WHERE binding_ref=? AND acknowledged_at IS NULL AND (received_at > ? OR (received_at = ? AND event_id > ?)) ORDER BY received_at ASC, event_id ASC LIMIT ?`,
+        `SELECT ${WAKE_LIST_COLUMNS} FROM checkout_wake_events WHERE binding_ref=? AND acknowledged_at IS NULL AND set_aside_at IS NULL AND (received_at > ? OR (received_at = ? AND event_id > ?)) ORDER BY received_at ASC, event_id ASC LIMIT ?`,
         bindingRef, position.wokeAt, position.wokeAt, position.eventId, limit + 1,
       ).toArray()
       : this.ctx.storage.sql.exec<WakeRow>(
-        `SELECT ${WAKE_LIST_COLUMNS} FROM checkout_wake_events WHERE binding_ref=? AND acknowledged_at IS NULL ORDER BY received_at ASC, event_id ASC LIMIT ?`,
+        `SELECT ${WAKE_LIST_COLUMNS} FROM checkout_wake_events WHERE binding_ref=? AND acknowledged_at IS NULL AND set_aside_at IS NULL ORDER BY received_at ASC, event_id ASC LIMIT ?`,
         bindingRef, limit + 1,
       ).toArray();
     const hasMore = rows.length > limit;
