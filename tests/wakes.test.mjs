@@ -318,3 +318,48 @@ test("pending and failed reconciliation release the store for retries", async ()
     { inspected: 1, acknowledged: 1 },
   ]);
 });
+
+test("limit=1 over many deferred wakes avoids quadratic prefix scans and bounds scan work", async () => {
+  const deferred = Array.from({ length: 50 }, (_, index) => ({ ...first, eventId: `evt_def${index}` }));
+  const ready = { ...first, eventId: "evt_ready" };
+  const events = [...deferred, ready];
+  const base = store(events);
+  let pendingCalls = 0;
+  let rowsRead = 0;
+  const instrumented = {
+    pending(limit) {
+      pendingCalls++;
+      const rows = base.pending(limit);
+      rowsRead += rows.length;
+      return rows;
+    },
+    acknowledge: context => base.acknowledge(context),
+    setAside: eventId => base.setAside(eventId),
+  };
+  const result = await consumeWakeBatch(instrumented, async context => context.eventId === "evt_ready", 1);
+  assert.deepEqual(result, { inspected: 51, acknowledged: 1 });
+  assert.deepEqual([...base.acknowledged], ["evt_ready"]);
+  // Geometric windowing reaches row 51 in O(log N) calls and O(N) total rows read (not 51 calls / 1,326 rows).
+  assert.ok(pendingCalls <= 8, `expected <= 8 pending() calls, got ${pendingCalls}`);
+  assert.ok(rowsRead <= 160, `expected <= 160 total rows read, got ${rowsRead}`);
+
+  // A deep backlog of only deferred wakes stops at the per-call deferred scan bound instead of scanning unboundedly.
+  const deep = Array.from({ length: 250 }, (_, index) => ({ ...first, eventId: `evt_deep${index}` }));
+  const deepBase = store(deep);
+  let deepCalls = 0;
+  let deepRows = 0;
+  const deepStore = {
+    pending(limit) {
+      deepCalls++;
+      const rows = deepBase.pending(limit);
+      deepRows += rows.length;
+      return rows;
+    },
+    acknowledge: context => deepBase.acknowledge(context),
+    setAside: eventId => deepBase.setAside(eventId),
+  };
+  const bounded = await consumeWakeBatch(deepStore, async () => "pending", 1);
+  assert.deepEqual(bounded, { inspected: 100, acknowledged: 0 });
+  assert.ok(deepCalls <= 10, `expected <= 10 pending() calls, got ${deepCalls}`);
+  assert.ok(deepRows <= 300, `expected <= 300 total rows read, got ${deepRows}`);
+});

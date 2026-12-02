@@ -254,13 +254,23 @@ export function createConnectionService(options: {
   async function checkoutBinding(principal: Principal, bindingRef: string): Promise<CheckoutBinding | null> {
     const record = read(principal);
     if (!record || record.bindingRef !== bindingRef) return null;
-    if ((await status(principal)).state !== "ready") return null;
-    // Re-read after the readiness call: the recipient returned here is the one
-    // a new attempt pins, so it must be the current record's, not a stale read.
+    const checked = await status(principal);
+    if (checked.state !== "ready") return null;
+    // Re-read after the readiness call: only return the binding if the exact
+    // recipient whose readiness was verified is still active for this reference.
     const current = read(principal);
     if (!current || current.bindingRef !== bindingRef) return null;
-    if (providerId === "stripe" && current.stripeAccountId) return { bindingRef, providerId, stripeAccountId: current.stripeAccountId, mode };
-    if (providerId === "authorize_net" && current.authorizeNetMerchantId) return { bindingRef, providerId, authorizeNetMerchantId: current.authorizeNetMerchantId, mode };
+    if (providerId === "stripe") {
+      if (!current.stripeAccountId) throw new ConnectionError("binding_missing_provider_field");
+      const verifiedAccount = checked.connectionEvidence?.accountRef ?? record.stripeAccountId;
+      if (current.stripeAccountId !== record.stripeAccountId || current.stripeAccountId !== verifiedAccount) return null;
+      return { bindingRef, providerId, stripeAccountId: current.stripeAccountId, mode };
+    }
+    if (providerId === "authorize_net") {
+      if (!current.authorizeNetMerchantId) throw new ConnectionError("binding_missing_provider_field");
+      if (current.authorizeNetMerchantId !== record.authorizeNetMerchantId) return null;
+      return { bindingRef, providerId, authorizeNetMerchantId: current.authorizeNetMerchantId, mode };
+    }
     throw new ConnectionError("binding_missing_provider_field");
   }
   // Existing-attempt reads must keep the original recipient after readiness

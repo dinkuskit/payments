@@ -508,14 +508,15 @@ export function createCheckoutSessionService(options: {
   async function claim(principal: Principal, request: PaymentRequest, binding: CheckoutBinding): Promise<AttemptRecord> {
     if (binding.providerId !== "stripe") throw new CheckoutError("binding_provider_mismatch");
     if (!successUrl || !cancelUrl) throw new CheckoutError("return_pages_missing");
-    // The binding resolved by the caller may have rotated while this claim was
-    // prepared; a new attempt must pin the current binding, not the stale one.
+    // The binding resolved by the caller may have been revoked or rotated while
+    // this claim was prepared; fail closed unless the exact readiness-verified
+    // recipient is still the active binding for this reference and mode.
     const currentBinding = await options.existingBinding(principal, request.bindingRef);
     if (!currentBinding) throw new CheckoutError("binding_mismatch");
     if (currentBinding.providerId !== "stripe") throw new CheckoutError("binding_provider_mismatch");
-    // The re-read is the authority for the recipient pinned below, so it must
-    // name this request's binding in this service's mode, never a foreign one.
-    if (currentBinding.bindingRef !== request.bindingRef || currentBinding.mode !== options.mode) {
+    if (currentBinding.bindingRef !== request.bindingRef ||
+        currentBinding.mode !== options.mode ||
+        currentBinding.stripeAccountId !== binding.stripeAccountId) {
       throw new CheckoutError("binding_mismatch");
     }
     const claimedAtMs = now();

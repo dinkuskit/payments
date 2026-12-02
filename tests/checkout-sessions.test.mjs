@@ -436,7 +436,7 @@ test("a new attempt needs the store's return pages, and a retry reuses the pinne
   assert.equal(f.calls.at(-1)[1].cancelUrl, cancelUrl);
 });
 
-test("a new claim pins the binding re-read after a rotation, not the stale ready binding", async () => {
+test("a new claim rejects a rotation to an unverified binding rather than pinning either stale or unready account", async () => {
   const f = fixture(); await f.ready();
   const stale = { bindingRef: "stripe_binding-one", providerId: "stripe", stripeAccountId: "acct_old", mode: "test" };
   const current = { bindingRef: "stripe_binding-one", providerId: "stripe", stripeAccountId: "acct_new", mode: "test" };
@@ -449,9 +449,9 @@ test("a new claim pins the binding re-read after a rotation, not the stale ready
     existingBinding: async () => structuredClone(current),
     provider: f.provider, mode: "test", successUrl, cancelUrl, now: () => f.time(),
   });
-  assert.equal((await service.ensureSessionFor(owner, request())).outcome, "open");
-  assert.equal(f.attempts.get("attempt-one").stripeAccountId, "acct_new");
-  assert.equal(f.calls.filter(call => call[0] === "create")[0][1].stripeAccountId, "acct_new");
+  await assert.rejects(service.ensureSessionFor(owner, request()), /binding_mismatch/);
+  assert.equal(f.attempts.size, 0);
+  assert.equal(f.calls.length, 0);
 });
 
 test("a new claim fails closed when the binding re-read finds no binding", async () => {
@@ -1406,6 +1406,8 @@ test("authority revoked after the initial read is rejected before provider creat
   assert.equal(f.calls.length, 0);
   assert.equal(f.attempts.size, 0);
 
+  // A same-reference rotation between readiness verification and claim must fail
+  // closed rather than pinning an unverified replacement account from existingBinding.
   const rotated = fixture(); await rotated.ready();
   const rotateService = createCheckoutSessionService({
     store: { transaction: fn => fn({
@@ -1416,23 +1418,71 @@ test("authority revoked after the initial read is rejected before provider creat
     existingBinding: async () => ({ bindingRef: "stripe_binding-one", providerId: "stripe", stripeAccountId: "acct_new", mode: "test" }),
     provider: rotated.provider, mode: "test", successUrl, cancelUrl, now: () => rotated.time(),
   });
-  assert.equal((await rotateService.ensureSessionFor(owner, request())).outcome, "open");
-  assert.equal(rotated.attempts.get("attempt-one").stripeAccountId, "acct_new");
-  const createdCalls = rotated.calls.length;
+  await assert.rejects(rotateService.ensureSessionFor(owner, request()), /binding_mismatch/);
+  assert.equal(rotated.calls.length, 0);
+  assert.equal(rotated.attempts.size, 0);
+
+  // If the account rotates mid-readiness-check in checkoutBinding, it returns null
+  // so no checkout session is created for the unverified replacement account.
+  const midReady = fixture();
+  let connRecord = {
+    bindingRef: "stripe_binding-one",
+    owner: { ...owner },
+    mode: "test",
+    startedAt: midReady.time(),
+    stripeAccountId: "acct_old",
+    authorizeNetMerchantId: null,
+    providerId: "stripe",
+  };
+  const rotatingConnection = createConnectionService({
+    store: { transaction: fn => fn({ read: () => structuredClone(connRecord), write: value => { connRecord = structuredClone(value); } }) },
+    provider: {
+      async createAccount() { return "acct_old"; },
+      async accountStatus(id) {
+        if (id === "acct_old") {
+          connRecord = { ...connRecord, stripeAccountId: "acct_unreadyB" };
+          return { id, ready: true, actionRequired: false };
+        }
+        return { id, ready: false, actionRequired: true };
+      },
+      async createLink() { return { url: "https://connect.stripe.com/setup/test", expiresAt: midReady.time() + 60000 }; },
+    },
+    mode: "test",
+    now: () => midReady.time(),
+  });
+  assert.equal(await rotatingConnection.checkoutBinding(owner, "stripe_binding-one"), null);
+  connRecord = { ...connRecord, stripeAccountId: "acct_old" };
+  const midReadyCheckout = createCheckoutSessionService({
+    store: { transaction: fn => fn({
+      read: id => structuredClone(midReady.attempts.get(id) ?? null),
+      write: value => { midReady.attempts.set(value.attemptId, structuredClone(value)); },
+    }) },
+    readyBinding: (principal, ref) => rotatingConnection.checkoutBinding(principal, ref),
+    existingBinding: (principal, ref) => rotatingConnection.existingBinding(principal, ref),
+    provider: midReady.provider, mode: "test", successUrl, cancelUrl, now: () => midReady.time(),
+  });
+  assert.deepEqual(await midReadyCheckout.ensureSessionFor(owner, request()), { outcome: "unknown" });
+  assert.equal(midReady.calls.length, 0);
+  assert.equal(midReady.attempts.size, 0);
+
+  // Once an attempt is legitimately created under a ready account, revoking existingBinding blocks recovery and lookup.
+  const active = fixture(); await active.ready();
+  assert.equal((await active.checkout().ensureSessionFor(owner, request())).outcome, "open");
+  const createdCalls = active.calls.length;
   const revokedService = createCheckoutSessionService({
     store: { transaction: fn => fn({
-      read: id => structuredClone(rotated.attempts.get(id) ?? null),
-      write: value => { rotated.attempts.set(value.attemptId, structuredClone(value)); },
+      read: id => structuredClone(active.attempts.get(id) ?? null),
+      write: value => { active.attempts.set(value.attemptId, structuredClone(value)); },
     }) },
-    readyBinding: async (principal, ref) => rotated.connectionService().checkoutBinding(principal, ref),
+    readyBinding: async (principal, ref) => active.connectionService().checkoutBinding(principal, ref),
     existingBinding: async () => null,
-    provider: rotated.provider, mode: "test", successUrl, cancelUrl, now: () => rotated.time(),
+    provider: active.provider, mode: "test", successUrl, cancelUrl, now: () => active.time(),
   });
   await assert.rejects(revokedService.ensureSessionFor(owner, request()), /binding_mismatch/);
   await assert.rejects(revokedService.lookupFor(owner, request()), /binding_mismatch/);
   await assert.rejects(revokedService.lookupAttemptFor(owner, "attempt-one"), /binding_mismatch/);
-  assert.equal(rotated.calls.length, createdCalls);
-  assert.equal(rotated.calls.filter(call => call[0] === "create").length, 1);
+  assert.equal(active.calls.length, createdCalls);
+  assert.equal(active.calls.filter(call => call[0] === "create").length, 1);
 });
 
 test("pre-change stored attempts load, read, and reconcile without data loss after upgrade", async () => {

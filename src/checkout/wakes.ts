@@ -84,6 +84,9 @@ export async function consumeWakeBatch(
   }
 }
 
+/** Maximum deferred wakes skipped in one batch call so a deep deferred prefix cannot exhaust a Worker. */
+const MAX_DEFERRED_SCAN = 100;
+
 async function consumeWakeBatchSerial(
   store: WakeEventStore,
   reconcile: (context: Readonly<WakeContext>) => Promise<ReconciliationResult>,
@@ -93,14 +96,18 @@ async function consumeWakeBatchSerial(
   let inspected = 0;
   let acknowledged = 0;
   let settled = 0;
+  let deferred = 0;
   const handled = new Set<unknown>();
   // A well-formed row that cannot advance yet stays at the head of the queue and
-  // would refill every later batch. Keep scanning past it until this call accounts
-  // for `limit` rows that left the queue, or the queue is exhausted; pending() is
-  // an oldest-first prefix, so widen the window to reach rows behind deferred ones.
-  let window = limit;
+  // would refill every later batch. Widen the pending() prefix geometrically up
+  // to a bounded deferred-scan budget so rows behind deferred ones still advance
+  // with linear total reads instead of O(N^2) prefix rereads.
+  let step = limit;
   for (;;) {
-    const fresh = store.pending(window).filter(event => !handled.has(event?.eventId));
+    const remainingDeferred = MAX_DEFERRED_SCAN - deferred;
+    const window = deferred + Math.min(Math.max(limit - settled, step), remainingDeferred + (limit - settled));
+    const batch = store.pending(window);
+    const fresh = batch.filter(event => !handled.has(event?.eventId));
     if (fresh.length === 0) break;
     for (const event of fresh) {
       handled.add(event?.eventId);
@@ -112,14 +119,16 @@ async function consumeWakeBatchSerial(
       try {
         const result = await reconcile(callbackContext);
         if (result === true || result === "reconciled") {
-          if (store.acknowledge(acknowledgement)) { acknowledged++; settled++; if (settled >= limit) break; }
+          if (store.acknowledge(acknowledgement)) { acknowledged++; settled++; if (settled >= limit) break; continue; }
         }
       } catch {
         // A failed reconciliation is retryable; the event remains pending.
       }
+      deferred++;
+      if (deferred >= MAX_DEFERRED_SCAN) break;
     }
-    if (settled >= limit) break;
-    window += fresh.length;
+    if (settled >= limit || deferred >= MAX_DEFERRED_SCAN || batch.length < window) break;
+    step = Math.min(MAX_DEFERRED_SCAN + limit, step * 2);
   }
   return { inspected, acknowledged };
 }
