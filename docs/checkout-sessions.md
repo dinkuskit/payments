@@ -75,9 +75,15 @@ Existing onboarding times stay milliseconds.
 - The same key is retried for at most 23 hours. After that, Payments does not
   create again. Stripe may prune idempotency results after 24 hours.
 - `lookup` never creates. Missing mappings and readiness denial return
-  `unknown`. This adapter does not emit `not-created`; absence is not a
-  durable terminal creation fence across delayed, in-flight, or restart
-  creates.
+  `unknown`. Absence alone is not a durable terminal creation fence across
+  delayed, in-flight, or restart creates, so the adapter does not emit
+  `not-created` for it. One narrow exception is a conclusive pre-creation
+  provider rejection (Stripe's deterministic HTTP 400 `amount_too_small`):
+  the adapter durably marks the claim `terminalRejection`, answers
+  `not-created` for that attempt and its lookups, and never contacts the
+  provider for it again, so Commerce can unfreeze the cart. Transport
+  failures, 5xx, and generic 4xx stay `unknown` and keep the claim for a
+  same-key retry.
 - New checkout uses the readiness-gated `GET /v1/checkout-binding`. Existing
   attempts use `GET /v1/existing-binding` / `existingBinding`, which keep the
   original recipient after readiness regresses.
@@ -138,10 +144,17 @@ production acceptance proof.
    historical charges.
 5. **`payment_status=paid` without a `succeeded` PaymentIntent stays
    `unknown`.** Commerce paid requires a payment identity we can prove.
-6. **`not-created` is not emitted.** Commerce treats it as a terminal
-   creation fence. This adapter has no atomic permanent tombstone that
-   excludes delayed or in-flight creates across readiness races and restart,
-   so it returns `unknown` instead of inventing terminal certainty.
+6. **`not-created` marks only a conclusive pre-creation rejection.** Commerce
+   treats it as a terminal creation fence, so the adapter emits it only when
+   the provider itself proved no session was created. Today that is Stripe's
+   HTTP 400 `amount_too_small` (a total below the currency minimum, which is
+   never hard-coded here): Stripe returned before creating any Checkout
+   Session, and the same idempotency key can only replay that rejection, so
+   the claim's `terminalRejection` tombstone excludes every later delayed,
+   in-flight, or restart create. Absence, transport failure, 5xx, and generic
+   4xx stay `unknown`: no tombstone could exclude a session Stripe may have
+   created under the key, so the adapter never invents terminal certainty
+   for them.
 7. **A lost response beyond the retry bound stays `unknown`.** Without a
    mapped session ID, lookup cannot prove absence or safely replay after
    idempotency retention. No replacement session is created.

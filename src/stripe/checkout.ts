@@ -1,5 +1,6 @@
 import Stripe from "stripe";
 import { createStripeClient } from "./onboarding.js";
+import { NotCreatedError } from "../checkout/sessions.js";
 import type { CheckoutProvider, LatestCharge, ProviderPaymentIntent, ProviderSession } from "../checkout/sessions.js";
 import { createPricedChargeLines } from "../checkout/charge-lines.js";
 import type { Mode } from "../hosted/connection.js";
@@ -21,6 +22,17 @@ function asSession(session: Stripe.Checkout.Session): ProviderSession {
     metadata: session.metadata ?? {},
     paymentMethodTypes: session.payment_method_types ?? [],
   };
+}
+
+/**
+ * Stripe validates deterministically BEFORE creating a Checkout Session, so
+ * HTTP 400 `amount_too_small` (an amount below the currency minimum) proves
+ * no session exists under the idempotency key. This narrow code is the only
+ * pre-creation rejection treated as conclusive; its value comes from the
+ * provider, never from a hard-coded minimum here.
+ */
+function isConclusivePreCreationRejection(error: unknown): boolean {
+  return error instanceof Stripe.errors.StripeError && error.statusCode === 400 && error.code === "amount_too_small";
 }
 
 function latestCharge(intent: Stripe.PaymentIntent): LatestCharge {
@@ -84,7 +96,16 @@ export function createStripeCheckout(options: {
         // Only attempts claimed with it pinned get it, so a same-key retry of an older attempt is unchanged.
         ...(options.mode === "test" && input.testCardMessage === true ? { custom_text: { submit: { message: TEST_MODE_CARD_MESSAGE } } } : {}),
       };
-      const session = await stripe.checkout.sessions.create(params, { ...accountOption(input.stripeAccountId), idempotencyKey: input.idempotencyKey });
+      let session: Stripe.Checkout.Session;
+      try {
+        session = await stripe.checkout.sessions.create(params, { ...accountOption(input.stripeAccountId), idempotencyKey: input.idempotencyKey });
+      } catch (error) {
+        // A conclusive pre-creation rejection proves no session was created;
+        // anything else (lost response, 5xx, generic 4xx) stays ambiguous and
+        // keeps the caller's idempotency claim for a same-key retry.
+        if (isConclusivePreCreationRejection(error)) throw new NotCreatedError("amount_too_small");
+        throw error;
+      }
       return asSession(session);
     },
     async retrieveSession(sessionId, stripeAccountId) {
