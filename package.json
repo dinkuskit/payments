@@ -39,7 +39,7 @@
     "proof:release-authority": "node scripts/release-authority-proof.mjs",
     "proof:stripe-test": "node --import tsx scripts/stripe-test-mode-proof.mjs",
     "proof:registry-status": "node scripts/registry-status-proof.mjs",
-    "test:runtime": "vitest run",
+    "test:runtime": "vitest run && vitest run --config vitest.selfhost.config.ts",
     "typecheck": "tsc --noEmit && tsc --noEmit --project tsconfig.plugin.json",
     "types": "wrangler types --include-runtime false",
     "build": "wrangler deploy --dry-run --outdir dist && npm run plugin:build"

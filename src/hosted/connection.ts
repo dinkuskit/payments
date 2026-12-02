@@ -77,11 +77,18 @@ export function createConnectionService(options: {
   mode: Mode;
   providerId?: "stripe" | "authorize_net";
   authorizeNetMerchantId?: string;
+  /**
+   * Self-hosted direct Stripe mode (docs/self-hosting.md): the key is the
+   * receiving account's own key. An unfinished direct account is finished in
+   * the operator's Stripe Dashboard; there is no Connect link to create.
+   */
+  direct?: boolean;
   now?: () => number;
   newId?: () => string;
 }) {
   const now = options.now ?? Date.now;
   const { store, provider, mode } = options;
+  const direct = options.direct === true && (options.providerId ?? "stripe") === "stripe";
   const providerId = options.providerId ?? "stripe";
   const authorizeNetMerchantId = options.authorizeNetMerchantId;
   const sameOperation = (a: Connection, b: Connection) => a.creationProtocol === b.creationProtocol && a.startedAt === b.startedAt;
@@ -243,6 +250,12 @@ export function createConnectionService(options: {
     const current = read(principal)!;
     const result = await status(principal);
     if (result.state === "ready" || result.state === "checking") return withoutEvidence(result);
+    // Direct Stripe mode finishes setup in the operator's Stripe Dashboard,
+    // not through a Connect onboarding link. Preserve the actionable
+    // action_required / setup_required result; routing it through createLink
+    // (which always throws in direct mode) would collapse it to checking and
+    // strand the operator with no Dashboard guidance.
+    if (direct) return withoutEvidence(result);
     try {
       // Every resume obtains a fresh one-use link for the same account. Never
       // store an onboarding URL or infer success from a browser return.

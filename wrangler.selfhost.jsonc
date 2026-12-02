@@ -1,0 +1,30 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  // Template for docs/self-hosting.md. Copy this file, fill in your own
+  // pass-service identity, and deploy with --config. Never commit secrets.
+  "name": "payments-selfhost",
+  "main": "src/cloudflare/worker.ts",
+  "compatibility_date": "2026-09-29",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": { "enabled": true, "head_sampling_rate": 0.1 },
+  "durable_objects": { "bindings": [{ "name": "PAYMENT_CONNECTIONS", "class_name": "PaymentConnection" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["PaymentConnection"] }],
+  "vars": {
+    // Your own pass-service identity. Issuer and JWKS must be https URLs;
+    // anything else makes the Worker refuse every pass (503).
+    "ACCOUNT_ISSUER": "https://pass.example.com/account",
+    "ACCOUNT_AUDIENCE": "self-host-payments",
+    "ACCOUNT_JWKS_URL": "https://pass.example.com/account/.well-known/jwks.json",
+    // Connect onboarding URLs; unused when STRIPE_DIRECT_MODE is "true".
+    "ONBOARDING_RETURN_URL": "",
+    "ONBOARDING_REFRESH_URL": "",
+    // "true" means the Stripe secret key is your own merchant key
+    // ("I already have Stripe"): no Connect platform is used or required.
+    "STRIPE_DIRECT_MODE": "true",
+    "PAYMENT_PROVIDER": "stripe",
+    "AUTHORIZE_NET_MODE": "test",
+    "AUTHORIZE_NET_MERCHANT_ID": ""
+  }
+}
