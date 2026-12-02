@@ -20,6 +20,22 @@ import { createPricedChargeLines, CURRENT_CHARGE_LINE_MAPPING, type ChargeLineMa
 
 export class CheckoutError extends Error {}
 
+/**
+ * A provider adapter throws this when the provider DID respond and
+ * conclusively rejected the request before creating any session, so no
+ * session exists under the idempotency key and none can be created
+ * (replaying the key can only return the same rejection). Only a
+ * documented pre-creation validation qualifies; transport failures, 5xx,
+ * and generic 4xx ambiguity keep the claim and answer `unknown`.
+ */
+export class NotCreatedError extends Error {
+  readonly code: "amount_too_small";
+  constructor(code: "amount_too_small") {
+    super("not_created");
+    this.code = code;
+  }
+}
+
 // Stripe retains idempotency results for at least 24 hours. Stop early rather
 // than create a second session after an unacknowledged request ages out.
 export const CREATION_RETRY_WINDOW_MS = 23 * 60 * 60 * 1000;
@@ -62,6 +78,14 @@ export interface AttemptRecord {
   chargeLines?: CheckoutChargeLine[];
   /** Pinned at claim so a same-key retry resends the exact original request; absent on older attempts. */
   checkoutText?: "test-card-v1";
+  /**
+   * Conclusively rejected by the provider BEFORE any session was created
+   * (Stripe's deterministic `amount_too_small` validation). The rejection is
+   * stored on the durable claim so this attempt answers `not-created` and
+   * never contacts the provider again; Commerce can unfreeze the cart and
+   * the shopper can start a new attempt.
+   */
+  terminalRejection?: "amount_too_small";
 }
 
 export interface AttemptStore {
@@ -428,6 +452,10 @@ function unknown(): PaymentOutcome {
   return { outcome: "unknown" };
 }
 
+function notCreatedOrUnknown(record: AttemptRecord): PaymentOutcome {
+  return record.terminalRejection ? { outcome: "not-created", attemptId: record.attemptId } : unknown();
+}
+
 function sessionFields(record: AttemptRecord) {
   const session = storedSession(record);
   if (!session) return null;
@@ -596,7 +624,7 @@ export function createCheckoutSessionService(options: {
   }
 
   async function mappedOutcome(record: AttemptRecord): Promise<PaymentOutcome> {
-    if (!record.stripeSessionId) return unknown();
+    if (!record.stripeSessionId) return notCreatedOrUnknown(record);
     try {
       const session = await options.provider.retrieveSession(record.stripeSessionId, record.stripeAccountId);
       return interpret(persistSession(record, session), session, options.provider);
@@ -614,6 +642,9 @@ export function createCheckoutSessionService(options: {
 
   async function createOrRecover(record: AttemptRecord): Promise<PaymentOutcome> {
     if (record.stripeSessionId) return mappedOutcome(record);
+    // A conclusively rejected attempt is terminal: never contact the provider
+    // for it again, even past the retry bound.
+    if (record.terminalRejection) return { outcome: "not-created", attemptId: record.attemptId };
     if (now() - record.claimedAtMs >= CREATION_RETRY_WINDOW_MS) return unknown();
     if (record.pricing) {
       // A partial or corrupted priced claim cannot authorize another create.
@@ -650,7 +681,26 @@ export function createCheckoutSessionService(options: {
         idempotencyKey: record.idempotencyKey,
         ...(record.checkoutText === "test-card-v1" ? { testCardMessage: true } : {}),
       });
-    } catch { return unknown(); }
+    } catch (error) {
+      if (error instanceof NotCreatedError) {
+        // The provider's response conclusively rejected the attempt before
+        // any session was created. Durably mark the claim so the attempt and
+        // its lookups answer `not-created` forever (Commerce unfreezes the
+        // cart) instead of freezing on `unknown`. A concurrently persisted
+        // session always wins: `not-created` is never claimed when one exists.
+        const terminal = options.store.transaction(tx => {
+          const current = tx.read(record.attemptId);
+          if (!current || current.stripeSessionId || current.terminalRejection) return current;
+          const next: AttemptRecord = { ...current, terminalRejection: error.code };
+          tx.write(next);
+          return next;
+        });
+        if (terminal && !terminal.stripeSessionId) return { outcome: "not-created", attemptId: record.attemptId };
+      }
+      // Every other failure is ambiguous (lost response, 5xx, generic 4xx):
+      // keep the claim so a same-key retry recovers any session Stripe made.
+      return unknown();
+    }
     try { return interpret(persistSession(record, session), session, options.provider); }
     catch (error) {
       if (error instanceof CheckoutError) throw error;
@@ -683,7 +733,6 @@ export function createCheckoutSessionService(options: {
     const binding = await options.existingBinding(principal, request.bindingRef);
     if (!binding) throw new CheckoutError("binding_mismatch");
     assertBinding(existing, binding, request, principal);
-    if (!existing.stripeSessionId) return unknown();
     return mappedOutcome(existing);
   }
 
@@ -699,7 +748,6 @@ export function createCheckoutSessionService(options: {
     const binding = await options.existingBinding(principal, existing.bindingRef);
     if (!binding || binding.providerId !== "stripe" || binding.bindingRef !== existing.bindingRef ||
         binding.stripeAccountId !== existing.stripeAccountId || binding.mode !== existing.mode) throw new CheckoutError("binding_mismatch");
-    if (!existing.stripeSessionId) return unknown();
     return mappedOutcome(existing);
   }
 
