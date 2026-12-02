@@ -412,7 +412,8 @@ Example 5 prints, when onboarding is unfinished:
 - **No wake acknowledgement.** `POST /v1/checkout/wakes/ack` is deliberately
   not exposed. Commerce acknowledges a wake only after its own authoritative
   reconciliation; an operator acknowledgement could hide a payment that still
-  needs reconciling.
+  needs reconciling. `wakes list` reads the first page only. It does not send
+  `cursor` or `X-Dinkus-Payments-Include: wake-page`.
 - **No checkout-session creation.** `POST /v1/checkout/session` is deliberately
   not exposed. Commerce owns attempts, amounts, and session creation through
   the payment port; the CLI only looks up existing outcomes.

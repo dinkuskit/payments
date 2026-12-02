@@ -2,7 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { storeReturnPages, type ReturnPages } from "../checkout/return-pages.js";
 import { CheckoutError, createCheckoutSessionService, type AttemptRecord } from "../checkout/sessions.js";
 import { createStripeWebhookVerifier, createWebhookHandler, WebhookError } from "../checkout/webhook.js";
-import { assertCommercePaymentWake, assertWakeContext, consumeWakeBatch, WakeError, type CommercePaymentWake, type ReconciliationResult, type WakeContext, type WakeEventStore } from "../checkout/wakes.js";
+import { assertCommercePaymentWake, assertWakeContext, consumeWakeBatch, decodeWakeListCursor, encodeWakeListCursor, WakeError, type CommercePaymentWake, type ReconciliationResult, type WakeContext, type WakeEventStore, type WakeListPage } from "../checkout/wakes.js";
 import { ConnectionError, createConnectionService, type CheckoutBinding, type Connection, type Principal, type Status, type TestOrderEvidence } from "../hosted/connection.js";
 import { createAccountAuthenticator } from "../hosted/auth.js";
 import { createHostedHandler } from "../hosted/http.js";
@@ -37,6 +37,7 @@ import type { ProviderIdentityDiagnostic } from "../provider-identity.js";
 import type { PaidTwiceNotice } from "../paid-twice.js";
 
 type WakeRow = Record<string, string | number | null> & WakeContext & { deliveryGeneration: number; wokeAt: number; acknowledgedAt: number | null; authorizeNetMerchantId: string | null };
+const WAKE_LIST_COLUMNS = "event_id AS eventId, attempt_id AS attemptId, site_id AS siteId, binding_ref AS bindingRef, stripe_account_id AS stripeAccountId, authorize_net_merchant_id AS authorizeNetMerchantId, mode, delivery_generation AS deliveryGeneration, received_at AS wokeAt";
 type PaidTestRow = Record<string, string | number> & { amountMinor: string; paidAt: number; noticed: number; recorded: number };
 
 // A payment notice belongs to a paid checkout only for the same attempt,
@@ -478,15 +479,29 @@ export class PaymentConnection extends DurableObject<Env> {
     return consumeWakeBatch(this.wakeEvents, reconcile, limit);
   }
   async listWakes(principal: Principal, bindingRef: string, limit: number): Promise<readonly CommercePaymentWake[]> {
+    return (await this.listWakePage(principal, bindingRef, limit)).wakes;
+  }
+  /**
+   * Unacknowledged notices for one binding, oldest `(received_at, event_id)` first.
+   * A cursor reads the next page without acknowledging or deleting the rows already returned.
+   */
+  async listWakePage(principal: Principal, bindingRef: string, limit: number, cursor?: string): Promise<WakeListPage> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new WakeError("invalid_batch_limit");
-    if (isPlayground(principal)) return [];
+    if (isPlayground(principal)) return { wakes: [], hasMore: false, nextCursor: null };
+    const position = cursor === undefined ? null : decodeWakeListCursor(cursor, bindingRef);
     const binding = await this.connection().existingBinding(principal, bindingRef);
     if (!binding) throw new WakeError("binding_not_found");
-    const rows = this.ctx.storage.sql.exec<WakeRow>(
-      "SELECT event_id AS eventId, attempt_id AS attemptId, site_id AS siteId, binding_ref AS bindingRef, stripe_account_id AS stripeAccountId, authorize_net_merchant_id AS authorizeNetMerchantId, mode, delivery_generation AS deliveryGeneration, received_at AS wokeAt FROM checkout_wake_events WHERE binding_ref=? AND acknowledged_at IS NULL ORDER BY received_at ASC LIMIT ?",
-      bindingRef, limit,
-    ).toArray();
-    return rows.map(row => {
+    const rows = position
+      ? this.ctx.storage.sql.exec<WakeRow>(
+        `SELECT ${WAKE_LIST_COLUMNS} FROM checkout_wake_events WHERE binding_ref=? AND acknowledged_at IS NULL AND set_aside_at IS NULL AND (received_at > ? OR (received_at = ? AND event_id > ?)) ORDER BY received_at ASC, event_id ASC LIMIT ?`,
+        bindingRef, position.wokeAt, position.wokeAt, position.eventId, limit + 1,
+      ).toArray()
+      : this.ctx.storage.sql.exec<WakeRow>(
+        `SELECT ${WAKE_LIST_COLUMNS} FROM checkout_wake_events WHERE binding_ref=? AND acknowledged_at IS NULL AND set_aside_at IS NULL ORDER BY received_at ASC, event_id ASC LIMIT ?`,
+        bindingRef, limit + 1,
+      ).toArray();
+    const hasMore = rows.length > limit;
+    const page = (hasMore ? rows.slice(0, limit) : rows).map(row => {
       this.assertWakeAssociation(principal, binding, row);
       return {
         eventId: row.eventId,
@@ -496,6 +511,12 @@ export class PaymentConnection extends DurableObject<Env> {
         wokeAt: row.wokeAt,
       };
     });
+    const last = page[page.length - 1];
+    return {
+      wakes: page,
+      hasMore,
+      nextCursor: hasMore && last ? encodeWakeListCursor(bindingRef, { eventId: last.eventId, wokeAt: last.wokeAt }) : null,
+    };
   }
   async acknowledgeWake(principal: Principal, wake: CommercePaymentWake): Promise<boolean> {
     assertCommercePaymentWake(wake);
@@ -755,7 +776,9 @@ export default {
         wakes: principal => {
           const stub = stubFor(env, principal.siteId);
           return {
-            list: (bindingRef, limit) => stub.listWakes(principal, bindingRef, limit),
+            list: (bindingRef, limit, cursor) => cursor === undefined
+              ? stub.listWakePage(principal, bindingRef, limit)
+              : stub.listWakePage(principal, bindingRef, limit, cursor),
             acknowledge: wake => stub.acknowledgeWake(principal, wake),
           };
         },

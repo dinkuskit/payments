@@ -69,7 +69,7 @@ Commerce service is admitted to checkout operations.
 | GET | `/v1/existing-binding` | `payments:checkout` JWT |
 | POST | `/v1/checkout/session` | `payments:checkout` JWT |
 | POST | `/v1/checkout/lookup` | `payments:checkout` JWT |
-| GET | `/v1/checkout/wakes` | `payments:checkout` JWT |
+| GET | `/v1/checkout/wakes` | `payments:checkout` JWT; optional `cursor` and `X-Dinkus-Payments-Include: wake-page` |
 | POST | `/v1/checkout/wakes/ack` | `payments:checkout` JWT |
 | POST | `/v1/webhooks/stripe` | Stripe raw-byte signature |
 | POST | `/v1/webhooks/authorize-net/{siteId}` | Authorize.net raw-byte HMAC-SHA512 |
@@ -82,6 +82,11 @@ JWT/site checks and stored-owner boundary. Its sanitized response contains
 `lastFailure` with only a closed category, allowlisted HTTP status and timestamp.
 It returns no identifiers, raw provider data or URLs. Diagnostics are separate
 from the `/v1/status` response.
+
+`GET /v1/checkout/wakes` stays a JSON array of the first page unless the caller
+sends `X-Dinkus-Payments-Include: wake-page` or a `cursor`. Either one returns
+`{ wakes, hasMore, nextCursor }` and does not acknowledge rows. A malformed
+cursor is `400` before wake storage is read.
 
 `GET /v1/status` adds `businessCountry` only when the request carries
 `X-Dinkus-Payments-Include: business-country` and the server-selected provider
