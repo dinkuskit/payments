@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { CREATION_RETRY_WINDOW_MS, CheckoutError, createCheckoutSessionService, requestFingerprint, validatePaymentRequest } from "../src/checkout/sessions.ts";
+import Stripe from "stripe";
+import { CREATION_RETRY_WINDOW_MS, CheckoutError, NotCreatedError, createCheckoutSessionService, requestFingerprint, validatePaymentRequest } from "../src/checkout/sessions.ts";
 import { createConnectionService } from "../src/hosted/connection.ts";
 import { createHostedHandler } from "../src/hosted/http.ts";
 
@@ -1551,4 +1553,347 @@ test("pre-change stored attempts load, read, and reconcile without data loss aft
   const recovered = await f.checkout().ensureSessionFor(owner, request({ attemptId: "attempt-legacy-pending" }));
   assert.equal(recovered.outcome, "open");
   assert.equal(recovered.session.sessionId, "cs_one");
+});
+
+function belowMinimum(attemptId) {
+  return request({ attemptId, lines: [{ catalogItemId: "sku-1", quantity: 1, name: "Hat", unitPrice: { currency: "USD", minor: "49" } }], total: { currency: "USD", minor: "49" } });
+}
+
+test("Stripe amount_too_small is a durable not-created rejection that unfreezes the cart and never creates again", async () => {
+  const f = fixture(); await f.ready();
+  const small = belowMinimum("attempt-below-minimum");
+  // The Stripe adapter classifies the provider's conclusive HTTP 400
+  // `amount_too_small` as NotCreatedError (proven at the adapter level).
+  const good = f.provider.createSession;
+  f.provider.createSession = async input => { f.calls.push(["create", structuredClone(input)]); throw new NotCreatedError("amount_too_small"); };
+  const rejected = await f.checkout().ensureSessionFor(owner, small);
+  assert.deepEqual(rejected, { outcome: "not-created", attemptId: "attempt-below-minimum" });
+  const record = f.attempts.get("attempt-below-minimum");
+  assert.equal(record.terminalRejection, "amount_too_small");
+  assert.equal(record.stripeSessionId, null);
+  assert.equal(record.redirectUrl, null);
+  // After eviction (a fresh service over the same durable store), lookup and
+  // retry answer not-created with zero further provider contact.
+  assert.equal(f.calls.filter(call => call[0] === "create").length, 1);
+  assert.deepEqual(await f.checkout().lookupFor(owner, small), { outcome: "not-created", attemptId: "attempt-below-minimum" });
+  assert.deepEqual(await f.checkout().ensureSessionFor(owner, small), { outcome: "not-created", attemptId: "attempt-below-minimum" });
+  assert.deepEqual(await f.checkout().lookupAttemptFor(owner, "attempt-below-minimum"), { outcome: "not-created", attemptId: "attempt-below-minimum" });
+  assert.equal(f.calls.filter(call => call[0] === "create").length, 1);
+  assert.equal(f.calls.filter(call => call[0] === "retrieve").length, 0);
+  // The shopper increases the quantity and checks out again: a fresh $0.98 attempt is unaffected.
+  f.provider.createSession = good;
+  const raised = request({ attemptId: "attempt-raised", lines: [{ catalogItemId: "sku-1", quantity: 2, name: "Hat", unitPrice: { currency: "USD", minor: "49" } }], total: { currency: "USD", minor: "98" } });
+  const opened = await f.checkout().ensureSessionFor(owner, raised);
+  assert.equal(opened.outcome, "open");
+  assert.equal(opened.total.minor, "98");
+  assert.equal(f.calls.filter(call => call[0] === "create").length, 2);
+  assert.deepEqual(await f.checkout().lookupFor(owner, small), { outcome: "not-created", attemptId: "attempt-below-minimum" });
+  assert.equal(f.attempts.get("attempt-below-minimum").stripeSessionId, null);
+});
+
+test("a not-created rejection stays terminal past the creation-retry bound", async () => {
+  const f = fixture(); await f.ready();
+  const small = belowMinimum("attempt-terminal-old");
+  f.provider.createSession = async input => { f.calls.push(["create", structuredClone(input)]); throw new NotCreatedError("amount_too_small"); };
+  assert.equal((await f.checkout().ensureSessionFor(owner, small)).outcome, "not-created");
+  f.advance(CREATION_RETRY_WINDOW_MS);
+  const creates = f.calls.filter(call => call[0] === "create").length;
+  assert.deepEqual(await f.checkout().ensureSessionFor(owner, small), { outcome: "not-created", attemptId: "attempt-terminal-old" });
+  assert.deepEqual(await f.checkout().lookupFor(owner, small), { outcome: "not-created", attemptId: "attempt-terminal-old" });
+  assert.equal(f.calls.filter(call => call[0] === "create").length, creates);
+});
+
+test("a $0.50 checkout at the processor minimum creates normally", async () => {
+  const f = fixture(); await f.ready();
+  const half = request({ attemptId: "attempt-half", lines: [{ catalogItemId: "sku-1", quantity: 1, name: "Hat", unitPrice: { currency: "USD", minor: "50" } }], total: { currency: "USD", minor: "50" } });
+  const created = await f.checkout().ensureSessionFor(owner, half);
+  assert.equal(created.outcome, "open");
+  assert.equal(created.total.minor, "50");
+  assert.equal((await f.checkout().lookupFor(owner, half)).outcome, "open");
+  assert.equal(f.attempts.get("attempt-half").stripeSessionId, "cs_one");
+});
+
+test("a lost $0.50 creation response stays unknown and a same-key retry recovers the one existing session", async () => {
+  const f = fixture(); await f.ready();
+  const half = request({ attemptId: "attempt-half-lost", lines: [{ catalogItemId: "sku-1", quantity: 1, name: "Hat", unitPrice: { currency: "USD", minor: "50" } }], total: { currency: "USD", minor: "50" } });
+  const good = f.provider.createSession;
+  f.provider.createSession = async input => { await good(input); throw Error("lost"); };
+  assert.deepEqual(await f.checkout().ensureSessionFor(owner, half), { outcome: "unknown" });
+  const record = f.attempts.get("attempt-half-lost");
+  assert.equal(record.stripeSessionId, null);
+  assert.equal(Object.hasOwn(record, "terminalRejection"), false);
+  f.provider.createSession = good;
+  const recovered = await f.checkout().ensureSessionFor(owner, half);
+  assert.equal(recovered.outcome, "open");
+  assert.equal(f.sessions.size, 1);
+  const creates = f.calls.filter(call => call[0] === "create");
+  assert.equal(creates.length, 2);
+  assert.ok(creates.every(call => call[1].idempotencyKey === "dinkus-checkout:attempt-half-lost"));
+});
+
+test("a generic Stripe 400 without amount_too_small stays unknown and keeps the claim", async () => {
+  const f = fixture(); await f.ready();
+  const half = request({ attemptId: "attempt-generic-400", lines: [{ catalogItemId: "sku-1", quantity: 1, name: "Hat", unitPrice: { currency: "USD", minor: "50" } }], total: { currency: "USD", minor: "50" } });
+  const good = f.provider.createSession;
+  f.provider.createSession = async input => {
+    f.calls.push(["create", structuredClone(input)]);
+    throw new Stripe.errors.StripeInvalidRequestError({ code: "parameter_missing", message: "missing required parameter", type: "invalid_request_error", statusCode: 400 });
+  };
+  assert.deepEqual(await f.checkout().ensureSessionFor(owner, half), { outcome: "unknown" });
+  const record = f.attempts.get("attempt-generic-400");
+  assert.equal(record.stripeSessionId, null);
+  assert.equal(Object.hasOwn(record, "terminalRejection"), false);
+  f.provider.createSession = good;
+  const recovered = await f.checkout().ensureSessionFor(owner, half);
+  assert.equal(recovered.outcome, "open");
+  assert.ok(f.calls.filter(call => call[0] === "create").every(call => call[1].idempotencyKey === "dinkus-checkout:attempt-generic-400"));
+});
+
+test("a Stripe API 500 stays unknown and keeps the claim for a same-key retry", async () => {
+  const f = fixture(); await f.ready();
+  const half = request({ attemptId: "attempt-api-500", lines: [{ catalogItemId: "sku-1", quantity: 1, name: "Hat", unitPrice: { currency: "USD", minor: "50" } }], total: { currency: "USD", minor: "50" } });
+  const good = f.provider.createSession;
+  f.provider.createSession = async input => {
+    f.calls.push(["create", structuredClone(input)]);
+    throw new Stripe.errors.StripeAPIError({ message: "internal error", type: "api_error", statusCode: 500 });
+  };
+  assert.deepEqual(await f.checkout().ensureSessionFor(owner, half), { outcome: "unknown" });
+  assert.deepEqual(await f.checkout().lookupFor(owner, half), { outcome: "unknown" });
+  assert.equal(Object.hasOwn(f.attempts.get("attempt-api-500"), "terminalRejection"), false);
+  f.provider.createSession = good;
+  assert.equal((await f.checkout().ensureSessionFor(owner, half)).outcome, "open");
+  assert.equal((await f.checkout().lookupFor(owner, half)).outcome, "open");
+});
+
+// Claim columns main (c38d719) wrote into checkout_attempts.value. This change adds optional terminalRejection only.
+const PRE_CHANGE_CLAIM_KEYS = [
+  "attemptId", "bindingRef", "stripeAccountId", "mode", "siteId", "requestFingerprint", "lines", "amountMinor", "currency",
+  "claimedAtMs", "requestedExpiresAtSeconds", "providerCreatedAtSeconds", "providerExpiresAtSeconds", "idempotencyKey",
+  "successUrl", "cancelUrl", "stripeSessionId", "redirectUrl", "policyKind", "checkoutText",
+];
+
+function preChangeClaim(payment, claimedAtMs) {
+  const record = {
+    attemptId: payment.attemptId,
+    bindingRef: payment.bindingRef,
+    stripeAccountId: "acct_one",
+    mode: "test",
+    siteId: owner.siteId,
+    requestFingerprint: requestFingerprint(payment),
+    lines: payment.lines.map(line => ({
+      catalogItemId: line.catalogItemId,
+      quantity: line.quantity,
+      name: line.name,
+      unitPrice: { currency: "USD", minor: line.unitPrice.minor },
+    })),
+    amountMinor: payment.total.minor,
+    currency: "USD",
+    claimedAtMs,
+    requestedExpiresAtSeconds: Math.floor(claimedAtMs / 1000) + 1860,
+    providerCreatedAtSeconds: null,
+    providerExpiresAtSeconds: null,
+    idempotencyKey: `dinkus-checkout:${payment.attemptId}`,
+    successUrl,
+    cancelUrl,
+    stripeSessionId: null,
+    redirectUrl: null,
+    policyKind: "current-bounded-1800-1860",
+    checkoutText: "test-card-v1",
+  };
+  assert.deepEqual(Object.keys(record), PRE_CHANGE_CLAIM_KEYS);
+  assert.equal(Object.hasOwn(record, "terminalRejection"), false);
+  return record;
+}
+
+function preChangeSession(claim, sessionId) {
+  const record = {
+    ...claim,
+    stripeSessionId: sessionId,
+    redirectUrl: `https://checkout.stripe.com/c/pay/${sessionId}`,
+    providerCreatedAtSeconds: claim.requestedExpiresAtSeconds - 1860,
+    providerExpiresAtSeconds: claim.requestedExpiresAtSeconds,
+  };
+  assert.deepEqual(Object.keys(record), PRE_CHANGE_CLAIM_KEYS);
+  return record;
+}
+
+// Same table and statements as the Worker's Durable Object store.
+function checkoutAttemptsDb() {
+  const db = new DatabaseSync(":memory:");
+  db.exec("CREATE TABLE checkout_attempts (attempt_id TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  const insert = db.prepare("INSERT INTO checkout_attempts (attempt_id, value) VALUES (?, ?)");
+  const select = db.prepare("SELECT value FROM checkout_attempts WHERE attempt_id=?");
+  const write = db.prepare("INSERT INTO checkout_attempts (attempt_id, value) VALUES (?, ?) ON CONFLICT(attempt_id) DO UPDATE SET value=excluded.value");
+  return {
+    db,
+    insert(record) {
+      const value = JSON.stringify(record);
+      assert.equal(value.includes("terminalRejection"), false);
+      insert.run(record.attemptId, value);
+      return value;
+    },
+    value(attemptId) {
+      const row = select.get(attemptId);
+      assert.ok(row);
+      return row.value;
+    },
+    store: {
+      transaction(fn) {
+        db.exec("BEGIN");
+        try {
+          const result = fn({
+            read(attemptId) {
+              const row = select.get(attemptId);
+              return row ? JSON.parse(row.value) : null;
+            },
+            write(value) { write.run(value.attemptId, JSON.stringify(value)); },
+          });
+          db.exec("COMMIT");
+          return result;
+        } catch (error) {
+          db.exec("ROLLBACK");
+          throw error;
+        }
+      },
+    },
+  };
+}
+
+test("pre-change checkout rows still load, settle, and recover, and a below-minimum cart unfreezes onto a corrected attempt", async () => {
+  const f = fixture();
+  await f.ready();
+  const claimedAtMs = f.time();
+  const openPayment = request({ attemptId: "attempt-open-before" });
+  const lostPayment = request({ attemptId: "attempt-lost-before" });
+  const smallPayment = belowMinimum("attempt-below-before");
+  const open = preChangeSession(preChangeClaim(openPayment, claimedAtMs), "cs_openbefore");
+  const lost = preChangeClaim(lostPayment, claimedAtMs);
+  const small = preChangeClaim(smallPayment, claimedAtMs);
+  const table = checkoutAttemptsDb();
+  const openBytes = table.insert(open);
+  const lostBytes = table.insert(lost);
+  const smallBytes = table.insert(small);
+  f.sessions.set(open.idempotencyKey, {
+    id: open.stripeSessionId,
+    url: open.redirectUrl,
+    status: "open",
+    paymentStatus: "unpaid",
+    amountTotal: Number(open.amountMinor),
+    currency: "usd",
+    created: open.providerCreatedAtSeconds,
+    expiresAt: open.providerExpiresAtSeconds,
+    livemode: false,
+    paymentIntentId: null,
+    metadata: { dinkus_attempt: open.attemptId, dinkus_binding: open.bindingRef, dinkus_site: open.siteId },
+    paymentMethodTypes: ["card"],
+  });
+  const sessionIds = { "attempt-lost-before": "cs_lostbefore", "attempt-raised-before": "cs_raisedbefore" };
+  f.provider.createSession = async input => {
+    f.calls.push(["create", structuredClone(input)]);
+    if (input.attemptId === small.attemptId) throw new NotCreatedError("amount_too_small");
+    if (f.sessions.has(input.idempotencyKey)) return structuredClone(f.sessions.get(input.idempotencyKey));
+    const id = sessionIds[input.attemptId];
+    const created = {
+      id,
+      url: `https://checkout.stripe.com/c/pay/${id}`,
+      status: "open",
+      paymentStatus: "unpaid",
+      amountTotal: Number(input.total.minor),
+      currency: "usd",
+      created: input.expiresAtSeconds - 1860,
+      expiresAt: input.expiresAtSeconds,
+      livemode: false,
+      paymentIntentId: null,
+      metadata: { dinkus_attempt: input.attemptId, dinkus_binding: input.bindingRef, dinkus_site: input.siteId },
+      paymentMethodTypes: ["card"],
+    };
+    f.sessions.set(input.idempotencyKey, created);
+    return structuredClone(created);
+  };
+  const checkout = () => createCheckoutSessionService({
+    store: table.store,
+    readyBinding: (principal, ref) => f.connectionService().checkoutBinding(principal, ref),
+    existingBinding: (principal, ref) => f.connectionService().existingBinding(principal, ref),
+    provider: f.provider,
+    mode: "test",
+    successUrl,
+    cancelUrl,
+    now: () => f.time(),
+  });
+  try {
+    const loaded = await checkout().lookupFor(owner, openPayment);
+    assert.equal(loaded.outcome, "open");
+    assert.equal(loaded.session.sessionId, "cs_openbefore");
+    assert.equal(loaded.session.redirectUrl, open.redirectUrl);
+    assert.equal(table.value(open.attemptId), openBytes);
+    assert.equal(f.calls.some(call => call[0] === "create"), false);
+
+    const mapped = f.sessions.get(open.idempotencyKey);
+    mapped.status = "complete";
+    mapped.paymentStatus = "paid";
+    mapped.url = null;
+    mapped.paymentIntentId = "pi_openbefore";
+    f.provider.retrievePaymentIntent = async id => {
+      f.calls.push(["pi", id]);
+      return { id, status: "succeeded", amount: Number(open.amountMinor), currency: "usd", latestCharge: { state: "known", status: "succeeded" } };
+    };
+    const paid = await checkout().lookupFor(owner, openPayment);
+    assert.equal(paid.outcome, "paid");
+    assert.equal(paid.paymentId, "pi_openbefore");
+    assert.equal(paid.session.redirectUrl, open.redirectUrl);
+    const settled = JSON.parse(table.value(open.attemptId));
+    assert.deepEqual(settled, open);
+    assert.equal(Object.hasOwn(settled, "terminalRejection"), false);
+
+    assert.equal(table.value(lost.attemptId), lostBytes);
+    const recovered = await checkout().ensureSessionFor(owner, lostPayment);
+    assert.equal(recovered.outcome, "open");
+    assert.equal(recovered.session.sessionId, "cs_lostbefore");
+    const recoveredRow = JSON.parse(table.value(lost.attemptId));
+    assert.equal(Object.hasOwn(recoveredRow, "terminalRejection"), false);
+    assert.equal(recoveredRow.stripeSessionId, "cs_lostbefore");
+    assert.equal(recoveredRow.idempotencyKey, lost.idempotencyKey);
+    assert.equal(recoveredRow.requestFingerprint, lost.requestFingerprint);
+    assert.equal(recoveredRow.claimedAtMs, lost.claimedAtMs);
+    assert.equal(recoveredRow.requestedExpiresAtSeconds, lost.requestedExpiresAtSeconds);
+    assert.equal(recoveredRow.checkoutText, "test-card-v1");
+    const lostCreates = f.calls.filter(call => call[0] === "create" && call[1].attemptId === lost.attemptId);
+    assert.equal(lostCreates.length, 1);
+    assert.equal(lostCreates[0][1].idempotencyKey, lost.idempotencyKey);
+    assert.equal(lostCreates[0][1].expiresAtSeconds, lost.requestedExpiresAtSeconds);
+    assert.equal(lostCreates[0][1].testCardMessage, true);
+
+    assert.deepEqual(await checkout().lookupFor(owner, smallPayment), { outcome: "unknown" });
+    assert.equal(table.value(small.attemptId), smallBytes);
+    assert.equal(f.calls.filter(call => call[0] === "create" && call[1].attemptId === small.attemptId).length, 0);
+    assert.deepEqual(await checkout().ensureSessionFor(owner, smallPayment), { outcome: "not-created", attemptId: small.attemptId });
+    const refused = JSON.parse(table.value(small.attemptId));
+    assert.equal(refused.terminalRejection, "amount_too_small");
+    assert.equal(refused.stripeSessionId, null);
+    assert.equal(refused.redirectUrl, null);
+    const { terminalRejection, ...kept } = refused;
+    assert.equal(terminalRejection, "amount_too_small");
+    assert.deepEqual(kept, small);
+    assert.deepEqual(await checkout().lookupFor(owner, smallPayment), { outcome: "not-created", attemptId: small.attemptId });
+    assert.deepEqual(await checkout().ensureSessionFor(owner, smallPayment), { outcome: "not-created", attemptId: small.attemptId });
+    assert.equal(f.calls.filter(call => call[0] === "create" && call[1].attemptId === small.attemptId).length, 1);
+
+    const raised = request({
+      attemptId: "attempt-raised-before",
+      lines: [{ catalogItemId: "sku-1", quantity: 2, name: "Hat", unitPrice: { currency: "USD", minor: "49" } }],
+      total: { currency: "USD", minor: "98" },
+    });
+    const opened = await checkout().ensureSessionFor(owner, raised);
+    assert.equal(opened.outcome, "open");
+    assert.equal(opened.session.sessionId, "cs_raisedbefore");
+    assert.equal(opened.total.minor, "98");
+    const raisedRow = JSON.parse(table.value(raised.attemptId));
+    assert.equal(Object.hasOwn(raisedRow, "terminalRejection"), false);
+    assert.equal(raisedRow.stripeSessionId, "cs_raisedbefore");
+    assert.deepEqual(await checkout().lookupFor(owner, smallPayment), { outcome: "not-created", attemptId: small.attemptId });
+    assert.equal(JSON.parse(table.value(small.attemptId)).terminalRejection, "amount_too_small");
+    assert.deepEqual(JSON.parse(table.value(open.attemptId)), open);
+  } finally {
+    table.db.close();
+  }
 });

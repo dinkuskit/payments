@@ -94,7 +94,10 @@ needs to:
   `/v1/checkout/lookup` contract;
 - consume Payments wakes through `/v1/checkout/wakes` and
   `/v1/checkout/wakes/ack`, call lookup during reconciliation, and acknowledge
-  only after Commerce has durably settled the result;
+  only after Commerce has durably settled the result. A full page of older
+  unacknowledged notices stays in place; Commerce follows `nextCursor` (send
+  `X-Dinkus-Payments-Include: wake-page`, then pass `cursor`) so a newer paid
+  notice behind that page is still read;
 - preserve `unknown` as a hold/retry state. A signed webhook is not proof of
   payment, and Commerce must require the Payments `paid` result with matching
   amount and currency.

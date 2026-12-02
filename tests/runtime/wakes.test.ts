@@ -1,6 +1,7 @@
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { generateKeyPair, SignJWT } from "jose";
 import { afterEach, expect, test, vi } from "vitest";
+import { encodeWakeListCursor, WAKE_PAGE_HEADER } from "../../src/checkout/wakes.js";
 import { createAccountAuthenticator } from "../../src/hosted/auth.js";
 import { createHostedHandler } from "../../src/hosted/http.js";
 
@@ -261,7 +262,7 @@ test("signed JWT list and ACK reach the real Durable Object without provider tra
   const handle = createHostedHandler({
     authenticate, service: () => ({} as any),
     wakes: authenticatedPrincipal => ({
-      list: (ref, limit) => stub.listWakes(authenticatedPrincipal, ref, limit),
+      list: (ref, limit, cursor) => stub.listWakePage(authenticatedPrincipal, ref, limit, cursor),
       acknowledge: snapshot => stub.acknowledgeWake(authenticatedPrincipal, snapshot),
     }),
   });
@@ -308,5 +309,219 @@ test("a malformed wake row is set aside in SQLite, never acknowledged, so a batc
   expect(rows).toMatchObject([
     { event_id: "evt_bad", acknowledged_at: null, set_aside_at: expect.any(Number) },
     { event_id: "evt_good", acknowledged_at: expect.any(Number), set_aside_at: null },
+  ]);
+});
+
+function notice(index: number, wokeAt = 1_800_000_000_000 + index) {
+  const suffix = String(index).padStart(3, "0");
+  return { eventId: `evt_n${suffix}`, attemptId: `attempt_n${suffix}`, wokeAt };
+}
+
+async function seedNotices(stub: any, siteId: string, notices: { eventId: string; attemptId: string; wokeAt: number }[], owner = principal(siteId)) {
+  await seedConnection(stub, siteId, notices.map(item => attempt(siteId, item.attemptId)), owner);
+  await runInDurableObject(stub, instance => {
+    const sql = (instance as any).ctx.storage.sql;
+    for (const item of notices) {
+      sql.exec(
+        "INSERT INTO checkout_wake_events (event_id,attempt_id,site_id,binding_ref,stripe_account_id,mode,received_at,acknowledged_at) VALUES (?,?,?,?,?,?,?,NULL)",
+        item.eventId, item.attemptId, siteId, bindingRef, accountId, "test", item.wokeAt,
+      );
+    }
+  });
+  return owner;
+}
+
+async function wakeRows(stub: any) {
+  return runInDurableObject(stub, instance => (instance as any).ctx.storage.sql.exec(
+    "SELECT event_id, received_at, acknowledged_at FROM checkout_wake_events ORDER BY received_at, event_id",
+  ).toArray());
+}
+
+async function wakeRoute(siteId: string) {
+  const issuer = "https://accounts.example.invalid";
+  const owner = principal(siteId, JSON.stringify([issuer, "merchant-a"]));
+  const stub = env.PAYMENT_CONNECTIONS.getByName(JSON.stringify(["test", siteId]));
+  const { publicKey, privateKey } = await generateKeyPair("ES256");
+  const authenticate = createAccountAuthenticator(
+    { issuer, audience: "dinkus-payments", jwksUrl: `${issuer}/jwks` }, async () => publicKey,
+  );
+  const token = await new SignJWT({ site_id: siteId, scope: "payments:checkout" })
+    .setProtectedHeader({ alg: "ES256" }).setIssuer(issuer).setAudience("dinkus-payments")
+    .setSubject("merchant-a").setIssuedAt().setExpirationTime("5m").sign(privateKey);
+  const headers = { authorization: `Bearer ${token}`, "x-dinkus-site": siteId };
+  const handle = createHostedHandler({
+    authenticate, service: () => ({} as any),
+    wakes: () => ({
+      list: (ref: string, limit: number, cursor?: string) => stub.listWakePage(owner, ref, limit, cursor),
+      acknowledge: (snapshot: { eventId: string }) => stub.acknowledgeWake(owner, snapshot),
+    }),
+  });
+  const get = (query: string, extra?: Record<string, string>) => handle(new Request(
+    `https://service.invalid/v1/checkout/wakes?${query}`,
+    { headers: { ...headers, ...extra } },
+  ));
+  return { stub, owner, headers, handle, get };
+}
+
+const pageHeaders = { [WAKE_PAGE_HEADER.name]: WAKE_PAGE_HEADER.value };
+
+test("one hundred older notices no longer hide a newer paid notice", async () => {
+  const siteId = crypto.randomUUID();
+  const notices = Array.from({ length: 101 }, (_, index) => notice(index));
+  const older = notices.slice(0, 100).map(item => wake(item.eventId, item.attemptId, item.wokeAt));
+  const newer = wake(notices[100].eventId, notices[100].attemptId, notices[100].wokeAt);
+  const route = await wakeRoute(siteId);
+  await seedNotices(route.stub, siteId, notices, route.owner);
+  const before = await wakeRows(route.stub);
+
+  const legacy = await route.get(`bindingRef=${bindingRef}&limit=100`);
+  expect(legacy.status).toBe(200);
+  expect(await legacy.json()).toEqual(older);
+  expect(await (await route.get(`bindingRef=${bindingRef}&limit=100`)).json()).toEqual(older);
+
+  const first = await route.get(`bindingRef=${bindingRef}&limit=100`, pageHeaders);
+  expect(first.status).toBe(200);
+  const page1 = await first.json() as { wakes: typeof older; hasMore: boolean; nextCursor: string };
+  expect(page1).toEqual({ wakes: older, hasMore: true, nextCursor: expect.any(String) });
+  const second = await route.get(`bindingRef=${bindingRef}&limit=100&cursor=${encodeURIComponent(page1.nextCursor)}`);
+  expect(await second.json()).toEqual({ wakes: [newer], hasMore: false, nextCursor: null });
+  expect(await wakeRows(route.stub)).toEqual(before);
+
+  const acknowledged = await route.handle(new Request("https://service.invalid/v1/checkout/wakes/ack", {
+    method: "POST", headers: route.headers, body: JSON.stringify(newer),
+  }));
+  expect(acknowledged.status).toBe(200);
+  expect(await acknowledged.json()).toEqual({ acknowledged: true });
+  const after = await wakeRows(route.stub);
+  expect(after.filter((row: { acknowledged_at: number | null }) => row.acknowledged_at !== null).map((row: { event_id: string }) => row.event_id)).toEqual([newer.eventId]);
+  expect(after.filter((row: { acknowledged_at: number | null }) => row.acknowledged_at === null)).toHaveLength(100);
+  expect(await (await route.get(`bindingRef=${bindingRef}&limit=100`)).json()).toEqual(older);
+});
+
+test("ninety-nine older notices and one newer notice fit on the first page", async () => {
+  const siteId = crypto.randomUUID();
+  const notices = Array.from({ length: 100 }, (_, index) => notice(index));
+  const route = await wakeRoute(siteId);
+  await seedNotices(route.stub, siteId, notices, route.owner);
+  const page = await (await route.get(`bindingRef=${bindingRef}&limit=100`, pageHeaders)).json();
+  expect(page).toEqual({
+    wakes: notices.map(item => wake(item.eventId, item.attemptId, item.wokeAt)),
+    hasMore: false,
+    nextCursor: null,
+  });
+});
+
+test("an exact multiple of the limit ends on a full page with no further cursor", async () => {
+  const siteId = crypto.randomUUID();
+  const notices = Array.from({ length: 200 }, (_, index) => notice(index));
+  const route = await wakeRoute(siteId);
+  await seedNotices(route.stub, siteId, notices, route.owner);
+  const first = await (await route.get(`bindingRef=${bindingRef}&limit=100`, pageHeaders)).json() as { wakes: { eventId: string }[]; hasMore: boolean; nextCursor: string };
+  const second = await (await route.get(`bindingRef=${bindingRef}&limit=100&cursor=${encodeURIComponent(first.nextCursor)}`, pageHeaders)).json() as { wakes: { eventId: string }[]; hasMore: boolean; nextCursor: null };
+  expect(first.wakes).toHaveLength(100);
+  expect(first.hasMore).toBe(true);
+  expect(second).toMatchObject({ hasMore: false, nextCursor: null });
+  expect(second.wakes).toHaveLength(100);
+  const seen = [...first.wakes, ...second.wakes].map(item => item.eventId);
+  expect(new Set(seen).size).toBe(200);
+  expect(seen).toEqual(notices.map(item => item.eventId));
+  expect((await wakeRows(route.stub)).every((row: { acknowledged_at: number | null }) => row.acknowledged_at === null)).toBe(true);
+});
+
+test("pages stay exact when notices are acknowledged or inserted between reads", async () => {
+  const siteId = crypto.randomUUID();
+  const route = await wakeRoute(siteId);
+  const notices = [0, 1, 2, 3].map(index => notice(index, 5_000 + index));
+  await seedNotices(route.stub, siteId, notices, route.owner);
+  const first = await route.stub.listWakePage(route.owner, bindingRef, 2);
+  expect(first.wakes.map((item: { eventId: string }) => item.eventId)).toEqual(["evt_n000", "evt_n001"]);
+  expect(first.hasMore).toBe(true);
+
+  expect(await route.stub.acknowledgeWake(route.owner, first.wakes[0])).toBe(true);
+  await runInDurableObject(route.stub, instance => {
+    const sql = (instance as any).ctx.storage.sql;
+    const insert = "INSERT INTO checkout_wake_events (event_id,attempt_id,site_id,binding_ref,stripe_account_id,mode,received_at,acknowledged_at) VALUES (?,?,?,?,?,?,?,NULL)";
+    sql.exec(insert, "evt_early", "attempt_early", siteId, bindingRef, accountId, "test", 1);
+    sql.exec(insert, "evt_n001b", "attempt_tied", siteId, bindingRef, accountId, "test", notices[1].wokeAt);
+    sql.exec(insert, "evt_later", "attempt_later", siteId, bindingRef, accountId, "test", 9_000);
+    for (const attemptId of ["attempt_early", "attempt_tied", "attempt_later"]) {
+      sql.exec("INSERT INTO checkout_attempts (attempt_id,value) VALUES (?,?)", attemptId, JSON.stringify(attempt(siteId, attemptId)));
+    }
+  });
+  expect(await route.stub.acknowledgeWake(route.owner, wake("evt_n002", "attempt_n002", notices[2].wokeAt))).toBe(true);
+
+  const second = await route.stub.listWakePage(route.owner, bindingRef, 2, first.nextCursor);
+  expect(second.wakes.map((item: { eventId: string }) => item.eventId)).toEqual(["evt_n001b", "evt_n003"]);
+  expect(second.hasMore).toBe(true);
+  const third = await route.stub.listWakePage(route.owner, bindingRef, 2, second.nextCursor);
+  expect(third).toEqual({
+    wakes: [wake("evt_later", "attempt_later", 9_000)],
+    hasMore: false,
+    nextCursor: null,
+  });
+  const retained = await wakeRows(route.stub);
+  expect(retained.find((row: { event_id: string }) => row.event_id === "evt_early").acknowledged_at).toBeNull();
+  expect(retained.find((row: { event_id: string }) => row.event_id === "evt_n001").acknowledged_at).toBeNull();
+  expect(retained.find((row: { event_id: string }) => row.event_id === "evt_n000").acknowledged_at).toEqual(expect.any(Number));
+  expect(retained.find((row: { event_id: string }) => row.event_id === "evt_n002").acknowledged_at).toEqual(expect.any(Number));
+  expect(retained).toHaveLength(7);
+});
+
+test("equal receipt times continue by event id, and a bad cursor changes nothing", async () => {
+  const siteId = crypto.randomUUID();
+  const route = await wakeRoute(siteId);
+  const tied = [
+    { eventId: "evt_b", attemptId: "attempt_b", wokeAt: 42 },
+    { eventId: "evt_a", attemptId: "attempt_a", wokeAt: 42 },
+  ];
+  await seedNotices(route.stub, siteId, tied, route.owner);
+  const first = await route.stub.listWakePage(route.owner, bindingRef, 1);
+  expect(first.wakes).toEqual([wake("evt_a", "attempt_a", 42)]);
+  expect(first.nextCursor).toBe(encodeWakeListCursor(bindingRef, { eventId: "evt_a", wokeAt: 42 }));
+  const second = await route.stub.listWakePage(route.owner, bindingRef, 1, first.nextCursor);
+  expect(second).toEqual({ wakes: [wake("evt_b", "attempt_b", 42)], hasMore: false, nextCursor: null });
+
+  const before = await wakeRows(route.stub);
+  const malformed = await route.get(`bindingRef=${bindingRef}&limit=100&cursor=${encodeURIComponent("not-a-cursor")}`);
+  expect(malformed.status).toBe(400);
+  expect(await malformed.json()).toEqual({ error: "invalid_wake_cursor" });
+  const tampered = `${first.nextCursor}x`;
+  const edited = await route.get(`bindingRef=${bindingRef}&limit=1&cursor=${encodeURIComponent(tampered)}`);
+  expect(edited.status).toBe(400);
+  expect(await edited.json()).toEqual({ error: "invalid_wake_cursor" });
+  expect(await wakeRows(route.stub)).toEqual(before);
+});
+
+test("set-aside malformed wake rows are skipped across pages and never block newer paid notices", async () => {
+  const siteId = crypto.randomUUID();
+  const route = await wakeRoute(siteId);
+  const valid = [
+    { eventId: "evt_first", attemptId: "attempt_first", wokeAt: 10 },
+    { eventId: "evt_second", attemptId: "attempt_second", wokeAt: 30 },
+  ];
+  await seedNotices(route.stub, siteId, valid, route.owner);
+  await runInDurableObject(route.stub, instance => {
+    const sql = (instance as any).ctx.storage.sql;
+    const insertQuarantined = "INSERT INTO checkout_wake_events (event_id,attempt_id,site_id,binding_ref,stripe_account_id,mode,received_at,acknowledged_at,set_aside_at) VALUES (?,?,?,?,?,?,?,NULL,?)";
+    sql.exec(insertQuarantined, "bad-before", "attempt_bad_before", siteId, bindingRef, accountId, "production", 5, 1_800_000_000_001);
+    sql.exec(insertQuarantined, "bad-boundary", "attempt_bad_boundary", siteId, bindingRef, accountId, "production", 20, 1_800_000_000_002);
+    sql.exec(insertQuarantined, "bad-trailing", "attempt_bad_trailing", siteId, bindingRef, accountId, "production", 40, 1_800_000_000_003);
+  });
+
+  const first = await route.stub.listWakePage(route.owner, bindingRef, 1);
+  expect(first).toEqual({
+    wakes: [wake("evt_first", "attempt_first", 10)],
+    hasMore: true,
+    nextCursor: encodeWakeListCursor(bindingRef, { eventId: "evt_first", wokeAt: 10 }),
+  });
+  const second = await route.stub.listWakePage(route.owner, bindingRef, 1, first.nextCursor);
+  expect(second).toEqual({
+    wakes: [wake("evt_second", "attempt_second", 30)],
+    hasMore: false,
+    nextCursor: null,
+  });
+  expect(await route.stub.listWakes(route.owner, bindingRef, 10)).toEqual([
+    wake("evt_first", "attempt_first", 10),
+    wake("evt_second", "attempt_second", 30),
   ]);
 });
