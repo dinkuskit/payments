@@ -574,7 +574,28 @@ export class PaymentConnection extends DurableObject<Env> {
     await createWebhookHandler({
       verify: (bytes, header) => verifier.verify(bytes, header),
       readAttempt: attemptId => checkout.readAttempt(attemptId),
-      retrieveAndMatch: record => checkout.retrieveAndMatch(record),
+      retrieveAndMatch: async record => {
+        // A webhook carries no principal, and the attempt's persisted recipient
+        // is not authority by itself: the store's current connection must still
+        // bind this attempt to that recipient before Stripe is asked anything.
+        // A revoked or reassigned connection fails closed with no provider I/O.
+        if (record.siteId !== PLAYGROUND_SITE_ID) {
+          const row = sql.exec<{ value: string }>("SELECT value FROM connection_state WHERE id=1").toArray()[0];
+          let owner: { accountId?: unknown; siteId?: unknown } | null = null;
+          try { owner = row ? (JSON.parse(row.value) as { owner?: { accountId?: unknown; siteId?: unknown } }).owner ?? null : null; }
+          catch { owner = null; }
+          if (!owner || typeof owner.accountId !== "string" || owner.siteId !== record.siteId) {
+            throw new CheckoutError("binding_mismatch");
+          }
+          const binding = await this.connection().existingBinding(
+            { accountId: owner.accountId, siteId: record.siteId }, record.bindingRef);
+          if (!binding || binding.providerId !== "stripe" || binding.bindingRef !== record.bindingRef ||
+              binding.stripeAccountId !== record.stripeAccountId || binding.mode !== record.mode) {
+            throw new CheckoutError("binding_mismatch");
+          }
+        }
+        return checkout.retrieveAndMatch(record);
+      },
       wake: {
         async wake(context) {
           assertWakeContext(context);

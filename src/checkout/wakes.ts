@@ -170,27 +170,51 @@ export async function consumeWakeBatch(
   }
 }
 
+/** Maximum deferred wakes skipped in one batch call so a deep deferred prefix cannot exhaust a Worker. */
+const MAX_DEFERRED_SCAN = 100;
+
 async function consumeWakeBatchSerial(
   store: WakeEventStore,
   reconcile: (context: Readonly<WakeContext>) => Promise<ReconciliationResult>,
   limit: number,
 ): Promise<{ inspected: number; acknowledged: number }> {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new WakeError("invalid_batch_limit");
-  const events = store.pending(limit);
+  let inspected = 0;
   let acknowledged = 0;
-  for (const event of events) {
-    // A malformed row is set aside on its own, so it cannot stop this batch or fill the next one.
-    try { assertWakeContext(event); } catch { store.setAside(event?.eventId); continue; }
-    const acknowledgement = Object.freeze({ ...event });
-    const callbackContext: Readonly<WakeContext> = Object.freeze({ ...acknowledgement });
-    try {
-      const result = await reconcile(callbackContext);
-      if (result === true || result === "reconciled") {
-        if (store.acknowledge(acknowledgement)) acknowledged++;
+  let settled = 0;
+  let deferred = 0;
+  const handled = new Set<unknown>();
+  // A well-formed row that cannot advance yet stays at the head of the queue and
+  // would refill every later batch. Widen the pending() prefix geometrically up
+  // to a bounded deferred-scan budget so rows behind deferred ones still advance
+  // with linear total reads instead of O(N^2) prefix rereads.
+  let step = limit;
+  for (;;) {
+    const remainingDeferred = MAX_DEFERRED_SCAN - deferred;
+    const window = deferred + Math.min(Math.max(limit - settled, step), remainingDeferred + (limit - settled));
+    const batch = store.pending(window);
+    const fresh = batch.filter(event => !handled.has(event?.eventId));
+    if (fresh.length === 0) break;
+    for (const event of fresh) {
+      handled.add(event?.eventId);
+      inspected++;
+      // A malformed row is set aside on its own, so it cannot stop this batch or fill the next one.
+      try { assertWakeContext(event); } catch { store.setAside(event?.eventId); settled++; if (settled >= limit) break; continue; }
+      const acknowledgement = Object.freeze({ ...event });
+      const callbackContext: Readonly<WakeContext> = Object.freeze({ ...acknowledgement });
+      try {
+        const result = await reconcile(callbackContext);
+        if (result === true || result === "reconciled") {
+          if (store.acknowledge(acknowledgement)) { acknowledged++; settled++; if (settled >= limit) break; continue; }
+        }
+      } catch {
+        // A failed reconciliation is retryable; the event remains pending.
       }
-    } catch {
-      // A failed reconciliation is retryable; the event remains pending.
+      deferred++;
+      if (deferred >= MAX_DEFERRED_SCAN) break;
     }
+    if (settled >= limit || deferred >= MAX_DEFERRED_SCAN || batch.length < window) break;
+    step = Math.min(MAX_DEFERRED_SCAN + limit, step * 2);
   }
-  return { inspected: events.length, acknowledged };
+  return { inspected, acknowledged };
 }

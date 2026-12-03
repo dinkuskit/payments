@@ -536,6 +536,17 @@ export function createCheckoutSessionService(options: {
   async function claim(principal: Principal, request: PaymentRequest, binding: CheckoutBinding): Promise<AttemptRecord> {
     if (binding.providerId !== "stripe") throw new CheckoutError("binding_provider_mismatch");
     if (!successUrl || !cancelUrl) throw new CheckoutError("return_pages_missing");
+    // The binding resolved by the caller may have been revoked or rotated while
+    // this claim was prepared; fail closed unless the exact readiness-verified
+    // recipient is still the active binding for this reference and mode.
+    const currentBinding = await options.existingBinding(principal, request.bindingRef);
+    if (!currentBinding) throw new CheckoutError("binding_mismatch");
+    if (currentBinding.providerId !== "stripe") throw new CheckoutError("binding_provider_mismatch");
+    if (currentBinding.bindingRef !== request.bindingRef ||
+        currentBinding.mode !== options.mode ||
+        currentBinding.stripeAccountId !== binding.stripeAccountId) {
+      throw new CheckoutError("binding_mismatch");
+    }
     const claimedAtMs = now();
     const handoff = paymentRequestHandoff(request);
     if (!handoff) throw new CheckoutError("invalid_request");
@@ -547,7 +558,7 @@ export function createCheckoutSessionService(options: {
     const record: AttemptRecord = {
       attemptId: request.attemptId,
       bindingRef: request.bindingRef,
-      stripeAccountId: binding.stripeAccountId,
+      stripeAccountId: currentBinding.stripeAccountId,
       mode: options.mode,
       siteId: principal.siteId,
       requestFingerprint: requestFingerprint(request),
@@ -570,7 +581,6 @@ export function createCheckoutSessionService(options: {
         chargeLines: createPricedChargeLines(request.lines, request.pricing, request.total.minor),
       } : {}),
     };
-    const currentBinding = await options.existingBinding(principal, request.bindingRef) ?? binding;
     return options.store.transaction(tx => {
       const existing = tx.read(request.attemptId);
       if (existing) {
