@@ -37,7 +37,24 @@ type WakeApi = {
 const MAX_CHECKOUT_BODY_BYTES = 128 * 1024;
 
 const PAY_PAGE_SCRIPT = "document.forms[0].submit();";
+const PAY_PAGE_STYLE = `
+:root { color-scheme: light dark; background: Canvas; color: CanvasText; font: 100%/1.5 system-ui, sans-serif; }
+body { margin: 0; padding: clamp(2rem, 8vw, 5rem) 1.5rem; }
+main { max-inline-size: 30rem; margin-inline: auto; }
+h1 { margin: 0; font-size: clamp(1.5rem, 4vw, 2rem); line-height: 1.25; }
+p { margin: 0.75rem 0 1.5rem; }
+button {
+  min-block-size: 44px; max-inline-size: 100%; padding: 0.5rem 1rem;
+  font: inherit; font-weight: 600; color: ButtonText; background: ButtonFace;
+  border: 1px solid ButtonText; border-radius: 0.375rem; cursor: pointer;
+}
+button:focus-visible { outline: 2px solid CanvasText; outline-offset: 3px; }`;
 const HOSTED_FORM_ORIGINS = "https://test.authorize.net https://accept.authorize.net";
+
+async function cspHash(source: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(source));
+  return `'sha256-${btoa(String.fromCharCode(...new Uint8Array(digest)))}'`;
+}
 
 function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, character => `&#${character.charCodeAt(0)};`);
@@ -53,19 +70,19 @@ async function payPageResponse(page: AuthorizeNetPayPage): Promise<Response> {
   if (page.action === "not_found") {
     return new Response("This checkout link is not valid.", { status: 404, headers: { ...headers, "Content-Type": "text/plain; charset=utf-8" } });
   }
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(PAY_PAGE_SCRIPT));
-  const scriptHash = btoa(String.fromCharCode(...new Uint8Array(digest)));
+  const [scriptHash, styleHash] = await Promise.all([cspHash(PAY_PAGE_SCRIPT), cspHash(PAY_PAGE_STYLE)]);
   const body = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">" +
-    "<title>Payment</title></head><body>" +
+    `<title>Secure payment</title><style>${PAY_PAGE_STYLE}</style></head><body><main>` +
+    "<h1>Secure payment</h1><p>If the page does not redirect, continue to Authorize.net to enter your payment details.</p>" +
     `<form method="post" action="${escapeHtml(page.hostedUrl)}"><input type="hidden" name="token" value="${escapeHtml(page.token)}">` +
-    "<p>Taking you to the secure payment page.</p><button type=\"submit\">Continue to payment</button></form>" +
+    "<button type=\"submit\">Continue to payment</button></form></main>" +
     `<script>${PAY_PAGE_SCRIPT}</script></body></html>`;
   return new Response(body, {
     status: 200,
     headers: {
       ...headers,
       "Content-Type": "text/html; charset=utf-8",
-      "Content-Security-Policy": `default-src 'none'; script-src 'sha256-${scriptHash}'; form-action ${HOSTED_FORM_ORIGINS}; ` +
+      "Content-Security-Policy": `default-src 'none'; script-src ${scriptHash}; style-src ${styleHash}; form-action ${HOSTED_FORM_ORIGINS}; ` +
         "base-uri 'none'; frame-ancestors 'none'",
     },
   });

@@ -36,9 +36,18 @@ test("the Worker serves a stored checkout's pay page by its session and nothing 
   const page = await worker.fetch(new Request(`https://payments.example.invalid/v1/pay/authorize-net/${siteId}/${sessionId}`), configuredEnv());
   expect(page.status).toBe(200);
   expect(page.headers.get("cache-control")).toBe("no-store");
+  expect(page.headers.get("referrer-policy")).toBe("no-referrer");
   const html = await page.text();
+  expect(html).toContain("<h1>Secure payment</h1>");
+  expect(html).toContain("If the page does not redirect, continue to Authorize.net to enter your payment details.");
   expect(html).toContain('<form method="post" action="https://test.authorize.net/payment/payment">');
   expect(html).toContain('name="token" value="stored-token"');
+  expect(html).toContain('<button type="submit">Continue to payment</button>');
+  const style = html.match(/<style>([\s\S]+?)<\/style>/)?.[1];
+  expect(style).toBeTruthy();
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(style));
+  const styleHash = btoa(String.fromCharCode(...new Uint8Array(digest)));
+  expect(page.headers.get("content-security-policy")).toContain(`style-src 'sha256-${styleHash}';`);
 
   const wrongSecret = await worker.fetch(new Request(`https://payments.example.invalid/v1/pay/authorize-net/${siteId}/${"f".repeat(32)}.${attemptId}`), configuredEnv());
   expect(wrongSecret.status).toBe(404);
