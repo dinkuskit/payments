@@ -651,6 +651,46 @@ test("compiled provider identity rejects raw responses and unavailable server ou
   } finally { await host.dispose(); }
 });
 
+test("an unavailable provider identity check does not mark a connected store as not ready", async () => {
+  const f = await fixture(); const { host } = f;
+  try {
+    await f.prepareStart("identity-unchecked"); await f.action("connect"); await f.pollDue();
+    await f.prepareExchange(); await f.action("continue"); host.http.clear();
+    const paidStatus = {
+      state: "ready", mode: "test", bindingRef: "synthetic-binding",
+      connectionEvidence: { provider: "stripe", mode: "test", result: "verified", accountRef: "acct_synthetic" },
+      testOrder: { state: "recorded", provider: "stripe", total: { currency: "USD", minor: "1200" }, paidAt: Date.now() - 60_000 },
+    };
+    const checkRecordedOrder = async () => {
+      await f.prepareStatusResponse(paidStatus);
+      // The separate connected-to line is unavailable in this fixture.
+      await host.http.respond(PASSES, new Response(null, { status: 503 }));
+      return JSON.stringify(await f.action("check"));
+    };
+    const verified = await checkRecordedOrder();
+    assert.match(verified, /Connected: Stripe test mode/);
+    assert.match(verified, /Place a test order: Complete\./);
+    host.http.clear();
+    const saved = await snapshot(host);
+    await f.prepareIdentity({}, 503);
+    const page = await f.action("check_provider_identity");
+    const diagnostic = JSON.stringify(page);
+    assert.match(diagnostic, /identity check is unavailable/);
+    assert.deepEqual(host.http.requests().map(r => [r.method, r.url]), [["GET", JWKS], ["GET", "https://payments.dinkuskit.com/v1/connect/provider-identity"]]);
+    assert.deepEqual(await snapshot(host), saved);
+    host.http.clear();
+    const rechecked = await checkRecordedOrder();
+    assert.match(rechecked, /Connected: Stripe test mode/);
+    assert.match(rechecked, /Place a test order: Complete\./);
+    assert.equal(page.blocks[1]?.title, "Payment status not checked");
+    assert.equal(page.blocks[1]?.variant, "default");
+    assert.match(diagnostic, /Connect payments: Not checked\./);
+    assert.match(diagnostic, /Place a test order: Not checked\./);
+    assert.match(diagnostic, /"label":"Check connection","action_id":"check"/);
+    assert.doesNotMatch(diagnostic, /Not ready to sell|Connect payments first|"action_id":"setup_processor"/);
+  } finally { await host.dispose(); }
+});
+
 test("compiled provider identity rejects replaced flow after the read", async () => {
   const f = await fixture(); const { host } = f;
   try {

@@ -81,6 +81,9 @@ function utcTime(ms: number): string {
 
 function testOrderStep(status: PaymentsStatus | null, connectionState?: string): SetupStep {
   const title = "Place a test order";
+  if (connectionState === "provider_identity") {
+    return { title, status: "unchecked", description: "The provider identity check did not look for a paid TEST order." };
+  }
   if (connectionState === "action_required" || connectionState === "store_key_required" || connectionState === "pass_refused") {
     return { title, status: "unchecked", description: "Your test orders can't be checked until this page can read your payment status." };
   }
@@ -128,7 +131,7 @@ function describeSetupRefusal(refusal: unknown): string {
 
 function connectionStep(status: PaymentsStatus | null, connectionState?: string, diagnostics?: ConnectionDiagnostics, checkFailure?: unknown, pendingChecked = false, refusal?: unknown): SetupStep {
   if (connectionState === "provider_identity") {
-    return { title: "Connect payments", status: "incomplete", description: "The identity diagnostic does not refresh payment readiness. Use Check connection to check setup status." };
+    return { title: "Connect payments", status: "unchecked", description: "The provider identity check did not read the payment connection status." };
   }
   if (connectionState === "setup_unconfirmed") {
     return { title: "Connect payments", status: "incomplete", description: describeStatusCheckFailure(checkFailure, true) };
@@ -386,11 +389,14 @@ export function renderSetupScreen(input: unknown, { invalidCountry = false } = {
   const nested = input && typeof input === "object" && "state" in input && "status" in input ? input.status : input;
   const lastChecked = lastCheckedProjection(input);
   const projection = lastChecked?.projection ?? projectSetupScreen(nested, input && typeof input === "object" && "diagnostics" in input ? input.diagnostics as ConnectionDiagnostics : undefined);
-  const banner = lastChecked
-    ? { ...BANNERS[projection.overall], description: `Last checked ${utcTime(lastChecked.at)}. Select Connect again to check the current payment status.` }
-    : BANNERS[projection.overall];
   const state = typeof input === "object" && input !== null && !Array.isArray(input) &&
     typeof (input as { state?: unknown }).state === "string" ? (input as { state: string }).state : "disconnected";
+  const banner = { ...BANNERS[projection.overall] };
+  if (lastChecked) {
+    banner.description = `Last checked ${utcTime(lastChecked.at)}. Select Connect again to check the current payment status.`;
+  } else if (state === "provider_identity") {
+    banner.description = "This is a separate diagnostic. Select Check connection to read the current payment status.";
+  }
   const refusal = input && typeof input === "object" ? (input as { refusal?: unknown }).refusal : undefined;
   // A missing or refused key is fixed by Connect again, which hands over a new one.
   const keyProblem = state === "store_key_required" || state === "pass_refused" && (refusal === "invalid_store_key" || refusal === "site_mismatch");

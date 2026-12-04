@@ -217,6 +217,7 @@ admin sees the same current status, whether or not their own sign-in is live.
 | Payments verified a Stripe TEST connection | **Connected: Stripe test mode** (no alert) | Connected: Stripe test mode. Test card payments work; real payments need a live Stripe connection. | As in [test order check](test-order-check.md) |
 | No store key from Connect yet, or DinkusKit.com no longer knows it (Disconnect) or says it is another store's | **Payment status not checked**, or the last status this admin read with "Last checked <time>" | Not checked, naming the reason. **Connect again**. | Not checked |
 | DinkusKit.com refused the pass (cut off, suspended, busy) or Payments refused it | **Payment status not checked** (no alert) | Not checked, naming the reason. **Check connection**. | Not checked |
+| The page just ran **Check provider identity** | **Payment status not checked** (no alert) | Not checked. **Check connection** reads the current payment status. | Not checked by the diagnostic |
 | The store's Commerce plugin is not connected yet | **Not ready to sell** (alert) | Connect the Commerce plugin first, then **Connect**. | Unchanged |
 | Payments isn't connected for the store at DinkusKit.com, or this page never connected it | **Payment status not checked** (no alert) | Not checked. **Sign in again**. | Not checked |
 | Anything else, including nothing connected | **Not ready to sell** (alert) | Unchanged | Unchanged |
