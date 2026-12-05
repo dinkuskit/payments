@@ -20,7 +20,9 @@ Package: `@dinkuskit/payments` (public `0.2.8` release preparation, unpublished)
 
 One-liner: inspect one site's Payments connection and checkout state, and start
 or resume provider onboarding, through the same authenticated API that the
-registry plugin and Commerce use.
+Registry plugin and Commerce use. For a new Stripe Accounts v2 connection,
+start setup in Payment settings; the CLI can resume it but cannot choose the
+business country.
 
 `dinkus-payments` is a client, not a second payments engine. It holds no
 provider credentials, never talks to a payment provider directly, never selects
@@ -112,19 +114,29 @@ The service authenticates every call; possessing the executable grants nothing.
 
 ### Mutation command: `connect`
 
-`connect` starts provider onboarding for the site or resumes it. On first use
-the service persists a new binding for the authenticated owner and starts
-provider account creation; later calls resume the same binding and return a
-fresh one-use onboarding link while setup is unfinished. It never creates a
-second binding, never switches owner, account, or mode, and accepts no caller
-input.
+`connect` sends no body or query. Where the hosted service accepts bodyless
+first setup, it persists a new binding for the authenticated owner. For an
+existing connection, it resumes that binding and returns a fresh one-use link
+while provider setup is unfinished. It never creates a second binding or
+switches owner, account, or mode.
+
+For a new Stripe Accounts v2 connection, open **Store > Payment settings**,
+choose the registered **Business country**, and press **Set up Stripe**. The
+CLI has no country flag. On a disconnected site its preview reports
+`create_binding`, but the preview only reads status. Confirming from the CLI
+without a saved country leaves the site disconnected: the service returns
+`merchant_country_required`, and the CLI reports `unknown` (exit `3`) for the
+HTTP 503. Check `status`, then use Payment settings if the site is still
+disconnected; repeating the same bodyless POST cannot supply a country. Once
+setup has saved the country, use `status` and `connect` to resume the same
+binding. See [Business country](business-country.md).
 
 The flow mirrors the Inventory preview/confirmation pattern, with the site id
 as the confirmation value because the service has no preview endpoint:
 
 1. `connect --dry-run` reads `GET /v1/status` and reports the current state,
    an `effect` code, a one-line summary, and `confirmation.value` (the site
-   id). Nothing is sent.
+   id). It sends no setup request.
 2. A real run either asks the operator on a terminal to type the site id after
    showing the same preview on stderr, or takes `--confirm <site-id>`.
 3. With `--no-input`, a real run requires `--confirm`. A missing or different
@@ -133,7 +145,7 @@ as the confirmation value because the service has no preview endpoint:
 
 | Current state | `effect` | What connect would do |
 | --- | --- | --- |
-| `disconnected` | `create_binding` | Create the binding, start account creation, return an onboarding link |
+| `disconnected` | `create_binding` | Start setup where the service accepts a bodyless request; for Stripe Accounts v2 choose the business country in Payment settings first |
 | `connecting` | `retry_account_creation` | Retry creation under the same binding and idempotency identity |
 | `setup_required`, `action_required` | `issue_onboarding_link` | Return a fresh one-use onboarding link |
 | `ready` | `no_change` | Re-verify and return `ready` without a link |
@@ -339,10 +351,10 @@ dinkus-payments --endpoint https://payments.example.invalid --site site_demo sta
 # 2. The same, for a script.
 dinkus-payments --site site_demo status --json
 
-# 3. Preview what connect would do. Nothing is sent.
+# 3. Preview how to resume a connection already started in Payment settings.
 dinkus-payments --site site_demo connect --dry-run
 
-# 4. Connect interactively: shows the preview, then asks you to type site_demo.
+# 4. Resume interactively: shows the preview, then asks you to type site_demo.
 dinkus-payments --site site_demo connect
 
 # 5. Connect from automation after reviewing the dry run.
@@ -369,9 +381,9 @@ Example 3 prints:
 ```text
 dry run: nothing was sent.
 site: site_demo
-state: disconnected (test mode)
-binding: none
-connect would: create a new binding for this site, start provider account creation, and return a one-use onboarding link.
+state: setup_required (test mode)
+binding: stripe_binding_demo
+connect would: issue a fresh one-use onboarding link for the existing account.
 to connect: rerun without --dry-run and type the site id, or pass --no-input --confirm site_demo
 ```
 
