@@ -420,7 +420,6 @@ export function renderSetupScreen(input: unknown, { invalidCountry = false } = {
     ? `Select Continue setup at Stripe. This Stripe link works once and expires ${utcTime(linkExpiresAt)}. If the link no longer works, select Get a new Stripe link. When you're done at Stripe, select Check connection.`
     : undefined;
   const actionLabel = action === "finish_setup" ? "Finish setup" : action === "continue" ? "Continue" : action === "check" ? "Check connection" : keyProblem ? "Connect again" : state === "action_required" || state === "pass_refused" ? "Sign in again" : "Connect";
-  const isConnected = state === "ready" || state === "processor_setup" || state === "provider_identity";
   const supportReference = (state === "ready" || state === "processor_setup") && input && typeof input === "object" && "diagnostics" in input
     ? setupSupportReference(statusValue, input.diagnostics) : undefined;
   const connectedTo = state === "ready" ? describeConnectedTo((input as { connectedTo?: unknown }).connectedTo) : undefined;
@@ -483,7 +482,6 @@ export function renderSetupScreen(input: unknown, { invalidCountry = false } = {
           ...(canSetup && !needsCountry ? [{ type: "button", label: onboardingStep ? "Get a new Stripe link" : "Set up or resume Stripe", action_id: "setup_processor" }] : []),
           { type: "button", label: actionLabel, action_id: action },
           ...(action === "check" && !otherRefusal && (!processorPending || signIn || detailSignIn) ? [{ type: "button", label: signIn || detailSignIn ? "Sign in again" : "Reconnect", action_id: "connect" }] : []),
-          ...(isConnected ? [{ type: "button", label: "Check provider identity", action_id: "check_provider_identity" }] : []),
         ],
       },
     ],

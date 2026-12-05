@@ -191,9 +191,10 @@ A missing link alone does not prove no account was created.
 
 ## Optional TEST platform identity (0.2.6 preparation)
 
-A separate manual action can check the deployed Stripe platform identity.
+A separate manual action (`check_provider_identity`) can check the deployed Stripe platform identity.
 It is restricted by existing authorization, stored ownership and a disabled-by-default
-deployment operator allowlist. Regular status/setup actions do not trigger it.
+deployment operator allowlist, and is not shown as a button on the merchant setup screen.
+Regular status/setup actions do not trigger it.
 The response contains a normalized match result and historical failure facts;
 it contains no platform account ID or credential. See
 [the diagnostic contract](provider-identity-diagnostic.md).
@@ -226,8 +227,10 @@ currently take payments. Checkout does not use the page's own sign-in, but a
 store-wide refusal of the payment pass can also stop checkout.
 
 The page's own DinkusKit sign-in (**Connect** / **Sign in again**) is now
-needed only for actions that change Stripe: **Set up or resume Stripe**,
-**Check provider identity** and recovery. Pressed after it lapsed, or by another
+needed only for actions that change Stripe or read admin-only diagnostics:
+**Set up or resume Stripe**, recovery, and the programmatic
+`check_provider_identity` diagnostic action (which is not shown as a button on
+the merchant setup screen). Pressed after it lapsed, or by another
 admin, they show the current status and ask for **Sign in again**; nothing is
 sent to Payments' setup routes. The hosted Worker answers `GET /v1/status` for
 either a `payments:admin` or a `payments:checkout` pass (the playground's pass

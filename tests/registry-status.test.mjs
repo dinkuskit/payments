@@ -520,3 +520,25 @@ test("a checked store with no Stripe account points owners who already have Stri
   assert.match(rendered, /"submit":\{"label":"Set up Stripe","action_id":"setup_processor"\}/);
   assert.doesNotMatch(rendered, /I already have Stripe|attach_existing_stripe/);
 });
+
+test("connected setup screens omit Check provider identity and show only Check connection and Reconnect when verified", () => {
+  const verified = {
+    state: "ready",
+    mode: "test",
+    bindingRef: "b",
+    connectionEvidence: { provider: "stripe", mode: "test", result: "verified", accountRef: "acct_one" },
+  };
+  const readyPage = renderSetupScreen({ state: "ready", status: { availability: "available", status: verified } });
+  const actions = readyPage.blocks.find(block => block.type === "actions");
+  assert.deepEqual(actions.elements, [
+    { type: "button", label: "Check connection", action_id: "check" },
+    { type: "button", label: "Reconnect", action_id: "connect" },
+  ]);
+  for (const input of [
+    { state: "ready", status: { availability: "available", status: verified } },
+    { state: "processor_setup", onboardingUrl: "https://connect.stripe.com/setup/s/test", expiresAt: Date.UTC(2026, 9, 18, 18, 0), status: { availability: "available", status: { state: "setup_required", mode: "test", bindingRef: "b" } } },
+    { state: "provider_identity", providerIdentity: { result: "match", validTestPrefix: true, httpStatus: 200, at: Date.UTC(2026, 9, 18, 17, 10) } },
+  ]) {
+    assert.doesNotMatch(JSON.stringify(renderSetupScreen(input)), /Check provider identity|check_provider_identity/);
+  }
+});

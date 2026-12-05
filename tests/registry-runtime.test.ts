@@ -616,7 +616,8 @@ test("compiled provider identity is explicit, bounded and preserves stored state
   try {
     await f.prepareStart("identity-proof"); await f.action("connect"); await f.pollDue();
     await f.prepareExchange(); await f.action("continue"); host.http.clear();
-    await f.prepareStatus(); await f.action("check");
+    await f.prepareStatus(); const checked = JSON.stringify(await f.action("check"));
+    assert.doesNotMatch(checked, /Check provider identity|check_provider_identity/);
     assert.equal(host.http.requests().filter(r => r.url.endsWith("/provider-identity")).length, 0);
     host.http.clear();
     const saved = await snapshot(host);
@@ -631,6 +632,7 @@ test("compiled provider identity is explicit, bounded and preserves stored state
     await f.prepareIdentity({result:"match",validTestPrefix:true,httpStatus:200,at:Date.now(),diagnostics:{state:"connecting",mode:"test",processorAccountPresent:false,evidence:"observed",lastFailure:{category:"unknown",status:400,at:Date.now()-1000}}});
     const page = JSON.stringify(await f.action("check_provider_identity"));
     assert.match(page,/platform identity matches/); assert.match(page,/Recorded setup failure: unknown/); assert.match(page,/HTTP 400/);
+    assert.doesNotMatch(page, /Check provider identity|check_provider_identity/);
     assert.equal(host.http.requests().filter(r=>r.url.endsWith("/provider-identity")).length,1);
     assert.ok(host.http.requests().every(r=>r.method==="GET"));
     assert.deepEqual(calls,["kvGetVersioned","settingsGetVersioned","httpFetch","kvGetVersioned","httpFetch","kvGetVersioned"]);
