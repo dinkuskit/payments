@@ -28,6 +28,8 @@ receipts, and the final payment decision.
   token was stored first; the other is never shown. The token never appears in a
   URL. Checkouts started before the pay page keep their token session until they
   expire.
+- If automatic forwarding does not run, **Continue to payment** submits the
+  hosted form without JavaScript.
 - Every try counts. A lookup reads every notified try. The first try
   Authorize.net proves paid is kept in `paidId`, apart from the try list, so
   later tries never push it out, and from then on the checkout reads `paid`
