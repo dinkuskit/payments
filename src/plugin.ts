@@ -41,6 +41,7 @@ export function createPaymentsPlugin(config: PaymentsPluginConfig = DEFAULT_CONF
       handler: async (routeCtx, ctx) => {
         if (!routeCtx.user) return renderSetupScreen({ state: "failed", message: "connection_unavailable" });
         const connection = buildConnection(ctx, config);
+        if (connection.storeAddressRequired) return renderSetupScreen({ state: "store_address_required" });
         const input = routeCtx.input && typeof routeCtx.input === "object" ? routeCtx.input as Record<string, unknown> : {};
         const user = routeCtx.user;
         const type = input.type;

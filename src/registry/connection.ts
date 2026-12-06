@@ -657,6 +657,7 @@ export function createRegistryConnection(options: {
     proofPath,
     callbackPath,
     installedPluginId: installation?.installedPluginId ?? null,
+    storeAddressRequired: validConfig && Boolean(options.http) && !origin,
   };
 }
 
