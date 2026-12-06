@@ -166,6 +166,29 @@ test("transaction lookup is authoritative and unknown is distinct from unpaid", 
   }, { minor: "1200", currency: "USD" }), /amount_or_currency_mismatch/);
 });
 
+test("transaction details distinguish an omitted settlement amount from an unreadable one", async () => {
+  const transaction = { transId: "123", responseCode: 1, transactionStatus: "capturedPendingSettlement", authAmount: "12.00" };
+  let details = transaction;
+  const gateway = createAuthorizeNetGateway({
+    ...credentials,
+    transport: { request: async () => ({ messages: { resultCode: "Ok" }, transaction: details }) },
+  });
+  const total = { minor: "1200", currency: "USD" };
+  for (const settleAmount of [null, "not-a-number", "12.001", "12.0001", "12.00000", "90071992547409.92"]) {
+    details = { ...transaction, settleAmount };
+    await assert.rejects(gateway.getTransaction("123"), /invalid_provider_response/);
+  }
+  details = transaction;
+  assert.equal(transactionOutcome(await gateway.getTransaction("123"), total), "paid");
+  details = { ...transaction, settleAmount: "11.00" };
+  const mismatched = await gateway.getTransaction("123");
+  assert.throws(() => transactionOutcome(mismatched, total), /amount_or_currency_mismatch/);
+  for (const settleAmount of ["12.00", "12.0000", 12]) {
+    details = { ...transaction, authAmount: "12.0000", settleAmount };
+    assert.equal(transactionOutcome(await gateway.getTransaction("123"), total), "paid");
+  }
+});
+
 test("a lost creation response remains retryable unknown and never fabricates a session", async () => {
   const gateway = createAuthorizeNetGateway({
     ...credentials,
