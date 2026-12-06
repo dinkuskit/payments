@@ -83,7 +83,9 @@ Existing onboarding times stay milliseconds.
   `not-created` for that attempt and its lookups, and never contacts the
   provider for it again, so Commerce can unfreeze the cart. Transport
   failures, 5xx, and generic 4xx stay `unknown` and keep the claim for a
-  same-key retry.
+  same-key retry. Looking up a mapped Stripe session still reads Stripe for
+  the current outcome. Payments saves missing session details when recovered,
+  but does not rewrite an unchanged mapping.
 - New checkout uses the readiness-gated `GET /v1/checkout-binding`. Existing
   attempts use `GET /v1/existing-binding` / `existingBinding`, which keep the
   original recipient after readiness regresses.

@@ -625,6 +625,12 @@ export function createCheckoutSessionService(options: {
         providerCreatedAtSeconds: current.providerCreatedAtSeconds ?? created,
         providerExpiresAtSeconds: current.providerExpiresAtSeconds ?? expires,
       };
+      // Reconciliation can reread the same session many times. Only write when
+      // this response fills in some of the saved mapping.
+      if (next.stripeSessionId === current.stripeSessionId &&
+          next.redirectUrl === current.redirectUrl &&
+          next.providerCreatedAtSeconds === current.providerCreatedAtSeconds &&
+          next.providerExpiresAtSeconds === current.providerExpiresAtSeconds) return current;
       tx.write(next);
       return next;
     });
