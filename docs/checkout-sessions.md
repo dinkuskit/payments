@@ -58,19 +58,21 @@ Existing onboarding times stay milliseconds.
   lines' tax is never more than the order's (the rest is shipping's), no tax is
   below zero, and net merchandise plus shipping plus tax is the total. An
   untaxed snapshot keeps its seven keys, its canonical form and its fingerprint.
-- Priced Stripe charges use each positive merchandise whole-line net as one
-  quantity-one item, plus one frozen shipping item, plus one "Sales tax" item
+- Priced Stripe charges use each merchandise whole-line net (including `$0.00`
+  fully discounted lines on a paid order) as one quantity-one item, plus one
+  frozen shipping item when shipping is above zero, plus one "Sales tax" item
   when the snapshot's tax is above zero. The item's name carries
   the original quantity ("Wrong Turn Tee", or "Wrong Turn Tee × 2"), and its
   description is the line's optional `options` text from Commerce, such as
   "Size: M"; an item without options has no description. New claims store
-  this as `mappingVersion: "stripe-whole-line-v2"`. Attempts claimed earlier
+  this as `mappingVersion: "stripe-whole-line-v3"`. Attempts claimed earlier
   keep `stripe-whole-line-v1` ("Hat (quantity 2)" with "Original catalog
-  quantity: 2"), and a same-key retry of one resends exactly those
-  parameters, because Stripe refuses changed parameters under a used
-  idempotency key. Any other version stays `unknown`. Zero-net merchandise and free
-  shipping are omitted. More than 100 positive mapped items is rejected
-  before provider contact; this conservative Stripe item limit is not
+  quantity: 2", omitting zero-net merchandise) or `stripe-whole-line-v2`
+  ("Hat × 2" with options, omitting zero-net merchandise), and a same-key retry
+  of one resends exactly those parameters, because Stripe refuses changed
+  parameters under a used idempotency key. Any other version stays `unknown`.
+  Free shipping and zero sales tax are omitted. More than 100 mapped items is
+  rejected before provider contact; this conservative Stripe item limit is not
   truncation or fallback.
 - The same key is retried for at most 23 hours. After that, Payments does not
   create again. Stripe may prune idempotency results after 24 hours.

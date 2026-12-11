@@ -324,7 +324,7 @@ export function requestFingerprint(request: PaymentRequest): string {
   return legacyFingerprint(handoff.request);
 }
 
-export function validatePaymentRequest(request: PaymentRequest): PaymentRequest {
+export function validatePaymentRequest(request: PaymentRequest, mapping: ChargeLineMapping = CURRENT_CHARGE_LINE_MAPPING): PaymentRequest {
   if (!request || typeof request !== "object") throw new CheckoutError("invalid_request");
   if (!text(request.attemptId) || !text(request.bindingRef)) throw new CheckoutError("invalid_request");
   const handoff = paymentRequestHandoff(request);
@@ -366,8 +366,11 @@ export function validatePaymentRequest(request: PaymentRequest): PaymentRequest 
     pricingMoney(request.total);
     for (const line of request.lines) pricingMoney(line.unitPrice);
     validatePricing(request.pricing, request.lines, request.total);
-    // The same count Stripe will see: each paid line, then Shipping and Sales tax when above zero.
-    if (request.pricing.lines.filter(line => BigInt(line.netAmount.minor) > 0n).length +
+    // The same count Stripe will see: each mapped merchandise line, then Shipping and Sales tax when above zero.
+    const merchandiseLines = mapping === "stripe-whole-line-v3"
+      ? request.pricing.lines.length
+      : request.pricing.lines.filter(line => BigInt(line.netAmount.minor) > 0n).length;
+    if (merchandiseLines +
         (BigInt(request.pricing.shipping.charge.minor) > 0n ? 1 : 0) +
         (BigInt(request.pricing.tax?.minor ?? "0") > 0n ? 1 : 0) > 100) {
       throw new CheckoutError("stripe_line_item_limit");
@@ -658,15 +661,15 @@ export function createCheckoutSessionService(options: {
     if (now() - record.claimedAtMs >= CREATION_RETRY_WINDOW_MS) return unknown();
     if (record.pricing) {
       // A partial or corrupted priced claim cannot authorize another create.
-      // v1 attempts were claimed before line options; their retry resends the v1 parameters unchanged.
-      if ((record.mappingVersion !== "stripe-whole-line-v1" && record.mappingVersion !== "stripe-whole-line-v2") ||
+      // v1/v2 attempts keep their original mapping version so a same-key retry resends identical parameters.
+      if ((record.mappingVersion !== "stripe-whole-line-v1" && record.mappingVersion !== "stripe-whole-line-v2" && record.mappingVersion !== "stripe-whole-line-v3") ||
           !Array.isArray(record.chargeLines)) return unknown();
       try {
         const original = validatePaymentRequest({
           attemptId: record.attemptId, bindingRef: record.bindingRef, lines: record.lines,
           total: { currency: record.currency, minor: record.amountMinor }, pricing: record.pricing,
           paymentWindow: { minSeconds: 1800, maxSeconds: 1860 }, paymentMethods: ["card"],
-        });
+        }, record.mappingVersion);
         if (record.policyKind !== "current-bounded-1800-1860" || requestFingerprint(original) !== record.requestFingerprint ||
             JSON.stringify(record.chargeLines) !== JSON.stringify(createPricedChargeLines(record.lines, record.pricing, record.amountMinor, record.mappingVersion))) return unknown();
       } catch { return unknown(); }
@@ -718,9 +721,24 @@ export function createCheckoutSessionService(options: {
     }
   }
 
+  function validateAndRead(raw: PaymentRequest): { request: PaymentRequest; existing: AttemptRecord | null } {
+    try {
+      const request = validatePaymentRequest(raw);
+      return { request, existing: options.store.transaction(tx => tx.read(request.attemptId)) };
+    } catch (error) {
+      if (error instanceof CheckoutError && error.message === "stripe_line_item_limit" &&
+          raw && typeof raw === "object" && text(raw.attemptId)) {
+        const existing = options.store.transaction(tx => tx.read(raw.attemptId));
+        if (existing?.mappingVersion === "stripe-whole-line-v1" || existing?.mappingVersion === "stripe-whole-line-v2") {
+          return { request: validatePaymentRequest(raw, existing.mappingVersion), existing };
+        }
+      }
+      throw error;
+    }
+  }
+
   async function ensureSessionFor(principal: Principal, raw: PaymentRequest): Promise<PaymentOutcome> {
-    const request = validatePaymentRequest(raw);
-    const existing = options.store.transaction(tx => tx.read(request.attemptId));
+    const { request, existing } = validateAndRead(raw);
     if (existing) {
       const binding = await options.existingBinding(principal, request.bindingRef);
       if (!binding) throw new CheckoutError("binding_mismatch");
@@ -737,8 +755,7 @@ export function createCheckoutSessionService(options: {
   }
 
   async function lookupFor(principal: Principal, raw: PaymentRequest): Promise<PaymentOutcome> {
-    const request = validatePaymentRequest(raw);
-    const existing = options.store.transaction(tx => tx.read(request.attemptId));
+    const { request, existing } = validateAndRead(raw);
     if (!existing) return unknown();
     const binding = await options.existingBinding(principal, request.bindingRef);
     if (!binding) throw new CheckoutError("binding_mismatch");
