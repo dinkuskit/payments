@@ -506,6 +506,8 @@ test("pre-upgrade Authorize.net Durable Object with legacy short attemptId upgra
       const legacyHook = await signedWebhook("legacy-upgrade-hook", legacyInvoiceRef, "7001");
       await upgraded.receiveAuthorizeNetWebhook(legacyHook.payload, legacyHook.signature, legacyHook.notificationId, siteId);
       const legacyPaid = await upgraded.lookup(owner, legacyRequest);
+      const savedConnection = JSON.parse(String(sql.exec("SELECT value FROM connection_state WHERE id=1").toArray()[0].value)) as Record<string, unknown>;
+      const savedLegacyRecord = JSON.parse(String(sql.exec("SELECT value FROM authorize_net_attempts WHERE attempt_id=?", attemptId).toArray()[0].value)) as Record<string, unknown>;
 
       // New 36-char UUID checkout on the same upgraded Durable Object works cleanly too.
       const uuidOpen = await upgraded.ensureSession(owner, uuidRequest, "https://payments.example.invalid");
@@ -514,15 +516,324 @@ test("pre-upgrade Authorize.net Durable Object with legacy short attemptId upgra
       await upgraded.receiveAuthorizeNetWebhook(uuidHook.payload, uuidHook.signature, uuidHook.notificationId, siteId);
       const uuidPaid = await upgraded.lookup(owner, uuidRequest);
 
-      return { hasTable, legacyPage, legacyPaid, uuidOpen, uuidPaid, uuidInvoiceRef };
+      return { hasTable, legacyPage, legacyPaid, savedConnection, savedLegacyRecord, uuidOpen, uuidPaid, uuidInvoiceRef };
     });
 
     expect(result.hasTable).toBe(true);
     expect(result.legacyPage).toMatchObject({ action: "post", token: "legacy-token" });
     expect(result.legacyPaid).toMatchObject({ outcome: "paid", attemptId, paymentId: "7001" });
+    expect(result.savedConnection).toMatchObject({ bindingRef, providerId: "authorize_net", authorizeNetMerchantId: "synthetic-merchant" });
+    expect(result.savedLegacyRecord).toMatchObject({ sessionId: legacySessionId, paidId: "7001" });
     expect(result.uuidOpen).toMatchObject({ outcome: "open", attemptId: uuidAttemptId });
     expect(result.uuidInvoiceRef.length).toBeLessThanOrEqual(20);
     expect(result.uuidPaid).toMatchObject({ outcome: "paid", attemptId: uuidAttemptId, paymentId: "7002" });
+    console.log("PROOF upgrade", JSON.stringify({
+      tableCreated: result.hasTable,
+      legacySessionPreserved: result.savedLegacyRecord.sessionId === legacySessionId,
+      legacyPaid: result.legacyPaid.paymentId,
+      uuidInvoiceLen: result.uuidInvoiceRef.length,
+      uuidPaid: result.uuidPaid.paymentId,
+    }));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("mapped UUID notifications enforce cross-store isolation before any transaction, wake, or provider I/O", async () => {
+  const siteA = crypto.randomUUID();
+  const siteB = crypto.randomUUID();
+  const uuidA = crypto.randomUUID();
+  const uuidB = crypto.randomUUID();
+  const ownerA = { accountId: "owner-a", siteId: siteA, siteOrigin: "https://store-a.example" };
+  const ownerB = { accountId: "owner-b", siteId: siteB, siteOrigin: "https://store-b.example" };
+  const stubA = env.PAYMENT_CONNECTIONS.getByName(JSON.stringify(["test", siteA]));
+  const stubB = env.PAYMENT_CONNECTIONS.getByName(JSON.stringify(["test", siteB]));
+  const requestA = {
+    attemptId: uuidA,
+    bindingRef: "binding_store_a",
+    lines: [{ catalogItemId: "sku-a", quantity: 1, name: "Item A", unitPrice: { currency: "USD" as const, minor: "1200" } }],
+    total: { currency: "USD" as const, minor: "1200" },
+    paymentWindow: { minSeconds: 1800 as const, maxSeconds: 1860 as const },
+    paymentMethods: ["card"] as const,
+  };
+
+  for (const [stub, site, owner, ref] of [
+    [stubA, siteA, ownerA, "binding_store_a"],
+    [stubB, siteB, ownerB, "binding_store_b"],
+  ] as const) {
+    await runInDurableObject(stub, instance => {
+      (instance as { ctx: { storage: { sql: { exec: (query: string, ...binds: unknown[]) => void } } } }).ctx.storage.sql.exec(
+        "INSERT INTO connection_state (id,value) VALUES (1,?)",
+        JSON.stringify({
+          bindingRef: ref,
+          owner: { accountId: owner.accountId, siteId: site },
+          mode: "test",
+          providerId: "authorize_net",
+          startedAt: Date.now(),
+          stripeAccountId: null,
+          authorizeNetMerchantId: "synthetic-merchant",
+        }),
+      );
+    });
+  }
+
+  let invoiceForA = "";
+  let providerDetailCalls = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url !== "https://apitest.authorize.net/xml/v1/request.api") return originalFetch(input, init);
+    const body = JSON.parse(String(init?.body)) as {
+      getHostedPaymentPageRequest?: { refId: string };
+      getTransactionDetailsRequest?: { transId: string };
+    };
+    if (body.getHostedPaymentPageRequest) {
+      invoiceForA = body.getHostedPaymentPageRequest.refId;
+      return Response.json({ messages: { resultCode: "Ok" }, token: "store-a-uuid-token" });
+    }
+    providerDetailCalls += 1;
+    return Response.json({
+      messages: { resultCode: "Ok" },
+      transaction: {
+        transId: body.getTransactionDetailsRequest?.transId ?? "",
+        responseCode: 1,
+        transactionStatus: "settledSuccessfully",
+        authAmount: "12.00",
+        settleAmount: "12.00",
+        order: { invoiceNumber: invoiceForA },
+      },
+    });
+  }) as typeof fetch;
+
+  try {
+    const openedA = await runInDurableObject(stubA, async instance => {
+      const object = instance as unknown as {
+        env: Record<string, unknown>;
+        ensureSession(principal: unknown, req: unknown, origin?: string): Promise<{ outcome: string; attemptId?: string }>;
+      };
+      const saved = object.env.PAYMENT_PROVIDER;
+      object.env.PAYMENT_PROVIDER = "authorize_net";
+      try { return await object.ensureSession(ownerA, requestA, "https://payments.example.invalid"); }
+      finally { object.env.PAYMENT_PROVIDER = saved; }
+    });
+    expect(openedA).toMatchObject({ outcome: "open", attemptId: uuidA });
+    const shortRefA = invoiceForA.slice(9);
+    const tagB = await authorizeNetStoreTag(siteB);
+
+    // Seed Store B with a mapped UUID sharing the exact same shortRefA, proving storeTag isolation holds even on colliding shortRefs.
+    await runInDurableObject(stubB, instance => {
+      const sql = (instance as { ctx: { storage: { sql: { exec: (query: string, ...binds: unknown[]) => void } } } }).ctx.storage.sql;
+      sql.exec("INSERT INTO authorize_net_invoice_refs (short_ref,attempt_id) VALUES (?,?)", shortRefA, uuidB);
+      sql.exec("INSERT INTO authorize_net_attempts (attempt_id,value) VALUES (?,?)", uuidB, JSON.stringify({
+        token: "store-b-uuid-token", transactionId: null, createdAt: 1, expiresAt: 1861,
+        bindingRef: "binding_store_b", siteId: siteB, shortRef: shortRefA, amountMinor: "1200", currency: "USD",
+      }));
+    });
+
+    // Forbidden 1: Store A's validly signed invoice reference posted to Store B's webhook URL.
+    const crossStore = await postWebhook(siteB, "uuid-cross-store-1", invoiceForA, "uuid-cross-store-1", "88001");
+    expect(crossStore.status).toBe(400);
+    expect(await crossStore.json()).toEqual({ error: "site_mismatch" });
+
+    // Forbidden 2: Store B's tag with an unmapped shortRef.
+    const unmapped = await postWebhook(siteB, "uuid-unmapped-1", `${tagB}.NoSuchRef01`, "uuid-unmapped-1", "88002");
+    expect(unmapped.status).toBe(400);
+    expect(await unmapped.json()).toEqual({ error: "site_mismatch" });
+
+    expect(await wakeEventIds(stubB)).toEqual([]);
+    expect(await wakeEventIds(stubA)).toEqual([]);
+    expect((await attemptRecord(stubB, uuidB))?.transactionId ?? null).toBeNull();
+    expect((await attemptRecord(stubA, uuidA))?.transactionId ?? null).toBeNull();
+    expect(await webhookEventCount(stubB)).toBe(0);
+    expect(providerDetailCalls).toBe(0);
+
+    // Allowed: Store A's validly signed notification delivered to Store A maps back to uuidA and settles paid.
+    const allowed = await postWebhook(siteA, "uuid-cross-store-1", invoiceForA, "uuid-cross-store-1", "88001");
+    expect(allowed.status).toBe(200);
+    expect(await wakeEventIds(stubA)).toHaveLength(1);
+    expect((await attemptRecord(stubA, uuidA))?.transactionId).toBe("88001");
+    expect(await wakeEventIds(stubB)).toEqual([]);
+    expect((await attemptRecord(stubB, uuidB))?.transactionId ?? null).toBeNull();
+
+    const paidA = await runInDurableObject(stubA, async instance => {
+      const object = instance as unknown as {
+        env: Record<string, unknown>;
+        lookup(principal: unknown, req: unknown): Promise<{ outcome: string; attemptId?: string; paymentId?: string }>;
+      };
+      const saved = object.env.PAYMENT_PROVIDER;
+      object.env.PAYMENT_PROVIDER = "authorize_net";
+      try { return await object.lookup(ownerA, requestA); }
+      finally { object.env.PAYMENT_PROVIDER = saved; }
+    });
+    expect(paidA).toMatchObject({ outcome: "paid", attemptId: uuidA, paymentId: "88001" });
+    console.log("PROOF uuid-cross-store-isolation", JSON.stringify({
+      forbiddenCrossStoreStatus: crossStore.status,
+      forbiddenUnmappedStatus: unmapped.status,
+      storeBWakes: (await wakeEventIds(stubB)).length,
+      storeBTxId: (await attemptRecord(stubB, uuidB))?.transactionId ?? null,
+      allowedStatus: allowed.status,
+      storeAPaidId: paidA.paymentId,
+    }));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("revoked or reassigned connections reject persisted UUID mappings before provider I/O or owner-visible effects", async () => {
+  const siteId = crypto.randomUUID();
+  const uuidAttemptId = crypto.randomUUID();
+  const owner = { accountId: "owner-original", siteId, siteOrigin: "https://store.example" };
+  const foreignOwner = { accountId: "owner-foreign", siteId, siteOrigin: "https://store.example" };
+  const nextOwner = { accountId: "owner-next", siteId, siteOrigin: "https://store.example" };
+  const stub = env.PAYMENT_CONNECTIONS.getByName(JSON.stringify(["test", siteId]));
+  const request = {
+    attemptId: uuidAttemptId,
+    bindingRef,
+    lines: [{ catalogItemId: "sku-revoked", quantity: 1, name: "Item", unitPrice: { currency: "USD" as const, minor: "1200" } }],
+    total: { currency: "USD" as const, minor: "1200" },
+    paymentWindow: { minSeconds: 1800 as const, maxSeconds: 1860 as const },
+    paymentMethods: ["card"] as const,
+  };
+  await runInDurableObject(stub, instance => {
+    (instance as { ctx: { storage: { sql: { exec: (query: string, ...binds: unknown[]) => void } } } }).ctx.storage.sql.exec(
+      "INSERT INTO connection_state (id,value) VALUES (1,?)",
+      JSON.stringify({
+        bindingRef,
+        owner: { accountId: owner.accountId, siteId },
+        mode: "test",
+        providerId: "authorize_net",
+        startedAt: Date.now(),
+        stripeAccountId: null,
+        authorizeNetMerchantId: "synthetic-merchant",
+      }),
+    );
+  });
+
+  let invoiceRef = "";
+  const detailReads: string[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url !== "https://apitest.authorize.net/xml/v1/request.api") return originalFetch(input, init);
+    const body = JSON.parse(String(init?.body)) as {
+      getHostedPaymentPageRequest?: { refId: string };
+      getTransactionDetailsRequest?: { transId: string };
+    };
+    if (body.getHostedPaymentPageRequest) {
+      invoiceRef = body.getHostedPaymentPageRequest.refId;
+      return Response.json({ messages: { resultCode: "Ok" }, token: "uuid-revocation-token" });
+    }
+    const transId = body.getTransactionDetailsRequest?.transId ?? "";
+    detailReads.push(transId);
+    return Response.json({
+      messages: { resultCode: "Ok" },
+      transaction: {
+        transId,
+        responseCode: 1,
+        transactionStatus: "settledSuccessfully",
+        authAmount: "12.00",
+        settleAmount: "12.00",
+        order: { invoiceNumber: invoiceRef },
+      },
+    });
+  }) as typeof fetch;
+
+  const refusal = (call: Promise<unknown>) =>
+    call.then(value => ({ value }), (error: unknown) => ({ error: error instanceof Error ? error.message : String(error) }));
+
+  try {
+    type DoApi = {
+      env: Record<string, unknown>;
+      ctx: { storage: { sql: { exec: (query: string, ...binds: unknown[]) => { toArray: () => Record<string, unknown>[] } } } };
+      ensureSession(principal: unknown, req: unknown, origin?: string): Promise<{ outcome: string; attemptId?: string }>;
+      lookup(principal: unknown, req: unknown): Promise<{ outcome: string; paymentId?: string }>;
+      listWakes(principal: unknown, ref: string, limit: number): Promise<unknown[]>;
+      paidTwice(principal: unknown): Promise<unknown[] | undefined>;
+      alarm(): Promise<void>;
+    };
+    const asAnet = <T>(fn: (object: DoApi) => Promise<T>) => runInDurableObject(stub, async instance => {
+      const object = instance as unknown as DoApi;
+      const saved = object.env.PAYMENT_PROVIDER;
+      object.env.PAYMENT_PROVIDER = "authorize_net";
+      try { return await fn(object); }
+      finally { object.env.PAYMENT_PROVIDER = saved; }
+    });
+
+    // Allowed baseline: open UUID session, deliver first payment notice, settle paid.
+    expect(await asAnet(o => o.ensureSession(owner, request, "https://payments.example.invalid"))).toMatchObject({ outcome: "open", attemptId: uuidAttemptId });
+    expect((await postWebhook(siteId, "rev-base-1", invoiceRef, "rev-base-1", "90001")).status).toBe(200);
+    expect(await asAnet(o => o.lookup(owner, request))).toMatchObject({ outcome: "paid", paymentId: "90001" });
+    expect(detailReads).toEqual(["90001"]);
+
+    // Foreign account cannot read the UUID checkout, wakes, or paid-twice list.
+    const readsBeforeForeign = detailReads.length;
+    const foreignLookup = await asAnet(o => refusal(o.lookup(foreignOwner, request)));
+    const foreignWakes = await asAnet(o => refusal(o.listWakes(foreignOwner, bindingRef, 25)));
+    const foreignPaidTwice = await asAnet(o => refusal(o.paidTwice(foreignOwner)));
+    expect(foreignLookup).toEqual({ error: "connection_owner_mismatch" });
+    expect(foreignWakes).toEqual({ error: "connection_owner_mismatch" });
+    expect(foreignPaidTwice).toEqual({ error: "connection_owner_mismatch" });
+    expect(detailReads.length).toBe(readsBeforeForeign);
+
+    // Reassigned connection: new owner and new bindingRef block protected reads, late provider I/O, and paid-twice alerts.
+    await asAnet(async o => {
+      o.ctx.storage.sql.exec("UPDATE connection_state SET value=? WHERE id=1", JSON.stringify({
+        bindingRef: "binding_reassigned",
+        owner: { accountId: nextOwner.accountId, siteId },
+        mode: "test",
+        providerId: "authorize_net",
+        startedAt: Date.now(),
+        stripeAccountId: null,
+        authorizeNetMerchantId: "synthetic-merchant",
+      }));
+    });
+    const readsBeforeReassigned = detailReads.length;
+    const reassignedOwnerLookup = await asAnet(o => refusal(o.lookup(owner, request)));
+    const reassignedNextLookup = await asAnet(o => o.lookup(nextOwner, request));
+    const reassignedNextWakes = await asAnet(o => refusal(o.listWakes(nextOwner, bindingRef, 25)));
+    expect(reassignedOwnerLookup).toEqual({ error: "connection_owner_mismatch" });
+    expect(reassignedNextLookup).toEqual({ outcome: "unknown" });
+    expect(reassignedNextWakes).toEqual({ error: "binding_not_found" });
+    // Late second-payment notice referencing the persisted UUID mapping triggers zero provider I/O or owner alerts.
+    expect((await postWebhook(siteId, "rev-reassigned-2", invoiceRef, "rev-reassigned-2", "90002")).status).toBe(200);
+    const reassignedState = await asAnet(async o => {
+      await o.alarm();
+      return {
+        openTries: o.ctx.storage.sql.exec("SELECT attempt_id FROM authorize_net_open_tries").toArray().length,
+        paidTwiceRows: o.ctx.storage.sql.exec("SELECT attempt_id FROM authorize_net_paid_twice").toArray().length,
+        nextSees: await o.paidTwice(nextOwner),
+      };
+    });
+    expect(detailReads.length).toBe(readsBeforeReassigned);
+    expect(reassignedState).toEqual({ openTries: 0, paidTwiceRows: 0, nextSees: [] });
+
+    // Revoked connection: deleting connection_state blocks lookup, wakes, late provider I/O, and owner alerts.
+    await asAnet(async o => { o.ctx.storage.sql.exec("DELETE FROM connection_state WHERE id=1"); });
+    const readsBeforeRevoked = detailReads.length;
+    const revokedLookup = await asAnet(o => o.lookup(owner, request));
+    const revokedWakes = await asAnet(o => refusal(o.listWakes(owner, bindingRef, 25)));
+    expect(revokedLookup).toEqual({ outcome: "unknown" });
+    expect(revokedWakes).toEqual({ error: "binding_not_found" });
+    expect((await postWebhook(siteId, "rev-revoked-3", invoiceRef, "rev-revoked-3", "90003")).status).toBe(200);
+    const revokedState = await asAnet(async o => {
+      await o.alarm();
+      return {
+        openTries: o.ctx.storage.sql.exec("SELECT attempt_id FROM authorize_net_open_tries").toArray().length,
+        paidTwiceRows: o.ctx.storage.sql.exec("SELECT attempt_id FROM authorize_net_paid_twice").toArray().length,
+        ownerSees: await o.paidTwice(owner),
+      };
+    });
+    expect(detailReads.length).toBe(readsBeforeRevoked);
+    expect(revokedState).toEqual({ openTries: 0, paidTwiceRows: 0, ownerSees: [] });
+
+    console.log("PROOF uuid-revoked-reassigned", JSON.stringify({
+      baselineReads: readsBeforeForeign,
+      foreignReads: detailReads.length - readsBeforeForeign,
+      reassignedReads: detailReads.length - readsBeforeReassigned,
+      revokedReads: detailReads.length - readsBeforeRevoked,
+      reassignedState,
+      revokedState,
+    }));
   } finally {
     globalThis.fetch = originalFetch;
   }
