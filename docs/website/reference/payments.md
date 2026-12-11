@@ -35,7 +35,7 @@ When **Continue setup at Stripe** is shown, use that link to open Stripe. It wor
 
 A verified Stripe test connection shows **Connected: Stripe test mode**. Shoppers can then pay with Stripe test cards; real customer payments need a live Stripe connection. Until a check has run, the page shows "Payment status not checked", and "Not ready to sell" means a step is still incomplete.
 
-If a DinkusKit connection attempt fails, expires, or cannot reach the connection service, the page says so and offers **Connect again** to start a fresh connection. If DinkusKit.com no longer knows the plugin's key, for example after Disconnect on DinkusKit.com, or the key belongs to another store, the page asks you to Connect again. Changing your Stripe setup needs a fresh DinkusKit sign-in on the page, through **Sign in again**; checkout does not use that sign-in.
+If a DinkusKit connection attempt fails or cannot reach the connection service, the page says so and offers **Connect again** to start a fresh connection. If a pending first connection expires before approval, the page asks for a fresh sign-in through **Sign in again**. If DinkusKit.com no longer knows the plugin's key, for example after Disconnect on DinkusKit.com, or the key belongs to another store, the page asks you to Connect again. Changing your Stripe setup needs a fresh DinkusKit sign-in on the page, through **Sign in again**; checkout does not use that sign-in.
 
 One provider is active per store. Authorize.net connection checks are not supported in this release, so an Authorize.net connection cannot be verified on this page. Use the Stripe TEST path for the first test order.
 
