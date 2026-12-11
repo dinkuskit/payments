@@ -23,5 +23,7 @@ released public compatibility promise yet.
   currency `USD`. Stripe bindings use only `stripeAccountId`; Authorize.net
   bindings use only `authorizeNetMerchantId`.
 - Unknown providers and non-USD amounts fail before provider contact.
+- Authorize.net lookup leaves a try unconfirmed if its transaction details
+  supply a settlement amount that cannot be read as exact cents.
 - No provider silently falls back to another provider after any result or
   failure.
