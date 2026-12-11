@@ -197,11 +197,13 @@ test('concurrent starts and overlapping slow polls perform one request', async (
 test('only pending can retry; unknown and lost responses require explicit fresh Connect', async () => {
   for (const error of [null, 'already_redeemed', 'unknown', 'lost']) {
     const { f, connection } = await fixture(); await connection.start({ id: 'admin' });
-    assert.equal((await connection.exchange({ id: 'admin' }, { wait: false })).state, 'pending'); assert.equal(f.exchanges, 0);
+    // First page load polls immediately; a still-pending reply enforces the poll interval.
+    assert.equal((await connection.exchange({ id: 'admin' }, { wait: false })).state, 'pending'); assert.equal(f.exchanges, 1);
+    assert.equal((await connection.exchange({ id: 'admin' }, { wait: false })).state, 'pending'); assert.equal(f.exchanges, 1);
     f.now += 5000; f.error = error;
     assert.equal((await connection.exchange({ id: 'admin' })).state, error ? 'failed' : 'pending');
     f.now += 5000;
-    await connection.exchange({ id: 'admin' }); assert.equal(f.exchanges, error ? 1 : 2);
+    await connection.exchange({ id: 'admin' }); assert.equal(f.exchanges, error ? 2 : 3);
     assert.equal(Boolean(await connection.receipt('c1')), !error);
   }
 });
@@ -291,20 +293,50 @@ test('processor setup rejects unsafe links, malformed expiry, mismatched mode an
   }
 });
 
+test('fast approval (<5s) polls immediately on return without waiting', async () => {
+  const { f, connection } = await fixture();
+  assert.equal((await connection.start({ id: 'admin' })).state, 'pending');
+  f.now += 1500; f.approved = true;
+  const result = await connection.exchange({ id: 'admin' }, { wait: false });
+  assert.equal(result.state, 'ready');
+  assert.equal(f.exchanges, 1);
+  assert.deepEqual(f.slept, []);
+  assert.equal(result.status.status.state, 'disconnected');
+
+  // Finish setup falling back to owner approval also polls immediately on fast return.
+  const fallback = await fixture(); fallback.f.joinable = true; fallback.f.finishRefusal = 'owner_approval_required';
+  assert.equal((await fallback.connection.finishSetup({ id: 'admin' })).state, 'pending');
+  fallback.f.now += 1500; fallback.f.approved = true;
+  const resumed = await fallback.connection.exchange({ id: 'admin' }, { wait: false });
+  assert.equal(resumed.state, 'ready');
+  assert.equal(fallback.f.exchanges, 1);
+  assert.deepEqual(fallback.f.slept, []);
+});
+
 test('Continue before the poll interval waits it out and polls instead of repeating the pending screen', async () => {
-  const { f, connection } = await fixture(); await connection.start({ id: 'admin' }); f.approved = true;
+  const { f, connection } = await fixture(); await connection.start({ id: 'admin' });
+  // First poll sees authorization_pending and sets nextPollAt = now + interval * 1000.
+  assert.equal((await connection.exchange({ id: 'admin' }, { wait: false })).checked, true);
+  assert.equal(f.exchanges, 1); assert.deepEqual(f.slept, []);
+  f.approved = true;
   const result = await connection.exchange({ id: 'admin' });
-  assert.equal(result.state, 'ready'); assert.equal(f.exchanges, 1); assert.deepEqual(f.slept, [5050]);
+  assert.equal(result.state, 'ready'); assert.equal(f.exchanges, 2); assert.deepEqual(f.slept, [5050]);
   assert.equal(result.status.status.state, 'disconnected');
 });
 
-test('a poll DinkusKit has not approved yet says so, and page load never waits', async () => {
+test('a poll DinkusKit has not approved yet says so, and page load honors interval backoff without waiting', async () => {
   const { f, connection } = await fixture(); await connection.start({ id: 'admin' });
-  assert.equal('checked' in await connection.exchange({ id: 'admin' }, { wait: false }), false);
-  assert.equal(f.exchanges, 0); assert.deepEqual(f.slept, []);
+  const first = await connection.exchange({ id: 'admin' }, { wait: false });
+  assert.equal(first.state, 'pending'); assert.equal(first.checked, true);
+  assert.equal(f.exchanges, 1); assert.deepEqual(f.slept, []);
+  // Before interval elapses, page load does not poll again or sleep.
+  const throttled = await connection.exchange({ id: 'admin' }, { wait: false });
+  assert.equal(throttled.state, 'pending'); assert.equal('checked' in throttled, false);
+  assert.equal(f.exchanges, 1); assert.deepEqual(f.slept, []);
+  // Once interval elapses, page load polls again.
   f.now += 5000;
   const result = await connection.exchange({ id: 'admin' }, { wait: false });
-  assert.equal(result.state, 'pending'); assert.equal(result.checked, true); assert.equal(f.exchanges, 1);
+  assert.equal(result.state, 'pending'); assert.equal(result.checked, true); assert.equal(f.exchanges, 2);
 });
 
 test('a new grant reads status with its verified token, without diagnostics or a second JWKS fetch', async () => {
