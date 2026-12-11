@@ -295,3 +295,235 @@ test("a second payment notified after the checkout was paid reaches the Payments
     globalThis.fetch = originalFetch;
   }
 });
+
+test("36-char Commerce UUID attemptId completes end-to-end through Durable Object session, pay page, signed webhook, and paid lookup", async () => {
+  const siteId = crypto.randomUUID();
+  const uuidAttemptId = crypto.randomUUID();
+  const owner = { accountId: "synthetic-owner", siteId, siteOrigin: "https://store.example" };
+  const stub = env.PAYMENT_CONNECTIONS.getByName(JSON.stringify(["test", siteId]));
+  const request = {
+    attemptId: uuidAttemptId,
+    bindingRef,
+    lines: [{ catalogItemId: "sku-uuid", quantity: 1, name: "Item", unitPrice: { currency: "USD" as const, minor: "1200" } }],
+    total: { currency: "USD" as const, minor: "1200" },
+    paymentWindow: { minSeconds: 1800 as const, maxSeconds: 1860 as const },
+    paymentMethods: ["card"] as const,
+  };
+  await runInDurableObject(stub, instance => {
+    (instance as { ctx: { storage: { sql: { exec: (query: string, ...binds: unknown[]) => void } } } }).ctx.storage.sql.exec(
+      "INSERT INTO connection_state (id,value) VALUES (1,?)",
+      JSON.stringify({
+        bindingRef,
+        owner: { accountId: owner.accountId, siteId },
+        mode: "test",
+        providerId: "authorize_net",
+        startedAt: Date.now(),
+        stripeAccountId: null,
+        authorizeNetMerchantId: "synthetic-merchant",
+      }),
+    );
+  });
+
+  const sentRefs: string[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url !== "https://apitest.authorize.net/xml/v1/request.api") return originalFetch(input, init);
+    const body = JSON.parse(String(init?.body)) as {
+      getHostedPaymentPageRequest?: { refId: string; transactionRequest: { order: { invoiceNumber: string } } };
+      getTransactionDetailsRequest?: { transId: string };
+    };
+    if (body.getHostedPaymentPageRequest) {
+      sentRefs.push(body.getHostedPaymentPageRequest.refId);
+      expect(body.getHostedPaymentPageRequest.refId).toBe(body.getHostedPaymentPageRequest.transactionRequest.order.invoiceNumber);
+      return Response.json({ messages: { resultCode: "Ok" }, token: `uuid-hosted-${sentRefs.length}` });
+    }
+    const transId = body.getTransactionDetailsRequest?.transId ?? "";
+    return Response.json({
+      messages: { resultCode: "Ok" },
+      transaction: {
+        transId,
+        responseCode: 1,
+        transactionStatus: "settledSuccessfully",
+        authAmount: "12.00",
+        settleAmount: "12.00",
+        order: { invoiceNumber: sentRefs[0] },
+      },
+    });
+  }) as typeof fetch;
+
+  try {
+    const opened = await runInDurableObject(stub, async instance => {
+      const object = instance as unknown as {
+        env: Record<string, unknown>;
+        ensureSession(principal: unknown, req: unknown, origin?: string): Promise<{ outcome: string; attemptId?: string; session?: { sessionId: string; redirectUrl: string } }>;
+      };
+      const saved = object.env.PAYMENT_PROVIDER;
+      object.env.PAYMENT_PROVIDER = "authorize_net";
+      try { return await object.ensureSession(owner, request, "https://payments.example.invalid"); }
+      finally { object.env.PAYMENT_PROVIDER = saved; }
+    });
+    expect(opened.outcome).toBe("open");
+    expect(opened.attemptId).toBe(uuidAttemptId);
+    expect(opened.session?.sessionId).toMatch(new RegExp(`^[0-9a-f]{32}\\.${uuidAttemptId}$`));
+    expect(sentRefs).toHaveLength(1);
+    expect(sentRefs[0].length).toBeLessThanOrEqual(20);
+    expect(sentRefs[0].startsWith(`${await authorizeNetStoreTag(siteId)}.`)).toBe(true);
+
+    // Pay page serves the stored token through the Worker HTTP route for the full UUID session.
+    const payPage = await worker.fetch(new Request(opened.session!.redirectUrl), configuredEnv());
+    expect(payPage.status).toBe(200);
+    expect(await payPage.text()).toContain('name="token" value="uuid-hosted-1"');
+
+    // Signed webhook carrying the <=20-char invoiceReference correlates back to the full 36-char UUID attempt.
+    const hook = await postWebhook(siteId, "uuid-hook-1", sentRefs[0], "uuid-hook-1", "60020981901");
+    expect(hook.status).toBe(200);
+    const consumed = await stub.consumeWakes(async context => {
+      expect(context.attemptId).toBe(uuidAttemptId);
+      expect(context.siteId).toBe(siteId);
+      expect(context.bindingRef).toBe(bindingRef);
+      return true;
+    });
+    expect(consumed).toEqual({ inspected: 1, acknowledged: 1 });
+
+    // Authoritative lookup settles the full UUID attempt to paid.
+    const paid = await runInDurableObject(stub, async instance => {
+      const object = instance as unknown as {
+        env: Record<string, unknown>;
+        lookup(principal: unknown, req: unknown): Promise<{ outcome: string; attemptId?: string; paymentId?: string }>;
+      };
+      const saved = object.env.PAYMENT_PROVIDER;
+      object.env.PAYMENT_PROVIDER = "authorize_net";
+      try { return await object.lookup(owner, request); }
+      finally { object.env.PAYMENT_PROVIDER = saved; }
+    });
+    expect(paid).toMatchObject({ outcome: "paid", attemptId: uuidAttemptId, paymentId: "60020981901" });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("pre-upgrade Authorize.net Durable Object with legacy short attemptId upgrades cleanly alongside new UUID attempts", async () => {
+  const siteId = crypto.randomUUID();
+  const legacyInvoiceRef = await buildAuthorizeNetInvoiceReference(siteId, attemptId);
+  const legacySessionId = `${"0123456789abcdef".repeat(2)}.${attemptId}`;
+  const owner = { accountId: "synthetic-owner", siteId, siteOrigin: "https://store.example" };
+  const stub = env.PAYMENT_CONNECTIONS.getByName(JSON.stringify(["test", siteId]));
+  const now = Math.floor(Date.now() / 1000);
+  const legacyRequest = {
+    attemptId,
+    bindingRef,
+    lines: [{ catalogItemId: "sku-legacy", quantity: 1, name: "Item", unitPrice: { currency: "USD" as const, minor: "1200" } }],
+    total: { currency: "USD" as const, minor: "1200" },
+    paymentWindow: { minSeconds: 1800 as const, maxSeconds: 1860 as const },
+    paymentMethods: ["card"] as const,
+  };
+  const uuidAttemptId = crypto.randomUUID();
+  const uuidRequest = { ...legacyRequest, attemptId: uuidAttemptId };
+
+  const invoiceByTx = new Map<string, string>([["7001", legacyInvoiceRef]]);
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url !== "https://apitest.authorize.net/xml/v1/request.api") return originalFetch(input, init);
+    const body = JSON.parse(String(init?.body)) as {
+      getHostedPaymentPageRequest?: { refId: string };
+      getTransactionDetailsRequest?: { transId: string };
+    };
+    if (body.getHostedPaymentPageRequest) {
+      invoiceByTx.set("7002", body.getHostedPaymentPageRequest.refId);
+      return Response.json({ messages: { resultCode: "Ok" }, token: "upgraded-uuid-token" });
+    }
+    const transId = body.getTransactionDetailsRequest?.transId ?? "";
+    return Response.json({
+      messages: { resultCode: "Ok" },
+      transaction: {
+        transId,
+        responseCode: 1,
+        transactionStatus: "settledSuccessfully",
+        authAmount: "12.00",
+        settleAmount: "12.00",
+        order: { invoiceNumber: invoiceByTx.get(transId) },
+      },
+    });
+  }) as typeof fetch;
+
+  try {
+    const result = await runInDurableObject(stub, async instance => {
+      const old = instance as unknown as {
+        ctx: { storage: { sql: { exec: (query: string, ...binds: unknown[]) => { toArray: () => Record<string, unknown>[] } } } };
+        env: Record<string, unknown>;
+      };
+      const sql = old.ctx.storage.sql;
+      // Simulate pre-upgrade Durable Object storage: no authorize_net_invoice_refs table and a legacy record with no invoiceReference.
+      sql.exec("DROP TABLE authorize_net_invoice_refs");
+      sql.exec(
+        "INSERT INTO connection_state (id,value) VALUES (1,?)",
+        JSON.stringify({
+          bindingRef,
+          owner: { accountId: owner.accountId, siteId },
+          mode: "test",
+          providerId: "authorize_net",
+          startedAt: Date.now(),
+          stripeAccountId: null,
+          authorizeNetMerchantId: "synthetic-merchant",
+        }),
+      );
+      sql.exec(
+        "INSERT INTO authorize_net_attempts (attempt_id,value) VALUES (?,?)",
+        attemptId,
+        JSON.stringify({
+          token: "legacy-token",
+          transactionId: null,
+          createdAt: now,
+          expiresAt: now + 1860,
+          tokenAt: now,
+          bindingRef,
+          siteId,
+          amountMinor: "1200",
+          currency: "USD",
+          sessionId: legacySessionId,
+          redirectUrl: `https://payments.example.invalid/v1/pay/authorize-net/${siteId}/${legacySessionId}`,
+          returnUrl: "https://store.example/checkout/success",
+          cancelUrl: "https://store.example/checkout",
+        }),
+      );
+
+      // Re-instantiate the upgraded Durable Object on the existing storage.
+      type Upgraded = {
+        ensureSession(principal: unknown, req: unknown, origin?: string): Promise<{ outcome: string; attemptId?: string; session?: { sessionId: string } }>;
+        lookup(principal: unknown, req: unknown): Promise<{ outcome: string; attemptId?: string; paymentId?: string }>;
+        authorizeNetPayPage(site: string, sid: string): Promise<{ action: string; token?: string }>;
+        receiveAuthorizeNetWebhook(payload: Uint8Array, signature: string, eventId: string, site: string): Promise<void>;
+      };
+      const upgraded = new (instance.constructor as new (ctx: unknown, env: unknown) => Upgraded)(
+        old.ctx,
+        { ...old.env, PAYMENT_PROVIDER: "authorize_net" },
+      );
+
+      const hasTable = sql.exec("SELECT name FROM sqlite_master WHERE type='table' AND name='authorize_net_invoice_refs'").toArray().length === 1;
+      const legacyPage = await upgraded.authorizeNetPayPage(siteId, legacySessionId);
+      const legacyHook = await signedWebhook("legacy-upgrade-hook", legacyInvoiceRef, "7001");
+      await upgraded.receiveAuthorizeNetWebhook(legacyHook.payload, legacyHook.signature, legacyHook.notificationId, siteId);
+      const legacyPaid = await upgraded.lookup(owner, legacyRequest);
+
+      // New 36-char UUID checkout on the same upgraded Durable Object works cleanly too.
+      const uuidOpen = await upgraded.ensureSession(owner, uuidRequest, "https://payments.example.invalid");
+      const uuidInvoiceRef = invoiceByTx.get("7002")!;
+      const uuidHook = await signedWebhook("uuid-upgrade-hook", uuidInvoiceRef, "7002");
+      await upgraded.receiveAuthorizeNetWebhook(uuidHook.payload, uuidHook.signature, uuidHook.notificationId, siteId);
+      const uuidPaid = await upgraded.lookup(owner, uuidRequest);
+
+      return { hasTable, legacyPage, legacyPaid, uuidOpen, uuidPaid, uuidInvoiceRef };
+    });
+
+    expect(result.hasTable).toBe(true);
+    expect(result.legacyPage).toMatchObject({ action: "post", token: "legacy-token" });
+    expect(result.legacyPaid).toMatchObject({ outcome: "paid", attemptId, paymentId: "7001" });
+    expect(result.uuidOpen).toMatchObject({ outcome: "open", attemptId: uuidAttemptId });
+    expect(result.uuidInvoiceRef.length).toBeLessThanOrEqual(20);
+    expect(result.uuidPaid).toMatchObject({ outcome: "paid", attemptId: uuidAttemptId, paymentId: "7002" });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

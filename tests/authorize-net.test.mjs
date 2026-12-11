@@ -8,6 +8,7 @@ import {
   AUTHORIZE_NET_OUTCOME_TRANSITIONS,
   AUTHORIZE_NET_PRODUCTION_URL,
   AUTHORIZE_NET_SANDBOX_URL,
+  AUTHORIZE_NET_SHORT_REF_MAX_LENGTH,
   AUTHORIZE_NET_STORE_TAG_LENGTH,
   AUTHORIZE_NET_TRANSACTIONS_PER_ATTEMPT,
   authorizeNetEndpoints,
@@ -62,20 +63,21 @@ test("mode pins API and hosted endpoints and unknown mode fails closed", () => {
 test("store-bound invoice references fit the 20-char budget and reject overflow or malformed input", async () => {
   assert.equal(AUTHORIZE_NET_INVOICE_MAX_LENGTH, 20);
   assert.equal(AUTHORIZE_NET_STORE_TAG_LENGTH, 8);
-  assert.equal(AUTHORIZE_NET_ATTEMPT_ID_MAX_LENGTH, 11);
+  assert.equal(AUTHORIZE_NET_SHORT_REF_MAX_LENGTH, 11);
+  assert.equal(AUTHORIZE_NET_ATTEMPT_ID_MAX_LENGTH, 200);
   const tag = await authorizeNetStoreTag(siteId);
   assert.match(tag, /^[0-9a-f]{8}$/);
   const identity = await buildAuthorizeNetInvoiceReference(siteId, "attempt-one");
   assert.equal(identity, `${tag}.attempt-one`);
   assert.equal(identity.length, 20);
-  assert.deepEqual(parseAuthorizeNetInvoiceReference(identity), { storeTag: tag, attemptId: "attempt-one" });
+  assert.deepEqual(parseAuthorizeNetInvoiceReference(identity), { storeTag: tag, shortRef: "attempt-one" });
   assert.equal(parseAuthorizeNetInvoiceReference("attempt-one"), null);
   assert.equal(parseAuthorizeNetInvoiceReference(`${tag}attempt-one`), null);
   assert.equal(parseAuthorizeNetInvoiceReference("abcd.attempt-one"), null);
   const otherTag = await authorizeNetStoreTag("store-b");
   assert.notEqual(tag, otherTag);
-  await assert.rejects(buildAuthorizeNetInvoiceReference(siteId, "a".repeat(12)), /invalid_attempt_id/);
-  await assert.rejects(buildAuthorizeNetInvoiceReference(siteId, "bad attempt"), /invalid_attempt_id/);
+  await assert.rejects(buildAuthorizeNetInvoiceReference(siteId, "a".repeat(12)), /invalid_invoice_reference/);
+  await assert.rejects(buildAuthorizeNetInvoiceReference(siteId, "bad attempt"), /invalid_invoice_reference/);
   await assert.rejects(buildAuthorizeNetInvoiceReference("", "attempt-one"), /invalid_site_id/);
 });
 
@@ -889,4 +891,180 @@ test("a taxed checkout sends its sales tax as the transaction's tax on every car
     await port.ensureSession(untaxed);
     assert.deepEqual(Object.keys(sent.at(-1)), ["transactionType", "amount", "order", "transactionSettings"]);
   }
+});
+
+function indexedStore() {
+  const records = new Map();
+  const refToAttempt = new Map();
+  const attemptToRef = new Map();
+  return {
+    records,
+    refToAttempt,
+    attemptToRef,
+    store: {
+      transaction: fn => fn({
+        read: id => structuredClone(records.get(id) ?? null),
+        write: (id, value) => records.set(id, structuredClone(value)),
+        readByShortRef: ref => refToAttempt.get(ref) ?? null,
+        readShortRef: id => attemptToRef.get(id) ?? null,
+        bindShortRef: (ref, id) => {
+          if (refToAttempt.has(ref) && refToAttempt.get(ref) !== id) throw new Error("unique_short_ref_violation");
+          if (attemptToRef.has(id) && attemptToRef.get(id) !== ref) throw new Error("unique_attempt_id_violation");
+          refToAttempt.set(ref, id);
+          attemptToRef.set(id, ref);
+        },
+      }),
+    },
+  };
+}
+
+test("36-char Commerce UUID attemptId maps cleanly to a <=20-char invoiceReference across create, payPage refresh, and paid lookup", async () => {
+  const uuid = "811ae0f2-0641-48d7-9c69-27ec7e73c740";
+  const uuidPayment = { ...payment, attemptId: uuid };
+  const { records, refToAttempt, store } = indexedStore();
+  let clock = 1_800_000_000_000;
+  const hostedRequests = [];
+  const gateway = createAuthorizeNetGateway({
+    ...credentials,
+    transport: { request: async body => {
+      if (body.getHostedPaymentPageRequest) {
+        hostedRequests.push(body.getHostedPaymentPageRequest);
+        return { messages: { resultCode: "Ok" }, token: `uuid-token-${hostedRequests.length}` };
+      }
+      const invoiceNumber = hostedRequests[0].transactionRequest.order.invoiceNumber;
+      return {
+        messages: { resultCode: "Ok" },
+        transaction: {
+          transId: body.getTransactionDetailsRequest.transId,
+          responseCode: 1,
+          transactionStatus: "settledSuccessfully",
+          authAmount: "12.00",
+          settleAmount: "12.00",
+          order: { invoiceNumber },
+        },
+      };
+    } },
+  });
+  const port = createAuthorizeNetPaymentPort({
+    gateway, siteId, hostedUrl: AUTHORIZE_NET_HOSTED_SANDBOX_URL,
+    returnUrl: "https://store.example/checkout/success", cancelUrl: "https://store.example/checkout", payPageUrl,
+    now: () => clock,
+    store,
+  });
+
+  const open = await port.ensureSession(uuidPayment);
+  assert.equal(open.outcome, "open");
+  assert.equal(open.attemptId, uuid);
+  assert.equal(payPageAttemptId(open.session.sessionId), uuid);
+  assert.deepEqual(
+    matchAuthorizeNetPaySession(`/v1/pay/authorize-net/${siteId}/${open.session.sessionId}`),
+    { siteId, sessionId: open.session.sessionId },
+  );
+
+  const shortRef = records.get(uuid).shortRef;
+  const expectedTag = await authorizeNetStoreTag(siteId);
+  const expectedInvoiceRef = `${expectedTag}.${shortRef}`;
+  assert.equal(shortRef.length, AUTHORIZE_NET_SHORT_REF_MAX_LENGTH);
+  assert.equal(expectedInvoiceRef.length, AUTHORIZE_NET_INVOICE_MAX_LENGTH);
+  assert.deepEqual(parseAuthorizeNetInvoiceReference(expectedInvoiceRef), { storeTag: expectedTag, shortRef });
+  assert.equal(hostedRequests[0].refId, expectedInvoiceRef);
+  assert.equal(hostedRequests[0].transactionRequest.order.invoiceNumber, expectedInvoiceRef);
+  assert.equal(refToAttempt.get(shortRef), uuid);
+
+  // Refreshing the card form after 15 minutes reuses the exact same <=20-char invoiceReference.
+  clock += 900_000;
+  assert.deepEqual(await port.payPage(open.session.sessionId), post("uuid-token-2"));
+  assert.equal(hostedRequests[1].refId, expectedInvoiceRef);
+  assert.equal(hostedRequests[1].transactionRequest.order.invoiceNumber, expectedInvoiceRef);
+
+  // Correlated transaction settles the full UUID attempt to paid.
+  port.recordTransaction(uuid, "60020981676");
+  const paid = await port.lookup(uuidPayment);
+  assert.equal(paid.outcome, "paid");
+  assert.equal(paid.attemptId, uuid);
+  assert.equal(paid.paymentId, "60020981676");
+});
+
+test("invoiceReference allocation retries collisions, protects legacy records, reuses reservations on lost create, and fails closed on exhaustion", async () => {
+  const { records, refToAttempt, store } = indexedStore();
+  // Seed a pre-upgrade legacy short record with no shortRef field and no index entry.
+  records.set("legacyShort", { ...preChangeRecord, siteId });
+
+  const sentRefs = [];
+  let failOnce = true;
+  const gateway = createAuthorizeNetGateway({
+    ...credentials,
+    transport: { request: async body => {
+      sentRefs.push(body.getHostedPaymentPageRequest.refId);
+      if (failOnce) { failOnce = false; throw new Error("connection_lost"); }
+      return { messages: { resultCode: "Ok" }, token: `tok-${sentRefs.length}` };
+    } },
+  });
+
+  // First generated shortRef collides with the pre-upgrade legacy record; second succeeds.
+  const queue = ["legacyShort", "freshCode01"];
+  const port = createAuthorizeNetPaymentPort({
+    gateway, siteId, hostedUrl: AUTHORIZE_NET_HOSTED_SANDBOX_URL,
+    returnUrl: "https://store.example/checkout/success", cancelUrl: "https://store.example/checkout", payPageUrl,
+    store,
+    newShortRef: () => queue.shift() ?? "freshCode01",
+  });
+
+  const uuid1 = "11111111-1111-4111-8111-111111111111";
+  // First try loses gateway response; retry reuses the exact same reserved shortRef.
+  assert.deepEqual(await port.ensureSession({ ...payment, attemptId: uuid1 }), { outcome: "unknown" });
+  const recovered = await port.ensureSession({ ...payment, attemptId: uuid1 });
+  assert.equal(recovered.outcome, "open");
+  assert.equal(sentRefs.length, 2);
+  assert.equal(sentRefs[0], sentRefs[1]);
+  const tag = await authorizeNetStoreTag(siteId);
+  assert.equal(sentRefs[0], `${tag}.freshCode01`);
+  assert.equal(refToAttempt.get("freshCode01"), uuid1);
+  // Legacy record is untouched.
+  assert.equal(records.get("legacyShort").token, preChangeRecord.token);
+
+  // Exhausted collisions against an existing mapped reference fail closed before any gateway call.
+  const callsBefore = sentRefs.length;
+  const collidingPort = createAuthorizeNetPaymentPort({
+    gateway, siteId, hostedUrl: AUTHORIZE_NET_HOSTED_SANDBOX_URL,
+    returnUrl: "https://store.example/checkout/success", cancelUrl: "https://store.example/checkout", payPageUrl,
+    store,
+    newShortRef: () => "freshCode01",
+  });
+  const uuid2 = "22222222-2222-4222-8222-222222222222";
+  await assert.rejects(collidingPort.ensureSession({ ...payment, attemptId: uuid2 }), /invoice_reference_collision/);
+  assert.equal(sentRefs.length, callsBefore);
+  assert.equal(records.get(uuid2), undefined);
+  assert.equal(refToAttempt.get("freshCode01"), uuid1);
+});
+
+test("malformed and oversized attemptIds fail closed across ensureSession, lookup, and pay-page routing", async () => {
+  const { store } = indexedStore();
+  let calls = 0;
+  const gateway = createAuthorizeNetGateway({
+    ...credentials,
+    transport: { request: async () => { calls += 1; return { messages: { resultCode: "Ok" }, token: "tok" }; } },
+  });
+  const port = createAuthorizeNetPaymentPort({
+    gateway, siteId, hostedUrl: AUTHORIZE_NET_HOSTED_SANDBOX_URL,
+    returnUrl: "https://store.example/checkout/success", cancelUrl: "https://store.example/checkout", payPageUrl,
+    store,
+  });
+
+  const secret = "0123456789abcdef0123456789abcdef";
+  for (const badAttemptId of ["", ".", "..", "bad attempt", "a/b", "a?b", "a#b", "a".repeat(201)]) {
+    await assert.rejects(port.ensureSession({ ...payment, attemptId: badAttemptId }), /invalid_attempt_id/, badAttemptId);
+    await assert.rejects(port.lookup({ ...payment, attemptId: badAttemptId }), /invalid_attempt_id/, badAttemptId);
+    assert.equal(payPageAttemptId(`${secret}.${badAttemptId}`), null, badAttemptId);
+    assert.equal(matchAuthorizeNetPaySession(`/v1/pay/authorize-net/${siteId}/${secret}.${badAttemptId}`), null, badAttemptId);
+  }
+  assert.equal(calls, 0);
+
+  // Max-length 200-char valid attemptId is accepted.
+  const maxAttemptId = "a".repeat(200);
+  assert.equal(payPageAttemptId(`${secret}.${maxAttemptId}`), maxAttemptId);
+  const opened = await port.ensureSession({ ...payment, attemptId: maxAttemptId });
+  assert.equal(opened.outcome, "open");
+  assert.equal(opened.attemptId, maxAttemptId);
+  assert.equal(calls, 1);
 });

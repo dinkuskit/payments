@@ -100,3 +100,52 @@ test("through the Worker, only the checkout's own live session reaches Authorize
     globalThis.fetch = originalFetch;
   }
 });
+
+test("the Worker pay page accepts 36-char UUID attempt sessions and refreshes tokens using the stored invoiceReference", async () => {
+  const siteId = crypto.randomUUID();
+  const uuidAttemptId = crypto.randomUUID();
+  const uuidSessionId = `${secret}.${uuidAttemptId}`;
+  const now = Math.floor(Date.now() / 1000);
+  const tagDigest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(siteId));
+  const storeTag = [...new Uint8Array(tagDigest)].map(byte => byte.toString(16).padStart(2, "0")).join("").slice(0, 8);
+  const storedShortRef = "Ab12Cd34Ef5";
+  const storedInvoiceRef = `${storeTag}.${storedShortRef}`;
+  const stub = env.PAYMENT_CONNECTIONS.getByName(JSON.stringify(["test", siteId]));
+  await runInDurableObject(stub, instance => {
+    const sql = (instance as { ctx: { storage: { sql: { exec: (query: string, ...binds: unknown[]) => void } } } }).ctx.storage.sql;
+    sql.exec("INSERT INTO authorize_net_invoice_refs (short_ref,attempt_id) VALUES (?,?)", storedShortRef, uuidAttemptId);
+    sql.exec("INSERT INTO authorize_net_attempts (attempt_id,value) VALUES (?,?)", uuidAttemptId, JSON.stringify({
+      token: "old-uuid-token", transactionId: null, createdAt: now - 960, expiresAt: now + 900, bindingRef: "binding_runtime", siteId,
+      shortRef: storedShortRef, amountMinor: "1200", currency: "USD", sessionId: uuidSessionId,
+      redirectUrl: `https://payments.example.invalid/v1/pay/authorize-net/${siteId}/${uuidSessionId}`,
+      tokenAt: now - 960, returnUrl: "https://store.example/checkout/success", cancelUrl: "https://store.example/checkout",
+    }));
+  });
+
+  const providerCalls: { getHostedPaymentPageRequest?: { refId: string; transactionRequest: { order: { invoiceNumber: string } } } }[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url !== "https://apitest.authorize.net/xml/v1/request.api") return originalFetch(input, init);
+    providerCalls.push(JSON.parse(String(init?.body)));
+    return Response.json({ messages: { resultCode: "Ok" }, token: "refreshed-uuid-token" });
+  }) as typeof fetch;
+
+  try {
+    const page = await worker.fetch(new Request(`https://payments.example.invalid/v1/pay/authorize-net/${siteId}/${uuidSessionId}`), configuredEnv());
+    expect(page.status).toBe(200);
+    expect(await page.text()).toContain('name="token" value="refreshed-uuid-token"');
+    expect(providerCalls).toHaveLength(1);
+    expect(providerCalls[0].getHostedPaymentPageRequest?.refId).toBe(storedInvoiceRef);
+    expect(providerCalls[0].getHostedPaymentPageRequest?.transactionRequest.order.invoiceNumber).toBe(storedInvoiceRef);
+
+    // Oversized (>200 chars) and traversal session segments fail closed with 404 before provider contact.
+    const oversized = await worker.fetch(new Request(`https://payments.example.invalid/v1/pay/authorize-net/${siteId}/${secret}.${"a".repeat(201)}`), configuredEnv());
+    expect(oversized.status).toBe(404);
+    const dotSegment = await worker.fetch(new Request(`https://payments.example.invalid/v1/pay/authorize-net/${siteId}/${secret}..`), configuredEnv());
+    expect(dotSegment.status).toBe(404);
+    expect(providerCalls).toHaveLength(1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
