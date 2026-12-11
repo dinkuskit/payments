@@ -171,6 +171,13 @@ function connectionStep(status: PaymentsStatus | null, connectionState?: string,
       description: "Almost ready: this store is already connected to DinkusKit. Select Finish setup to connect Payments to the same business, then choose your business country and set up Stripe here.",
     };
   }
+  if (connectionState === "store_address_required") {
+    return {
+      title: "Connect payments",
+      status: "incomplete",
+      description: "Configure EmDash with your store's public HTTPS address, then reopen Payment settings on that address.",
+    };
+  }
   if (connectionState === "unconfigured") {
     return {
       title: "Connect payments",
@@ -491,7 +498,7 @@ export function renderSetupScreen(input: unknown, { invalidCountry = false } = {
         title: "Business country is required",
         description: "Choose the country where your business is registered, then select Set up Stripe.",
       }] : []),
-      {
+      ...(state === "store_address_required" ? [] : [{
         type: "actions",
         elements: [
           ...(state === "pending" && input && typeof input === "object" && "verificationUri" in input && typeof input.verificationUri === "string"
@@ -502,7 +509,7 @@ export function renderSetupScreen(input: unknown, { invalidCountry = false } = {
           { type: "button", label: actionLabel, action_id: action },
           ...(action === "check" && !otherRefusal && (!processorPending || signIn || detailSignIn) ? [{ type: "button", label: signIn || detailSignIn ? "Sign in again" : "Reconnect", action_id: "connect" }] : []),
         ],
-      },
+      }]),
     ],
   };
 }
