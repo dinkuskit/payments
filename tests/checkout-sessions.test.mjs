@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import Stripe from "stripe";
-import { CREATION_RETRY_WINDOW_MS, CheckoutError, NotCreatedError, createCheckoutSessionService, requestFingerprint, validatePaymentRequest } from "../src/checkout/sessions.ts";
+import { CREATION_RETRY_WINDOW_MS, CheckoutError, NotCreatedError, assertStripeLineItemLimit, createCheckoutSessionService, requestFingerprint, validatePaymentRequest } from "../src/checkout/sessions.ts";
 import { createConnectionService } from "../src/hosted/connection.ts";
 import { createHostedHandler } from "../src/hosted/http.ts";
 
@@ -1211,8 +1211,8 @@ test("claim snapshots transport mapping before await and retries original after 
   payment.pricing.shipping.revision=9;payment.pricing.lines[0].discount.minor="0";
   assert.equal((await pending).outcome,"unknown");
   const record=structuredClone(f.attempts.get(original.attemptId));
-  assert.deepEqual(record.pricing,original.pricing);assert.equal(record.mappingVersion,"stripe-whole-line-v2");
-  assert.deepEqual(record.chargeLines,[{quantity:1,amountMinor:"1200",name:"Shipping",description:"Flat shipping"}]);
+  assert.deepEqual(record.pricing,original.pricing);assert.equal(record.mappingVersion,"stripe-whole-line-v3");
+  assert.deepEqual(record.chargeLines,[{quantity:1,amountMinor:"0",name:"Hat × 2"},{quantity:1,amountMinor:"1200",name:"Shipping",description:"Flat shipping"}]);
   assert.deepEqual(f.calls[0][1].chargeLines,record.chargeLines);
   f.setCreateDown(false);
   const [first,second]=await Promise.all([f.checkout().ensureSessionFor(owner,original),f.checkout().ensureSessionFor(owner,original)]);
@@ -1235,7 +1235,7 @@ test("an attempt claimed before line options retries with its original v1 Stripe
   const v1=[{quantity:1,amountMinor:"1200",name:"Hat (quantity 2)",description:"Original catalog quantity: 2"},
     {quantity:1,amountMinor:"1200",name:"Shipping",description:"Flat shipping"}];
   const stored=f.attempts.get(payment.attemptId);
-  assert.equal(stored.mappingVersion,"stripe-whole-line-v2");
+  assert.equal(stored.mappingVersion,"stripe-whole-line-v3");
   assert.deepEqual(stored.chargeLines[0],{quantity:1,amountMinor:"1200",name:"Hat × 2"});
   stored.mappingVersion="stripe-whole-line-v1";stored.chargeLines=structuredClone(v1);
   f.setCreateDown(false);
@@ -1249,6 +1249,79 @@ test("an attempt claimed before line options retries with its original v1 Stripe
   const bent=g.attempts.get(payment.attemptId);bent.mappingVersion="stripe-whole-line-v1";
   const calls=g.calls.length;g.setCreateDown(false);
   assert.equal((await g.checkout().ensureSessionFor(owner,payment)).outcome,"unknown");assert.equal(g.calls.length,calls);
+});
+
+test("an attempt claimed under v2 with a zero-dollar item retries with its original v2 Stripe parameters", async () => {
+  const f = fixture(); await f.ready(); f.setCreateDown(true);
+  const payment = priced({ attemptId: "attempt-v2-zero-item" });
+  assert.equal((await f.checkout().ensureSessionFor(owner, payment)).outcome, "unknown");
+  const v2 = [{ quantity: 1, amountMinor: "1200", name: "Shipping", description: "Flat shipping" }];
+  const stored = f.attempts.get(payment.attemptId);
+  assert.equal(stored.mappingVersion, "stripe-whole-line-v3");
+  assert.deepEqual(stored.chargeLines, [{ quantity: 1, amountMinor: "0", name: "Hat × 2" }, ...v2]);
+  stored.mappingVersion = "stripe-whole-line-v2";
+  stored.chargeLines = structuredClone(v2);
+  f.setCreateDown(false);
+  assert.equal((await f.checkout().ensureSessionFor(owner, payment)).outcome, "open");
+  const creates = f.calls.filter(([kind]) => kind === "create");
+  const retried = creates[creates.length - 1][1];
+  assert.deepEqual(retried.chargeLines, v2);
+  assert.equal(retried.mappingVersion, "stripe-whole-line-v2");
+  assert.equal(retried.idempotencyKey, creates[0][1].idempotencyKey);
+  // A v2 record whose chargeLines include the $0 item does not match v2 and stays unknown.
+  const g = fixture(); await g.ready(); g.setCreateDown(true);
+  await g.checkout().ensureSessionFor(owner, payment);
+  g.attempts.get(payment.attemptId).mappingVersion = "stripe-whole-line-v2";
+  const calls = g.calls.length; g.setCreateDown(false);
+  assert.equal((await g.checkout().ensureSessionFor(owner, payment)).outcome, "unknown");
+  assert.equal(g.calls.length, calls);
+});
+
+test("99 paid items plus 1 zero-dollar item plus shipping hits the 100-item limit for new attempts while preserving v2 retries", async () => {
+  const f = fixture(); await f.ready();
+  const usd = minor => ({ currency: "USD", minor });
+  const lines = Array.from({ length: 100 }, (_, i) => ({ catalogItemId: `sku-${i}`, quantity: 1, name: `Item ${i}`, unitPrice: usd("2") }));
+  const payment = priced({
+    attemptId: "attempt-99-paid-1-free-shipping",
+    lines,
+    total: usd("199"),
+    pricing: {
+      schema: "dinkuskit.commerce.checkout-pricing/v1",
+      merchandiseSubtotal: usd("200"),
+      couponDiscount: usd("2"),
+      netMerchandise: usd("198"),
+      shipping: { configurationId: "ship-1", revision: 1, mode: "flat", charge: usd("1") },
+      finalTotal: usd("199"),
+      lines: lines.map((l, i) => ({
+        catalogItemId: l.catalogItemId, quantity: 1, unitPrice: usd("2"),
+        lineSubtotal: usd("2"), discount: usd(i === 0 ? "2" : "0"), netAmount: usd(i === 0 ? "0" : "2"),
+      })),
+    },
+  });
+  validatePaymentRequest(payment);
+  assert.throws(() => assertStripeLineItemLimit(payment), error => error instanceof CheckoutError && error.message === "stripe_line_item_limit");
+  await assert.rejects(f.checkout().ensureSessionFor(owner, payment), /stripe_line_item_limit/);
+  assert.equal(f.attempts.size, 0);
+  assert.equal(f.calls.length, 0);
+
+  // An in-flight v2 claim for the same 99 paid + 1 $0 + shipping cart (100 v2 items) still retries and looks up cleanly.
+  const v2ChargeLines = [
+    ...lines.slice(1).map(l => ({ quantity: 1, amountMinor: "2", name: l.name })),
+    { quantity: 1, amountMinor: "1", name: "Shipping", description: "Flat shipping" },
+  ];
+  f.attempts.set(payment.attemptId, {
+    attemptId: payment.attemptId, bindingRef: payment.bindingRef, stripeAccountId: "acct_one", mode: "test", siteId: "store-a",
+    requestFingerprint: requestFingerprint(payment), lines: payment.lines, amountMinor: "199", currency: "USD",
+    claimedAtMs: 1_800_000_000_000, requestedExpiresAtSeconds: 1_800_001_860,
+    providerCreatedAtSeconds: null, providerExpiresAtSeconds: null, idempotencyKey: `dinkus-checkout:${payment.attemptId}`,
+    successUrl: "https://store.example.invalid/checkout/return", cancelUrl: "https://store.example.invalid/checkout/cancel",
+    stripeSessionId: null, redirectUrl: null, policyKind: "current-bounded-1800-1860", checkoutText: "test-card-v1",
+    pricing: structuredClone(payment.pricing), mappingVersion: "stripe-whole-line-v2", chargeLines: structuredClone(v2ChargeLines),
+  });
+  assert.equal((await f.checkout().ensureSessionFor(owner, payment)).outcome, "open");
+  assert.equal(f.calls[0][1].mappingVersion, "stripe-whole-line-v2");
+  assert.deepEqual(f.calls[0][1].chargeLines, v2ChargeLines);
+  assert.equal((await f.checkout().lookupFor(owner, payment)).outcome, "open");
 });
 
 test("partial or corrupted priced mapping stays unknown without a second create", async () => {
@@ -1313,7 +1386,7 @@ test("a taxed checkout is kept with its tax, and tax that does not add up is ref
   assert.equal((await f.checkout().ensureSessionFor(owner, payment)).outcome, "open");
   const record = f.attempts.get(payment.attemptId);
   assert.deepEqual([record.pricing.tax.minor, record.pricing.lines[0].tax.minor], ["120", "0"]);
-  assert.deepEqual(record.chargeLines.map(line => [line.name, line.amountMinor]), [["Shipping", "1200"], ["Sales tax", "120"]]);
+  assert.deepEqual(record.chargeLines.map(line => [line.name, line.amountMinor]), [["Hat × 2", "0"], ["Shipping", "1200"], ["Sales tax", "120"]]);
   assert.equal(requestFingerprint(payment), record.requestFingerprint);
   // The retry after a lost create rebuilds the same lines from the record.
   assert.equal((await f.checkout().ensureSessionFor(owner, payment)).outcome, "open");
@@ -1348,8 +1421,9 @@ test("Sales tax counts as a Stripe line when the request is first checked", asyn
         discount: usd("0"), netAmount: usd("100"), tax: usd(i === 0 ? "9" : "0") })),
     } });
   };
-  // Refused as a checkout error (409 at the door), not a failure inside the service (503).
-  assert.throws(() => validatePaymentRequest(cart(100, "attempt-100-taxed")), error => error instanceof CheckoutError && error.message === "stripe_line_item_limit");
+  // Refused as a Stripe checkout error (409), while common request validation stays provider-neutral.
+  validatePaymentRequest(cart(100, "attempt-100-taxed"));
+  assert.throws(() => assertStripeLineItemLimit(cart(100, "attempt-100-taxed")), error => error instanceof CheckoutError && error.message === "stripe_line_item_limit");
   await assert.rejects(f.checkout().ensureSessionFor(owner, cart(100, "attempt-100-taxed")), /stripe_line_item_limit/);
   assert.equal(f.calls.length, 0);
   assert.equal(f.attempts.has("attempt-100-taxed"), false);

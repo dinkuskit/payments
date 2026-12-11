@@ -324,6 +324,19 @@ export function requestFingerprint(request: PaymentRequest): string {
   return legacyFingerprint(handoff.request);
 }
 
+export function assertStripeLineItemLimit(request: PaymentRequest, mapping: ChargeLineMapping = CURRENT_CHARGE_LINE_MAPPING): void {
+  if (!("pricing" in request) || !request.pricing) return;
+  // The same count Stripe will see: each mapped merchandise line, then Shipping and Sales tax when above zero.
+  const merchandiseLines = mapping === "stripe-whole-line-v3"
+    ? request.pricing.lines.length
+    : request.pricing.lines.filter(line => BigInt(line.netAmount.minor) > 0n).length;
+  if (merchandiseLines +
+      (BigInt(request.pricing.shipping.charge.minor) > 0n ? 1 : 0) +
+      (BigInt(request.pricing.tax?.minor ?? "0") > 0n ? 1 : 0) > 100) {
+    throw new CheckoutError("stripe_line_item_limit");
+  }
+}
+
 export function validatePaymentRequest(request: PaymentRequest): PaymentRequest {
   if (!request || typeof request !== "object") throw new CheckoutError("invalid_request");
   if (!text(request.attemptId) || !text(request.bindingRef)) throw new CheckoutError("invalid_request");
@@ -366,12 +379,6 @@ export function validatePaymentRequest(request: PaymentRequest): PaymentRequest 
     pricingMoney(request.total);
     for (const line of request.lines) pricingMoney(line.unitPrice);
     validatePricing(request.pricing, request.lines, request.total);
-    // The same count Stripe will see: each paid line, then Shipping and Sales tax when above zero.
-    if (request.pricing.lines.filter(line => BigInt(line.netAmount.minor) > 0n).length +
-        (BigInt(request.pricing.shipping.charge.minor) > 0n ? 1 : 0) +
-        (BigInt(request.pricing.tax?.minor ?? "0") > 0n ? 1 : 0) > 100) {
-      throw new CheckoutError("stripe_line_item_limit");
-    }
   }
   return canonicalizePaymentRequest(request);
 }
@@ -658,8 +665,8 @@ export function createCheckoutSessionService(options: {
     if (now() - record.claimedAtMs >= CREATION_RETRY_WINDOW_MS) return unknown();
     if (record.pricing) {
       // A partial or corrupted priced claim cannot authorize another create.
-      // v1 attempts were claimed before line options; their retry resends the v1 parameters unchanged.
-      if ((record.mappingVersion !== "stripe-whole-line-v1" && record.mappingVersion !== "stripe-whole-line-v2") ||
+      // v1/v2 attempts keep their original mapping version so a same-key retry resends identical parameters.
+      if ((record.mappingVersion !== "stripe-whole-line-v1" && record.mappingVersion !== "stripe-whole-line-v2" && record.mappingVersion !== "stripe-whole-line-v3") ||
           !Array.isArray(record.chargeLines)) return unknown();
       try {
         const original = validatePaymentRequest({
@@ -667,6 +674,7 @@ export function createCheckoutSessionService(options: {
           total: { currency: record.currency, minor: record.amountMinor }, pricing: record.pricing,
           paymentWindow: { minSeconds: 1800, maxSeconds: 1860 }, paymentMethods: ["card"],
         });
+        assertStripeLineItemLimit(original, record.mappingVersion);
         if (record.policyKind !== "current-bounded-1800-1860" || requestFingerprint(original) !== record.requestFingerprint ||
             JSON.stringify(record.chargeLines) !== JSON.stringify(createPricedChargeLines(record.lines, record.pricing, record.amountMinor, record.mappingVersion))) return unknown();
       } catch { return unknown(); }
@@ -727,6 +735,7 @@ export function createCheckoutSessionService(options: {
       assertBinding(existing, binding, request, principal);
       return createOrRecover(existing);
     }
+    assertStripeLineItemLimit(request, CURRENT_CHARGE_LINE_MAPPING);
     const handoff = paymentRequestHandoff(request);
     if (handoff?.kind === "legacy-exact-1800") {
       return unknown();

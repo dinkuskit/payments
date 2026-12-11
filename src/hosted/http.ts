@@ -182,7 +182,7 @@ function checkoutErrorStatus(error: unknown): number {
   if (error.message === "connection_owner_mismatch") return 403;
   if (error.message === "invalid_wake_cursor") return 400;
   // Thrown inside the store's Durable Object; only the message survives RPC.
-  if (error.message === "store_origin_missing") return 409;
+  if (error.message === "store_origin_missing" || error.message === "stripe_line_item_limit") return 409;
   if (error instanceof WakeError && error.message === "invalid_wake") return 400;
   if (error instanceof WakeError && error.message === "invalid_batch_limit") return 400;
   if (error instanceof WakeError) return 409;

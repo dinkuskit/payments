@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { storeReturnPages, type ReturnPages } from "../checkout/return-pages.js";
-import { CheckoutError, createCheckoutSessionService, type AttemptRecord } from "../checkout/sessions.js";
+import { CheckoutError, assertStripeLineItemLimit, createCheckoutSessionService, type AttemptRecord } from "../checkout/sessions.js";
 import { createStripeWebhookVerifier, createWebhookHandler, WebhookError } from "../checkout/webhook.js";
 import { assertCommercePaymentWake, assertWakeContext, consumeWakeBatch, decodeWakeListCursor, encodeWakeListCursor, WakeError, type CommercePaymentWake, type ReconciliationResult, type WakeContext, type WakeEventStore, type WakeListPage } from "../checkout/wakes.js";
 import { ConnectionError, createConnectionService, type CheckoutBinding, type Connection, type Principal, type Status, type TestOrderEvidence } from "../hosted/connection.js";
@@ -162,6 +162,7 @@ export class PaymentConnection extends DurableObject<Env> {
     this.assertPlaygroundObject(principal);
     const checkout = this.checkout(storeReturnPages(principal, "stripe"), true);
     if (!checkout.readAttempt(request.attemptId)) {
+      assertStripeLineItemLimit(request);
       const ipKey = await playgroundIpKey(clientIp);
       const sql = this.ctx.storage.sql;
       this.ctx.storage.transactionSync(() => takePlaygroundSessionSlot({
