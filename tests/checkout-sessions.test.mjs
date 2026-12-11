@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import Stripe from "stripe";
-import { CREATION_RETRY_WINDOW_MS, CheckoutError, NotCreatedError, createCheckoutSessionService, requestFingerprint, validatePaymentRequest } from "../src/checkout/sessions.ts";
+import { CREATION_RETRY_WINDOW_MS, CheckoutError, NotCreatedError, assertStripeLineItemLimit, createCheckoutSessionService, requestFingerprint, validatePaymentRequest } from "../src/checkout/sessions.ts";
 import { createConnectionService } from "../src/hosted/connection.ts";
 import { createHostedHandler } from "../src/hosted/http.ts";
 
@@ -1298,7 +1298,8 @@ test("99 paid items plus 1 zero-dollar item plus shipping hits the 100-item limi
       })),
     },
   });
-  assert.throws(() => validatePaymentRequest(payment), error => error instanceof CheckoutError && error.message === "stripe_line_item_limit");
+  validatePaymentRequest(payment);
+  assert.throws(() => assertStripeLineItemLimit(payment), error => error instanceof CheckoutError && error.message === "stripe_line_item_limit");
   await assert.rejects(f.checkout().ensureSessionFor(owner, payment), /stripe_line_item_limit/);
   assert.equal(f.attempts.size, 0);
   assert.equal(f.calls.length, 0);
@@ -1420,8 +1421,9 @@ test("Sales tax counts as a Stripe line when the request is first checked", asyn
         discount: usd("0"), netAmount: usd("100"), tax: usd(i === 0 ? "9" : "0") })),
     } });
   };
-  // Refused as a checkout error (409 at the door), not a failure inside the service (503).
-  assert.throws(() => validatePaymentRequest(cart(100, "attempt-100-taxed")), error => error instanceof CheckoutError && error.message === "stripe_line_item_limit");
+  // Refused as a Stripe checkout error (409), while common request validation stays provider-neutral.
+  validatePaymentRequest(cart(100, "attempt-100-taxed"));
+  assert.throws(() => assertStripeLineItemLimit(cart(100, "attempt-100-taxed")), error => error instanceof CheckoutError && error.message === "stripe_line_item_limit");
   await assert.rejects(f.checkout().ensureSessionFor(owner, cart(100, "attempt-100-taxed")), /stripe_line_item_limit/);
   assert.equal(f.calls.length, 0);
   assert.equal(f.attempts.has("attempt-100-taxed"), false);
