@@ -542,3 +542,34 @@ test("connected setup screens omit Check provider identity and show only Check c
     assert.doesNotMatch(JSON.stringify(renderSetupScreen(input)), /Check provider identity|check_provider_identity/);
   }
 });
+
+test("failed connect state renders explicit error copy and Connect again recovery action without leaking unknown messages", () => {
+  const restart = renderSetupScreen({ state: "failed", message: "restart_required" });
+  const restartBanner = restart.blocks.find(block => block.type === "banner");
+  assert.deepEqual(restartBanner, {
+    type: "banner",
+    title: "Not ready to sell",
+    description: "Couldn't complete your DinkusKit connection. See Connect payments and select Connect again.",
+    variant: "error",
+  });
+  const restartText = JSON.stringify(restart);
+  assert.match(restartText, /Connect payments: Not complete\. Your DinkusKit connection attempt failed or expired\. Select Connect again to start a fresh connection\./);
+  assert.doesNotMatch(restartText, /Your payment connection is unavailable, so it could not be checked/);
+  assert.deepEqual(restart.blocks.find(block => block.type === "actions").elements, [
+    { type: "button", label: "Connect again", action_id: "connect" },
+  ]);
+
+  const unavailable = renderSetupScreen({ state: "failed", message: "connection_unavailable" });
+  assert.equal(unavailable.blocks.find(block => block.type === "banner").variant, "error");
+  assert.match(JSON.stringify(unavailable), /Your DinkusKit connection couldn't be completed because the connection service is unavailable\. Select Connect again to try again\./);
+  assert.deepEqual(unavailable.blocks.find(block => block.type === "actions").elements, [
+    { type: "button", label: "Connect again", action_id: "connect" },
+  ]);
+
+  for (const input of [{ state: "failed" }, { state: "failed", message: "raw_private_detail" }]) {
+    const rendered = JSON.stringify(renderSetupScreen(input));
+    assert.match(rendered, /Your DinkusKit connection attempt failed or expired\. Select Connect again to start a fresh connection\./);
+    assert.match(rendered, /"label":"Connect again","action_id":"connect"/);
+    assert.doesNotMatch(rendered, /raw_private_detail/);
+  }
+});
