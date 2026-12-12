@@ -195,9 +195,13 @@ Primary Stripe sources:
 
 The complete priced claim also stores the versioned, exact whole-line transport
 input before the provider await. Missing or inconsistent mapping data cannot
-authorize another create. More than100 positive mapped items (including
-shipping) fails before storage/provider contact. Internal shipping configuration
-IDs/revisions stay in the durable snapshot and are not rendered on Stripe.
+authorize another create. For new `stripe-whole-line-v3` claims, more than 100
+mapped items (counting `$0.00` merchandise lines, plus positive shipping and
+sales tax) fails before storage/provider contact; pre-upgrade
+`stripe-whole-line-v1`/`v2` claims retain their historical positive-merchandise
+count (omitting zero-net merchandise) for same-key retries and lookups.
+Internal shipping configuration IDs/revisions stay in the durable snapshot and
+are not rendered on Stripe.
 
 The pinned compiled-package synthetic proof is reproducible with
 `node --import tsx scripts/verify-commerce-pricing-package.mjs <pinned-commerce.tgz> <emdash-package-directory>`
