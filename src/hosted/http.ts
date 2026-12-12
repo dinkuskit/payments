@@ -187,7 +187,8 @@ function checkoutErrorStatus(error: unknown): number {
   if (error instanceof WakeError && error.message === "invalid_batch_limit") return 400;
   if (error instanceof WakeError) return 409;
   if (error instanceof CheckoutError &&
-      (error.message === "invalid_request" || error.message === "invalid_amount" || error.message === "request_too_large")) return 400;
+      (error.message === "invalid_request" || error.message === "invalid_amount" ||
+       error.message === "invalid_attempt_id" || error.message === "request_too_large")) return 400;
   if (error instanceof CheckoutError) return 409;
   return 503;
 }
