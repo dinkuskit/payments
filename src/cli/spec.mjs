@@ -52,7 +52,9 @@ export const spec = {
 				usage: "connect (--dry-run | [--no-input] --confirm <site-id>)",
 				description: [
 					`Sends POST /v1/connect with no body. ${ADMIN}`,
-					"It creates the site's binding on first use, or resumes it, and may return a one-use onboarding link.",
+					"Start a new Stripe connection in Store > Payment settings by choosing your Business country.",
+					"The CLI can resume it but cannot supply the country. Where bodyless setup is supported, the first call",
+					"creates the site's binding. A successful call may return a one-use onboarding link.",
 					"--dry-run only reads GET /v1/status and says what connect would do. A real run asks you to type the",
 					"site id, or needs --confirm <site-id>. A lost answer is reported as outcome unknown (exit 3); connect",
 					"is safe to repeat because it always resumes the same binding.",
