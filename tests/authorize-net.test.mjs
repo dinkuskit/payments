@@ -744,7 +744,8 @@ test("the pay page route posts the token without putting it in a URL", async () 
   const csp = response.headers.get("content-security-policy");
   assert.match(csp, /default-src 'none'/);
   assert.match(csp, /script-src 'sha256-[A-Za-z0-9+/=]+'/);
-  assert.match(csp, /form-action https:\/\/test\.authorize\.net https:\/\/accept\.authorize\.net/);
+  assert.match(csp, /form-action https:\/\/test\.authorize\.net;/);
+  assert.doesNotMatch(csp, /accept\.authorize\.net/);
   assert.match(csp, /frame-ancestors 'none'/);
   const html = await response.text();
   assert.match(html, /<form method="post" action="https:\/\/test\.authorize\.net\/payment\/payment">/);

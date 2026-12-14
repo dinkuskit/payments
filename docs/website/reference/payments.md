@@ -39,6 +39,8 @@ If a DinkusKit connection attempt fails or cannot reach the connection service, 
 
 One provider is active per store. Authorize.net connection checks are not supported in this release, so an Authorize.net connection cannot be verified on this page. Use the Stripe TEST path for the first test order.
 
+For Authorize.net, the hosted service defaults to sandbox (`AUTHORIZE_NET_MODE=sandbox` or legacy `test`). Only the operator can select `live`, with the live account's API login, transaction key, signature key and a separate non-secret merchant ID. The setting applies to the whole Worker. Finish open checkouts before switching, connect the store in the new mode and check webhook delivery for that account. Sandbox pay links and test orders do not carry over. See [Authorize.net configuration](https://github.com/dinkuskit/payments/blob/v{{version}}/docs/authorize-net.md#configuration).
+
 ## When an Authorize.net checkout is paid twice
 
 If Authorize.net takes payment more than once for one checkout, for example from two browser tabs, Payments keeps every payment on record and counts the first as the checkout's payment, so Commerce makes one order. The Payments page then shows **This checkout was paid twice** with the amount, every transaction number and which one Payments counts. If Authorize.net is briefly unavailable, Payments checks again over the next few days, so a second payment still shows up. Refund the extra payment yourself in the Authorize.net merchant interface; Payments never refunds on its own. The notice stays on the page for 90 days, inside Authorize.net's 120-day refund limit. Stripe checkouts can't be paid twice.

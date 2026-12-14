@@ -1,6 +1,6 @@
 # Stripe test mode checkout
 
-This repository is intentionally test-mode-only. The Worker constructs Stripe
+The Stripe integration is intentionally test-mode-only. The Worker constructs Stripe
 with `mode: "test"` and rejects any key that does not begin with `sk_test_`.
 `STRIPE_API_KEY` and `STRIPE_WEBHOOK_SECRET` are host secret bindings; neither
 belongs in source, Wrangler vars, Commerce requests, or storefront code.

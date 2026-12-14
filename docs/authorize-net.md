@@ -90,10 +90,9 @@ receipts, and the final payment decision.
 - Unknown providers fail closed and there is no fallback or checkout-request
   provider selection.
 - The Worker selects `PAYMENT_PROVIDER` from server-owned configuration. When
-  it is `authorize_net`, the checkout port uses the test Accept Hosted endpoint,
-  persists the hosted token and transaction mapping in the PaymentConnection
-  Durable Object, and returns the Commerce hosted-session contract.
-  `AUTHORIZE_NET_MODE` must remain `test`; live mode fails closed.
+  it is `authorize_net`, the checkout port uses Accept Hosted, not Accept.js.
+  It keeps the connection, hosted token, transaction mapping and webhook wakes
+  in a separate PaymentConnection Durable Object for each mode and site.
 - `POST /v1/webhooks/authorize-net/{siteId}` verifies `X-ANET-Signature` and
   durable notification replay identity before waking reconciliation. A signed
   notification may attach a transaction identifier for later lookup, but it
@@ -151,8 +150,9 @@ AUTHNET_SANDBOX_SIGNATURE_KEY
 ```
 
 The sandbox endpoint is
-`https://apitest.authorize.net/xml/v1/request.api`. No live endpoint,
-credentials, deployment, or live traffic is part of this change.
+`https://apitest.authorize.net/xml/v1/request.api`. The proof scripts stay
+pinned to sandbox regardless of Worker settings. Live-mode tests use mocked
+transport only; they do not qualify a live account.
 The opt-in proof command runs on Node `24.22.0` from `.nvmrc`:
 
 ```bash
@@ -187,9 +187,32 @@ AUTHORIZE_NET_TRANSACTION_KEY
 AUTHORIZE_NET_SIGNATURE_KEY
 ```
 
-Set `PAYMENT_PROVIDER=authorize_net` and keep `AUTHORIZE_NET_MODE=test` in
-server-owned Worker configuration to exercise this path. Empty local
-placeholders are provided in `.dev.vars.example`.
+Set `PAYMENT_PROVIDER=authorize_net` in the Worker. `AUTHORIZE_NET_MODE` applies
+across that Worker, never to an individual checkout request.
+
+| Worker mode | API host (`/xml/v1/request.api`) | Accept Hosted form (`/payment/payment`) | Binding and `/health` mode |
+| --- | --- | --- | --- |
+| omitted, `sandbox` or legacy `test` | `apitest.authorize.net` | `test.authorize.net` | `test` |
+| `live` | `api.authorize.net` | `accept.authorize.net` | `live` |
+
+Only the exact value `live` opts in. Unrecognized values (including empty or
+padded strings) and missing or blank secrets return `503` before provider I/O.
+Use all three secrets from the selected gateway account. Live mode also requires
+`AUTHORIZE_NET_MERCHANT_ID`, a separate non-secret merchant identifier (at most
+200 characters), because bindings are returned to Commerce. Never put a key or
+login in that field. The service checks configuration, not credential validity
+or the merchant's readiness to accept payments.
+
+Before switching, complete the [store TEST proof](store-test-readiness.md),
+finish outstanding checkouts and reconcile pending notices. Switching modes
+requires a separate connection; sandbox bindings and pay links cannot be used
+in live mode. Register `POST /v1/webhooks/authorize-net/{siteId}` for the
+matching account on the service's HTTPS origin. Before live traffic, confirm a
+real sandbox delivery reaches the route with `X-ANET-Signature` and the required
+`X-ANET-Notification-Id` matching the signed `notificationId`. Live payments
+never count as TEST-order evidence. Deployment and live traffic require separate
+approval.
+
 The server-owned connection binding stores the provider merchant identity in
 `authorizeNetMerchantId`; it never stores it in Stripe's `stripeAccountId`
 field. Stripe bindings use `stripeAccountId` only. Missing or cross-provider
@@ -202,9 +225,6 @@ identity fields fail closed.
   keeps a usable token inside it. The lease is not provider evidence.
 - Refund and void operations are not implemented. In v1 owners refund or void
   by hand in the Authorize.net merchant interface.
-- The live endpoint and live credentials remain explicitly disabled. The
-  credentialed sandbox proof is left for stack-pilot to run on its box against
-  the wiring branch.
 - Before Authorize.net goes live, in the sandbox: pay a second time in a tab
   that still shows a checkout's card form after the first payment, and record
   what Authorize.net answers (the 23 Nov 2026 run showed two tabs get the same

@@ -1,4 +1,4 @@
-import type { AuthorizeNetPayPage } from "../authorize-net/checkout.js";
+import { AUTHORIZE_NET_HOSTED_PRODUCTION_URL, AUTHORIZE_NET_HOSTED_SANDBOX_URL, type AuthorizeNetPayPage } from "../authorize-net/checkout.js";
 import { AuthorizeNetWebhookError } from "../authorize-net/webhook.js";
 import { CheckoutError, validatePaymentRequest } from "../checkout/sessions.js";
 import { isPlayground, PLAYGROUND_IP_LIMIT, PLAYGROUND_RATE_LIMIT_ERROR } from "../checkout/playground.js";
@@ -49,7 +49,6 @@ button {
   border: 1px solid ButtonText; border-radius: 0.375rem; cursor: pointer;
 }
 button:focus-visible { outline: 2px solid CanvasText; outline-offset: 3px; }`;
-const HOSTED_FORM_ORIGINS = "https://test.authorize.net https://accept.authorize.net";
 
 async function cspHash(source: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(source));
@@ -70,6 +69,9 @@ async function payPageResponse(page: AuthorizeNetPayPage): Promise<Response> {
   if (page.action === "not_found") {
     return new Response("This checkout link is not valid.", { status: 404, headers: { ...headers, "Content-Type": "text/plain; charset=utf-8" } });
   }
+  if (page.hostedUrl !== AUTHORIZE_NET_HOSTED_SANDBOX_URL && page.hostedUrl !== AUTHORIZE_NET_HOSTED_PRODUCTION_URL) {
+    throw new Error("invalid_hosted_url");
+  }
   const [scriptHash, styleHash] = await Promise.all([cspHash(PAY_PAGE_SCRIPT), cspHash(PAY_PAGE_STYLE)]);
   const body = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">" +
     `<title>Secure payment</title><style>${PAY_PAGE_STYLE}</style></head><body><main>` +
@@ -82,7 +84,7 @@ async function payPageResponse(page: AuthorizeNetPayPage): Promise<Response> {
     headers: {
       ...headers,
       "Content-Type": "text/html; charset=utf-8",
-      "Content-Security-Policy": `default-src 'none'; script-src ${scriptHash}; style-src ${styleHash}; form-action ${HOSTED_FORM_ORIGINS}; ` +
+      "Content-Security-Policy": `default-src 'none'; script-src ${scriptHash}; style-src ${styleHash}; form-action ${new URL(page.hostedUrl).origin}; ` +
         "base-uri 'none'; frame-ancestors 'none'",
     },
   });
