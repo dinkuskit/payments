@@ -99,6 +99,7 @@ Reviewers, ClawSweeper included, record every PR's docs as one of:
 
 ## Working rules
 
+- **Narrow WHAT / Unconstrained HOW:** Default NO to added UI, API, CLI, or config surface; run unconstrained `HOW` behind frozen contracts and read-only oracles ([docs/CHARTER.md](docs/CHARTER.md#narrow-what--unconstrained-how)).
 - Product decisions flow through GrillTrack before implementation.
 - Changes use focused branches and pull requests with tests and proof after the
   initial public scaffold.
