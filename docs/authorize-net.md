@@ -81,8 +81,13 @@ receipts, and the final payment decision.
   `payload.entityName` is `transaction`, and returns the request's `refId` as
   `payload.merchantReferenceId`, which is the store-bound invoice reference
   ([Webhooks](https://developer.authorize.net/api/reference/features/webhooks.html)).
-  After signature verification the Worker parses that invoice
-  reference and rejects cross-store or malformed references before any
+  After signature verification the Worker parses that invoice reference:
+  validly signed non-transaction events or notices with a missing or
+  non-DinkusKit `merchantReferenceId` (such as external traffic on a shared
+  Authorize.net merchant account) are ignored with HTTP `200`
+  (`{ received: true, ignored: true }`) and zero durable writes or provider
+  lookups so Authorize.net does not deactivate the webhook endpoint. Cross-store
+  references (`site_mismatch`) are rejected with HTTP `400` before any
   transactionId storage, wake insertion, or paid lookup. Replay and wake
   identity are the signed `notificationId`; a caller event ID that does not
   match is rejected before wake. A failed wake stays retryable. The webhook
@@ -127,11 +132,14 @@ legacy records created with `<= 11`-character attempt IDs and no stored
 `shortRef` remain readable across lookups, pay-page refreshes, and signed
 webhooks.
 
-Malformed or legacy bare attempt ids (no store tag) are rejected with no
-durable writes. Colliding references across two stores cannot apply a validly
-signed notification to the wrong store: the store tag in the signed body must
-match both the URL `siteId` and the stored attempt's site before any
-transactionId or wake write.
+Validly signed notices carrying non-DinkusKit, missing, or legacy bare
+references (no valid `{storeTag}.{shortRef}`) are ignored with HTTP `200`
+(`{ received: true, ignored: true }`) and zero durable writes so shared
+Authorize.net merchant accounts (for example, an existing storefront or virtual
+terminal alongside DinkusKit) do not trigger webhook deactivation. Colliding
+references across two stores cannot apply a validly signed notification to the
+wrong store: the store tag in the signed body must match both the URL `siteId`
+and the stored attempt's site before any transactionId or wake write.
 
 ## Proof boundary
 

@@ -652,20 +652,29 @@ export class PaymentConnection extends DurableObject<Env> {
     try { return page = await port.payPage(sessionId); }
     finally { if (attemptId && page && page.action !== "not_found") await this.noteOpenTries(siteId, attemptId, port); }
   }
-  async receiveAuthorizeNetWebhook(payload: Uint8Array, signature: string, eventId: string, siteId: string) {
+  async receiveAuthorizeNetWebhook(payload: Uint8Array, signature: string, eventId: string, siteId: string): Promise<{ ignored?: boolean }> {
     const sql = this.ctx.storage.sql;
     const seen = new Set(sql.exec<{ eventId: string }>("SELECT event_id AS eventId FROM authorize_net_webhook_events").toArray().map(row => row.eventId));
+    let ignored = false;
     await createAuthorizeNetWebhookHandler({
       signatureKey: this.env.AUTHORIZE_NET_SIGNATURE_KEY,
       seenEventIds: seen,
       wake: async event => {
-        // After signature verification: parse the store-bound invoice reference
-        // and reject before any transactionId storage, wake insertion, or paid
-        // lookup. A signed webhook never marks paid by itself.
+        // After signature verification: parse the store-bound invoice reference.
+        // Authorize.net webhooks are account-wide, so a shared merchant account
+        // (for example, an existing storefront or virtual terminal alongside
+        // DinkusKit) delivers validly signed notices with a non-transaction
+        // entity or a missing/non-DinkusKit merchantReferenceId. Ignore those
+        // with zero durable writes or provider lookups so Authorize.net does not
+        // deactivate the webhook endpoint. A signed webhook never marks paid by
+        // itself.
         const parsed = event.invoiceReference
           ? parseAuthorizeNetInvoiceReference(event.invoiceReference)
           : null;
-        if (!parsed) throw new AuthorizeNetWebhookError("invalid_invoice_reference");
+        if (!parsed) {
+          ignored = true;
+          return;
+        }
         const expectedTag = await authorizeNetStoreTag(siteId);
         if (parsed.storeTag !== expectedTag) {
           throw new AuthorizeNetWebhookError("site_mismatch");
@@ -711,7 +720,9 @@ export class PaymentConnection extends DurableObject<Env> {
         }
       },
     })(payload, signature, eventId);
+    if (ignored) return { ignored: true };
     sql.exec("INSERT OR IGNORE INTO authorize_net_webhook_events (event_id) VALUES (?)", eventId);
+    return {};
   }
 }
 
@@ -864,7 +875,7 @@ export default {
         authorizeNetWebhook: async (payload, signature, eventId, siteId) => {
           if ((env.PAYMENT_PROVIDER as string) !== "authorize_net" || env.AUTHORIZE_NET_MODE !== "test") throw new Error("webhook_unconfigured");
           try {
-            await stubFor(env, siteId).receiveAuthorizeNetWebhook(payload, signature, eventId, siteId);
+            return await stubFor(env, siteId).receiveAuthorizeNetWebhook(payload, signature, eventId, siteId);
           } catch (error) {
             const message = error instanceof Error ? error.message : "";
             if (

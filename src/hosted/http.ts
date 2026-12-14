@@ -199,7 +199,7 @@ export function createHostedHandler(options: {
   checkout?(principal: Principal, context: CheckoutContext): CheckoutApi;
   wakes?(principal: Principal): WakeApi;
   webhook?(payload: Uint8Array, signature: string, stripeAccount: string | null): Promise<void>;
-  authorizeNetWebhook?(payload: Uint8Array, signature: string, eventId: string, siteId: string): Promise<void>;
+  authorizeNetWebhook?(payload: Uint8Array, signature: string, eventId: string, siteId: string): Promise<{ readonly ignored?: boolean } | void>;
   authorizeNetPayPage?(siteId: string, sessionId: string): Promise<AuthorizeNetPayPage>;
 }) {
   const respond = (body: unknown, status = 200) => Response.json(body, { status, headers: { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } });
@@ -229,8 +229,8 @@ export function createHostedHandler(options: {
       const eventId = request.headers.get("x-anet-notification-id");
       if (!signature || !eventId) return respond({ error: "missing_signature" }, 400);
       try {
-        await options.authorizeNetWebhook(new Uint8Array(await request.arrayBuffer()), signature, eventId, authorizeNetSite);
-        return respond({ received: true });
+        const result = await options.authorizeNetWebhook(new Uint8Array(await request.arrayBuffer()), signature, eventId, authorizeNetSite);
+        return respond(result?.ignored ? { received: true, ignored: true } : { received: true });
       } catch (error) {
         if (error instanceof AuthorizeNetWebhookError || error instanceof WebhookError ||
             (error instanceof Error && (error.message === "site_mismatch" || error.message === "invalid_invoice_reference"))) {
