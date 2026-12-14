@@ -162,6 +162,67 @@ test("paid twice: a payment notified after the checkout was paid is read and rea
   assert.deepEqual(state.reads, ["602", "603", "604", "605", "605"]);
 });
 
+test("a same-amount refund or void is not a second payment, and repeating it does not read or record it again", async () => {
+  const { records, state, transactions, port } = harness();
+  await port.ensureSession(payment);
+  transactions[801] = paidTry;
+  transactions[802] = { ...paidTry, transactionType: "refundTransaction", transactionStatus: "refundSettledSuccessfully", refTransId: "801" };
+  transactions[803] = { ...paidTry, transactionType: "voidTransaction", transactionStatus: "voided", refTransId: "801" };
+  // A second refund of the same checkout, settled like a capture, is still not another payment.
+  transactions[804] = { ...paidTry, transactionType: "refundTransaction", transactionStatus: "settledSuccessfully", refTransId: "801" };
+  for (const id of ["802", "801", "803", "804"]) port.recordTransaction(payment.attemptId, id);
+  const outcome = await port.lookup(payment);
+  assert.equal(outcome.outcome, "paid");
+  assert.equal(outcome.paymentId, "801");
+  assert.equal(records.get(payment.attemptId).alsoPaid, undefined);
+  assert.deepEqual(records.get(payment.attemptId).settled, ["802", "803", "804"]);
+  assert.deepEqual(state.paidTwice, []);
+  state.reads = [];
+  await port.checkLateTry(payment.attemptId, "802");
+  await port.checkLateTry(payment.attemptId, "804");
+  assert.deepEqual(state.reads, []);
+  assert.equal(records.get(payment.attemptId).alsoPaid, undefined);
+  assert.equal((await port.lookup(payment)).paymentId, "801");
+});
+
+test("a partial capture stays unconfirmed, then a full payment settles it once", async () => {
+  const { records, state, transactions, port } = harness();
+  await port.ensureSession(payment);
+  transactions[901] = {
+    ...paidTry, transactionType: "priorAuthCaptureTransaction", transactionStatus: "capturedPendingSettlement", settleAmount: "6.00",
+  };
+  port.recordTransaction(payment.attemptId, "901");
+  assert.equal((await port.lookup(payment)).outcome, "unknown");
+  assert.equal(records.get(payment.attemptId).paidId, undefined);
+  state.reads = [];
+  assert.equal((await port.lookup(payment)).outcome, "unknown");
+  assert.deepEqual(state.reads, ["901"]);
+  assert.equal(records.get(payment.attemptId).paidId, undefined);
+  // Once a full payment is counted, the same short capture is settled once and is not a second payment.
+  transactions[902] = paidTry;
+  port.recordTransaction(payment.attemptId, "902");
+  assert.equal((await port.lookup(payment)).paymentId, "902");
+  assert.equal(records.get(payment.attemptId).alsoPaid, undefined);
+  assert.deepEqual(records.get(payment.attemptId).settled, ["901"]);
+  const readsAfter = state.reads.length;
+  await port.checkLateTry(payment.attemptId, "901");
+  assert.equal(state.reads.length, readsAfter);
+  assert.equal(records.get(payment.attemptId).alsoPaid, undefined);
+});
+
+test("a capture settled for more than the checkout is refused and is not a payment", async () => {
+  const { records, transactions, port } = harness();
+  await port.ensureSession(payment);
+  transactions[903] = { ...paidTry, settleAmount: "20.00" };
+  port.recordTransaction(payment.attemptId, "903");
+  await assert.rejects(port.lookup(payment), /amount_or_currency_mismatch/);
+  assert.equal(records.get(payment.attemptId).paidId, undefined);
+  assert.equal(records.get(payment.attemptId).alsoPaid, undefined);
+  // The same over-capture, read again, is still refused and still not recorded as paid.
+  await assert.rejects(port.lookup(payment), /amount_or_currency_mismatch/);
+  assert.equal(records.get(payment.attemptId).paidId, undefined);
+});
+
 test("paid twice: a payment notified while the first one was being read is not missed", async () => {
   const { records, state, transactions, port } = harness();
   await port.ensureSession(payment);

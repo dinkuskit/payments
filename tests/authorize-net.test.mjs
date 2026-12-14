@@ -141,6 +141,8 @@ test("transaction lookup is authoritative and unknown is distinct from unpaid", 
     currency: "USD",
     invoiceNumber: null,
     refId: null,
+    transactionType: null,
+    refTransId: null,
   });
   const paid = transactionOutcome({
     id: "123", responseCode: 1, status: "settledSuccessfully",
@@ -166,6 +168,57 @@ test("transaction lookup is authoritative and unknown is distinct from unpaid", 
     amountMinor: 999, authAmountMinor: 999, settleAmountMinor: 999,
     currency: "USD", invoiceNumber: null, refId: null,
   }, { minor: "1200", currency: "USD" }), /amount_or_currency_mismatch/);
+});
+
+test("refunds, voids, and partial captures are not payments, and amounts stay inside exact cent bounds", async () => {
+  const base = {
+    id: "123", responseCode: 1, status: "settledSuccessfully",
+    amountMinor: 1200, authAmountMinor: 1200, settleAmountMinor: 1200,
+    currency: "USD", invoiceNumber: "attempt-one", refId: null,
+  };
+  const decide = (overrides, minor = "1200") => transactionOutcome({ ...base, ...overrides }, { minor, currency: "USD" });
+  // A same-amount refund or void can carry a settled status. It is not a second payment.
+  assert.equal(decide({ transactionType: "refundTransaction", refTransId: "122" }), "nonpayment");
+  assert.equal(decide({ transactionType: "refundTransaction", status: "refundSettledSuccessfully" }), "nonpayment");
+  assert.equal(decide({ status: "refundPendingSettlement" }), "nonpayment");
+  assert.equal(decide({ status: "refundSettledSuccessfully" }), "nonpayment");
+  assert.equal(decide({ transactionType: "voidTransaction", status: "capturedPendingSettlement", refTransId: "122" }), "nonpayment");
+  assert.equal(decide({ status: "voided" }), "unpaid");
+  // A refund for less than the checkout is in bounds and still not a payment. A larger one is refused.
+  assert.equal(decide({
+    transactionType: "refundTransaction", status: "refundSettledSuccessfully",
+    amountMinor: 400, authAmountMinor: 400, settleAmountMinor: 400,
+  }), "nonpayment");
+  assert.throws(() => decide({
+    transactionType: "refundTransaction", amountMinor: 4000, authAmountMinor: 4000, settleAmountMinor: 4000,
+  }), /amount_or_currency_mismatch/);
+  // Settled for less than authorized: not confirmed. Settled for more, or for nothing, is refused.
+  assert.equal(decide({
+    transactionType: "priorAuthCaptureTransaction", status: "capturedPendingSettlement", settleAmountMinor: 600,
+  }), "partial");
+  assert.equal(decide({ settleAmountMinor: null, status: "capturedPendingSettlement" }), "paid");
+  assert.throws(() => decide({ settleAmountMinor: 2000 }), /amount_or_currency_mismatch/);
+  assert.throws(() => decide({ settleAmountMinor: 0 }), /amount_or_currency_mismatch/);
+  assert.throws(() => decide({ authAmountMinor: 0, amountMinor: 0, settleAmountMinor: null }), /amount_or_currency_mismatch/);
+  for (const minor of ["", "0", "00", "01200", "12.00", "1e3", "-1200", "9007199254740993"]) {
+    assert.throws(() => decide({}, minor), /amount_or_currency_mismatch/, minor);
+  }
+  // The same refund decides the same way every time.
+  assert.equal(decide({ transactionType: "refundTransaction", refTransId: "122" }), "nonpayment");
+  const gateway = createAuthorizeNetGateway({
+    ...credentials,
+    transport: { request: async () => ({
+      messages: { resultCode: "Ok" },
+      transaction: {
+        transId: "802", refTransId: 801, responseCode: 1, transactionType: "refundTransaction",
+        transactionStatus: "refundSettledSuccessfully", authAmount: "12.00", settleAmount: "12.00",
+      },
+    }) },
+  });
+  const refund = await gateway.getTransaction("802");
+  assert.equal(refund.transactionType, "refundTransaction");
+  assert.equal(refund.refTransId, "801");
+  assert.equal(transactionOutcome(refund, { minor: "1200", currency: "USD" }), "nonpayment");
 });
 
 test("a lost creation response remains retryable unknown and never fabricates a session", async () => {
