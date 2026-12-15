@@ -20,16 +20,8 @@ function configuredEnv() {
   };
 }
 
-async function signedWebhook(notificationId: string, invoiceNumber: string, transactionId = "123") {
-  const payload = new TextEncoder().encode(JSON.stringify({
-    notificationId,
-    eventType: "net.authorize.payment.authcapture.created",
-    eventDate: "2026-11-23T15:04:02.0080095Z",
-    webhookId: "63d6fea2-aa13-4b1d-a204-f5fbc15942b7",
-    // Authorize.net's documented payment notice: payload.id is the transaction and payload.merchantReferenceId
-    // is the request's refId, which Payments sets to the checkout's store-bound reference.
-    payload: { responseCode: 1, merchantReferenceId: invoiceNumber, authCode: "LZ6I19", avsResponse: "Y", authAmount: 12.00, entityName: "transaction", id: transactionId },
-  }));
+async function signWebhookBody(body: Record<string, unknown>) {
+  const payload = new TextEncoder().encode(JSON.stringify(body));
   const key = await crypto.subtle.importKey(
     "raw",
     new TextEncoder().encode(signatureKey),
@@ -39,7 +31,37 @@ async function signedWebhook(notificationId: string, invoiceNumber: string, tran
   );
   const digest = [...new Uint8Array(await crypto.subtle.sign("HMAC", key, payload))]
     .map(byte => byte.toString(16).padStart(2, "0")).join("");
-  return { payload, signature: `sha512=${digest}`, notificationId };
+  return { payload, signature: `sha512=${digest}` };
+}
+
+async function signedWebhook(notificationId: string, invoiceNumber: string, transactionId = "123") {
+  const signed = await signWebhookBody({
+    notificationId,
+    eventType: "net.authorize.payment.authcapture.created",
+    eventDate: "2026-11-23T15:04:02.0080095Z",
+    webhookId: "63d6fea2-aa13-4b1d-a204-f5fbc15942b7",
+    // Authorize.net's documented payment notice: payload.id is the transaction and payload.merchantReferenceId
+    // is the request's refId, which Payments sets to the checkout's store-bound reference.
+    payload: { responseCode: 1, merchantReferenceId: invoiceNumber, authCode: "LZ6I19", avsResponse: "Y", authAmount: 12.00, entityName: "transaction", id: transactionId },
+  });
+  return { ...signed, notificationId };
+}
+
+async function postRawWebhook(
+  siteId: string,
+  body: Record<string, unknown>,
+  options: { headerId?: string; signature?: string } = {},
+) {
+  const signed = await signWebhookBody(body);
+  const headerId = options.headerId ?? String(body.notificationId ?? "");
+  return worker.fetch(new Request(`https://payments.example.invalid/v1/webhooks/authorize-net/${siteId}`, {
+    method: "POST",
+    headers: {
+      "x-anet-signature": options.signature ?? signed.signature,
+      "x-anet-notification-id": headerId,
+    },
+    body: signed.payload,
+  }), configuredEnv());
 }
 
 async function postWebhook(
@@ -81,6 +103,12 @@ async function webhookEventCount(stub: DurableObjectStub) {
   return runInDurableObject(stub, instance => (instance as {
     ctx: { storage: { sql: { exec: (query: string) => { toArray: () => unknown[] } } } };
   }).ctx.storage.sql.exec("SELECT event_id FROM authorize_net_webhook_events").toArray().length);
+}
+
+async function legacyWakeCount(stub: DurableObjectStub) {
+  return runInDurableObject(stub, instance => (instance as {
+    ctx: { storage: { sql: { exec: (query: string) => { toArray: () => unknown[] } } } };
+  }).ctx.storage.sql.exec("SELECT attempt_id FROM checkout_wakes").toArray().length);
 }
 
 async function seedAttempt(stub: DurableObjectStub, siteId: string, id = attemptId) {
@@ -173,7 +201,7 @@ test("validly signed wrong-store notification is rejected before transactionId, 
   expect(lookupCalls).toBe(0);
 });
 
-test("malformed and legacy invoice references are rejected with no durable writes", async () => {
+test("non-DinkusKit and legacy bare invoice references are ignored with 200 and no durable writes", async () => {
   const siteId = crypto.randomUUID();
   const stub = env.PAYMENT_CONNECTIONS.getByName(JSON.stringify(["test", siteId]));
   await seedAttempt(stub, siteId);
@@ -185,14 +213,138 @@ test("malformed and legacy invoice references are rejected with no durable write
     ["wrong-tag-length", `abcd.${attemptId}`],
     ["empty-attempt", `${tag}.`],
   ] as const) {
-    const response = await postWebhook(siteId, `malformed-${label}`, invoiceNumber);
-    expect(response.status, label).toBe(400);
-    expect(await response.json(), label).toEqual({ error: "invalid_invoice_reference" });
+    const response = await postWebhook(siteId, `non-dinkus-${label}`, invoiceNumber);
+    expect(response.status, label).toBe(200);
+    expect(await response.json(), label).toEqual({ received: true, ignored: true });
   }
 
   expect(await wakeEventIds(stub)).toEqual([]);
+  expect(await legacyWakeCount(stub)).toBe(0);
   expect((await attemptRecord(stub))?.transactionId ?? null).toBeNull();
   expect(await webhookEventCount(stub)).toBe(0);
+});
+
+test("shared Authorize.net merchant account external and non-transaction webhooks return 200 ignored with zero writes or provider calls, while invalid signatures still fail closed", async () => {
+  const siteId = crypto.randomUUID();
+  const stub = env.PAYMENT_CONNECTIONS.getByName(JSON.stringify(["test", siteId]));
+  await seedAttempt(stub, siteId);
+  const dinkusInvoice = await buildAuthorizeNetInvoiceReference(siteId, attemptId);
+
+  let providerCalls = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url === "https://apitest.authorize.net/xml/v1/request.api") {
+      providerCalls += 1;
+    }
+    return originalFetch(input, init);
+  }) as typeof fetch;
+
+  try {
+    const externalNumericBody = {
+      notificationId: "shared-numeric-1",
+      eventType: "net.authorize.payment.authcapture.created",
+      eventDate: "2026-11-23T15:04:02.0080095Z",
+      webhookId: "63d6fea2-aa13-4b1d-a204-f5fbc15942b7",
+      payload: {
+        responseCode: 1,
+        merchantReferenceId: "92540",
+        authCode: "LZ6I19",
+        avsResponse: "Y",
+        authAmount: 42.50,
+        entityName: "transaction",
+        id: "60020990001",
+      },
+    };
+    const externalPrefixedBody = {
+      notificationId: "shared-prefixed-1",
+      eventType: "net.authorize.payment.authcapture.created",
+      eventDate: "2026-11-23T15:04:03.0080095Z",
+      webhookId: "63d6fea2-aa13-4b1d-a204-f5fbc15942b7",
+      payload: {
+        responseCode: 1,
+        merchantReferenceId: "EXT-92540",
+        authAmount: 42.50,
+        entityName: "transaction",
+        id: "60020990002",
+      },
+    };
+    const missingRefBody = {
+      notificationId: "shared-missing-ref-1",
+      eventType: "net.authorize.payment.authcapture.created",
+      eventDate: "2026-11-23T15:04:04.0080095Z",
+      webhookId: "63d6fea2-aa13-4b1d-a204-f5fbc15942b7",
+      payload: {
+        responseCode: 1,
+        authAmount: 19.99,
+        entityName: "transaction",
+        id: "60020990003",
+      },
+    };
+    const nonTransactionBody = {
+      notificationId: "shared-profile-1",
+      eventType: "net.authorize.customer.paymentProfile.created",
+      eventDate: "2026-11-23T15:04:05.0080095Z",
+      webhookId: "63d6fea2-aa13-4b1d-a204-f5fbc15942b7",
+      payload: {
+        customerProfileId: 123456,
+        entityName: "customerPaymentProfile",
+        id: "987654",
+      },
+    };
+
+    for (const [label, body] of [
+      ["numeric-merchant-ref", externalNumericBody],
+      ["prefixed-merchant-ref", externalPrefixedBody],
+      ["missing-merchant-ref", missingRefBody],
+      ["non-transaction-entity", nonTransactionBody],
+    ] as const) {
+      const response = await postRawWebhook(siteId, body);
+      expect(response.status, label).toBe(200);
+      expect(await response.json(), label).toEqual({ received: true, ignored: true });
+    }
+
+    // Replaying the exact same ignored notificationId stays idempotent and never triggers a 400 or durable writes.
+    const replayedIgnored = await postRawWebhook(siteId, externalNumericBody);
+    expect(replayedIgnored.status).toBe(200);
+    expect(await replayedIgnored.json()).toEqual({ received: true, ignored: true });
+
+    // Invalid signature on an external order webhook still fails closed with 400 invalid_signature.
+    const forgedExternal = await postRawWebhook(siteId, externalNumericBody, {
+      signature: `sha512=${"0".repeat(128)}`,
+    });
+    expect(forgedExternal.status).toBe(400);
+    expect(await forgedExternal.json()).toEqual({ error: "invalid_signature" });
+
+    // Mismatched notification header on an external order webhook still fails closed with 400.
+    const mismatchedExternal = await postRawWebhook(siteId, externalNumericBody, {
+      headerId: "other-notification-id",
+    });
+    expect(mismatchedExternal.status).toBe(400);
+    expect(await mismatchedExternal.json()).toEqual({ error: "notification_id_mismatch" });
+
+    // Zero durable writes and zero provider lookups across all ignored and rejected deliveries.
+    expect(await wakeEventIds(stub)).toEqual([]);
+    expect(await legacyWakeCount(stub)).toBe(0);
+    expect((await attemptRecord(stub))?.transactionId ?? null).toBeNull();
+    expect(await webhookEventCount(stub)).toBe(0);
+    expect(providerCalls).toBe(0);
+
+    // Valid DinkusKit webhook on the same store still wakes, records the transaction, and fences replay.
+    const valid = await postWebhook(siteId, "dinkus-valid-1", dinkusInvoice, "dinkus-valid-1", "60020990099");
+    expect(valid.status).toBe(200);
+    expect(await valid.json()).toEqual({ received: true });
+    expect(await wakeEventIds(stub)).toHaveLength(1);
+    expect(await legacyWakeCount(stub)).toBe(1);
+    expect((await attemptRecord(stub))?.transactionId).toBe("60020990099");
+    expect(await webhookEventCount(stub)).toBe(1);
+
+    const replayedValid = await postWebhook(siteId, "dinkus-valid-1", dinkusInvoice, "dinkus-valid-1", "60020990099");
+    expect(replayedValid.status).toBe(400);
+    expect(await replayedValid.json()).toEqual({ error: "replayed_event" });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test("public notification endpoint rejects forged and malformed bytes before durable effects", async () => {
