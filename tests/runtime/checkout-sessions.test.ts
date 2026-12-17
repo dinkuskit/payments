@@ -147,11 +147,24 @@ test.each(["historical-unpriced", "priced-v1"])("SQLite mapping survives evictio
     }
     return new Response("missing", { status: 404 });
   });
-  const looked = await again.lookup(principal, payment);
-  expect(looked.outcome).toBe("open");
-  if (looked.outcome === "open" && first.outcome === "open") expect(looked.session).toEqual(first.session);
+  const changes = () => runInDurableObject(again, instance => instance.ctx.storage.sql.exec<{ n: number }>("SELECT total_changes() AS n").one().n);
+  const beforeLookup = await changes();
+  expect(await again.lookup(principal, payment)).toEqual(first);
+  expect(await changes()).toBe(beforeLookup);
+
+  // An older partial mapping can still learn its missing provider timestamps.
+  await runInDurableObject(again, instance => instance.ctx.storage.sql.exec(
+    "UPDATE checkout_attempts SET value=json_set(value,'$.providerCreatedAtSeconds',NULL,'$.providerExpiresAtSeconds',NULL) WHERE attempt_id=?",
+    payment.attemptId,
+  ));
+  const beforeRepair = await changes();
   const createRequestsBeforeLookup = created.count;
-  await again.lookup(principal, payment);
+  expect(await again.lookup(principal, payment)).toEqual(first);
+  expect(await changes()).toBe(beforeRepair + 1);
+  await evictDurableObject(again);
+  const beforeRepeat = await changes();
+  expect(await again.lookup(principal, payment)).toEqual(first);
+  expect(await changes()).toBe(beforeRepeat);
   expect(created.count).toBe(createRequestsBeforeLookup);
   expect(operations.size).toBe(1);
 
