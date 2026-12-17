@@ -381,7 +381,12 @@ export interface AuthorizeNetAttemptRecord {
   paidId?: string;
   /** Further tries Authorize.net proved paid for this same checkout: the checkout was paid more than once. */
   alsoPaid?: string[];
-  /** Tries read since the checkout was paid and found not to be a further payment, so they are not read again. */
+  /**
+   * How many further paid tries this checkout has had, counting the ones past the `alsoPaid` cap. The list is
+   * bounded, so the count is what tells the owner how many payments there are to refund once it is full.
+   */
+  alsoPaidCount?: number;
+  /** Tries read since the checkout was paid and needing no further read, so they are not read again. */
   settled?: string[];
   transactionId: string | null;
   transactionIds?: string[];
@@ -456,7 +461,10 @@ function sameTransactionList(left: readonly string[], right: readonly string[]):
   return left.length === right.length && left.every((id, index) => id === right[index]);
 }
 
-/** Most further paid tries kept for one checkout. */
+/**
+ * Most further paid tries listed for one checkout. A checkout paid more often than this still counts every
+ * further payment in `alsoPaidCount` and still tells the owner about each one, so none is ever lost.
+ */
 export const AUTHORIZE_NET_ALSO_PAID_PER_ATTEMPT = 20;
 
 export function createAuthorizeNetPaymentPort(options: {
@@ -573,18 +581,26 @@ export function createAuthorizeNetPaymentPort(options: {
       if (!current.paidId && !paid.length) return { paidId: paid[0], unread: [] };
       const paidId = current.paidId ?? paid[0];
       const before = current.alsoPaid ?? [];
-      const alsoPaid = [...new Set([...before, ...paid])].filter(id => id !== paidId).slice(0, AUTHORIZE_NET_ALSO_PAID_PER_ATTEMPT);
       const tried = transactionsOf(current), wasSettled = current.settled ?? [];
+      // A further payment already listed or already read is the same payment arriving again, never a new one.
+      const countedBefore = current.alsoPaidCount ?? before.length;
+      const further = [...new Set(paid)].filter(id => id !== paidId && !before.includes(id) && !wasSettled.includes(id));
+      const alsoPaid = [...before, ...further].slice(0, AUTHORIZE_NET_ALSO_PAID_PER_ATTEMPT);
+      const alsoPaidCount = countedBefore + further.length;
       // Only tries still on the list are kept, so the list stays as short as the try list.
-      // A paid try beyond the alsoPaid cap is already decided, so count it read instead of retrying it.
+      // A paid try past the alsoPaid cap is counted and told above, so reading it again would prove nothing.
       const settled = tried.filter(id => wasSettled.includes(id) || (read.includes(id) || paid.includes(id)) && id !== paidId && !alsoPaid.includes(id));
       // A full try list drops its oldest try, so the read list can change while keeping its length.
       const resettled = settled.length !== wasSettled.length || settled.some(id => !wasSettled.includes(id));
-      if (current.paidId !== paidId || alsoPaid.length !== before.length || resettled) {
+      if (current.paidId !== paidId || alsoPaidCount !== countedBefore || resettled) {
         const { settled: _wasSettled, ...kept } = current;
-        const next = { ...kept, paidId, ...(alsoPaid.length ? { alsoPaid } : {}), ...(settled.length ? { settled } : {}) };
+        const next = {
+          ...kept, paidId, ...(alsoPaid.length ? { alsoPaid } : {}),
+          ...(alsoPaidCount ? { alsoPaidCount } : {}), ...(settled.length ? { settled } : {}),
+        };
         tx.write(attemptId, next);
-        if (alsoPaid.length !== before.length) options.paidTwice?.(attemptId, next);
+        // Told for every further payment, including one the full list cannot name: the owner refunds it by hand.
+        if (alsoPaidCount !== countedBefore) options.paidTwice?.(attemptId, next);
       }
       return { paidId, unread: openOf({ ...current, paidId, alsoPaid, settled }) };
     });

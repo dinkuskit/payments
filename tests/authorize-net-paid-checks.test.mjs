@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  AUTHORIZE_NET_ALSO_PAID_PER_ATTEMPT,
   AUTHORIZE_NET_HOSTED_SANDBOX_URL,
   buildAuthorizeNetInvoiceReference,
   createAuthorizeNetGateway,
@@ -30,7 +31,7 @@ const declinedTry = { responseCode: 2, transactionStatus: "declined", authAmount
 
 function harness() {
   const records = new Map();
-  const state = { clock: 1_800_000_000_000, reads: [], mints: 0, paidTwice: [], onRead: null, mintGate: null, mintWaiters: [] };
+  const state = { clock: 1_800_000_000_000, reads: [], mints: 0, paidTwice: [], paidTwiceCounts: [], onRead: null, mintGate: null, mintWaiters: [] };
   // Resolves the moment the mint count reaches `count`: an explicit signal, never a timed poll.
   state.untilMints = count => state.mints >= count ? Promise.resolve() : new Promise(resolve => state.mintWaiters.push({ count, resolve }));
   const transactions = {};
@@ -58,7 +59,10 @@ function harness() {
     returnUrl: "https://store.example/checkout/success", cancelUrl: "https://store.example/checkout",
     payPageUrl: "https://payments.example/v1/pay/authorize-net/store-a",
     now: () => state.clock,
-    paidTwice: (attemptId, record) => state.paidTwice.push([attemptId, record.paidId, [...record.alsoPaid]]),
+    paidTwice: (attemptId, record) => {
+      state.paidTwice.push([attemptId, record.paidId, [...record.alsoPaid]]);
+      state.paidTwiceCounts.push(record.alsoPaidCount);
+    },
     store: { transaction: fn => fn({
       read: id => structuredClone(records.get(id) ?? null),
       write: (id, value) => records.set(id, structuredClone(value)),
@@ -611,6 +615,51 @@ test("paid twice: a paid try beyond the 20-item alsoPaid cap drains openTries in
   const reads = state.reads.length;
   assert.equal(await port.recheck(payment.attemptId), true);
   assert.equal(state.reads.length, reads);
+});
+
+test("paid twice: the 21st further payment is counted and told, not written off as no payment", async () => {
+  const { records, state, transactions, port } = harness();
+  await port.ensureSession(payment);
+  transactions[1300] = paidTry;
+  port.recordTransaction(payment.attemptId, "1300");
+  assert.equal((await port.lookup(payment)).paymentId, "1300");
+  // One more further payment than the list can name: 1301..1321 are all proven paid.
+  for (let id = 1301; id <= 1321; id++) {
+    transactions[id] = paidTry;
+    port.recordTransaction(payment.attemptId, String(id));
+    await port.checkLateTry(payment.attemptId, String(id));
+  }
+
+  const stored = records.get(payment.attemptId);
+  assert.equal(stored.alsoPaidCount, 21, "every further payment is counted, including the one past the cap");
+  assert.equal(stored.alsoPaid.length, AUTHORIZE_NET_ALSO_PAID_PER_ATTEMPT, "the listed ids stay bounded");
+  // The status wire carries paidId plus the listed ids and decodes at most 21 of them.
+  assert.equal([stored.paidId, ...stored.alsoPaid].length, 21);
+  assert.equal(state.paidTwiceCounts.length, 21, "the owner is told about all 21, not just the 20 listed");
+  assert.deepEqual(state.paidTwiceCounts, Array.from({ length: 21 }, (_, i) => i + 1));
+
+  // Reading the checkout again proves nothing new, so the count and the owner's notices hold still.
+  assert.equal(await port.recheck(payment.attemptId), true);
+  await port.checkLateTry(payment.attemptId, "1321");
+  assert.equal(records.get(payment.attemptId).alsoPaidCount, 21);
+  assert.equal(state.paidTwiceCounts.length, 21);
+});
+
+test("paid twice: a checkout stored before the count existed keeps counting from the ids it already lists", async () => {
+  const { records, state, transactions, port } = harness();
+  await port.ensureSession(payment);
+  const ids = Array.from({ length: 22 }, (_, i) => String(400 + i));
+  for (const id of ids) transactions[id] = paidTry;
+  // A pre-upgrade record: paid, 20 further payments listed, no alsoPaidCount, try 421 still open.
+  records.set(payment.attemptId, { ...records.get(payment.attemptId),
+    transactionId: "421", transactionIds: ids.slice(2), paidId: "400", alsoPaid: ids.slice(1, 21) });
+
+  assert.deepEqual(port.openTries(payment.attemptId), ["421"]);
+  assert.equal(await port.recheck(payment.attemptId), true);
+  const stored = records.get(payment.attemptId);
+  assert.equal(stored.alsoPaidCount, 21, "the 20 already listed plus the 21st read after the upgrade");
+  assert.deepEqual(stored.alsoPaid, ids.slice(1, 21), "the listed ids are unchanged");
+  assert.deepEqual(state.paidTwiceCounts, [21], "the owner is told once about the further payment past the cap");
 });
 
 test("paid twice: a checkout left with an open 21st paid try by the previous release drains after the upgrade", async () => {

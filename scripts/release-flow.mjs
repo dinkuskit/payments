@@ -563,6 +563,37 @@ export function parseBetaProofRecord(text) {
   };
 }
 
+/**
+ * Splits a proof into version-shaped words. Version characters stay together, so "0.9.0-beta.80" is read whole
+ * instead of counting as "0.9.0-beta.8"; a trailing sentence period is not part of the version.
+ */
+function proofVersionTokens(proof) {
+  return String(proof)
+    .split(/[^0-9A-Za-z.+-]+/)
+    .map((token) => token.replace(/^\.+|\.+$/g, ""))
+    .filter(Boolean);
+}
+
+/** True only when the proof names this exact version, written with or without a leading "v". */
+export function proofNamesVersion(proof, version) {
+  const target = String(version).trim();
+  if (!target) return false;
+  return proofVersionTokens(proof).some((token) => token === target || token === `v${target}`);
+}
+
+/** Words a proof uses to report a run that did not pass. Promotion reads any of them as a refusal. */
+const PROOF_FAILURE_WORDS = new Set(["fail", "failed", "failing", "failure", "failures"]);
+
+/** The failure words a proof reports, lowercased, in the order they first appear. */
+export function proofFailureWords(proof) {
+  const found = [];
+  for (const word of String(proof).split(/[^A-Za-z]+/)) {
+    const normalized = word.toLowerCase();
+    if (PROOF_FAILURE_WORDS.has(normalized) && !found.includes(normalized)) found.push(normalized);
+  }
+  return found;
+}
+
 export function validateBetaPromotionGate({
   targetVersion,
   betaVersion,
@@ -631,11 +662,20 @@ export function validateBetaPromotionGate({
   }
 
   const trimmedProof = String(proofRef).trim();
-  if (!trimmedProof || !trimmedProof.includes(betaVersion)) {
+  if (!trimmedProof || !proofNamesVersion(trimmedProof, betaVersion)) {
     return {
       ok: false,
       code: "missing_beta_proof",
-      message: `Promotion requires a recorded beta-store @running journey pass proof naming "${betaVersion}".`,
+      message: `Promotion requires a recorded beta-store @running journey pass proof naming exactly "${betaVersion}".`,
+    };
+  }
+
+  const failureWords = proofFailureWords(trimmedProof);
+  if (failureWords.length > 0) {
+    return {
+      ok: false,
+      code: "failed_beta_proof",
+      message: `The recorded proof for "${betaVersion}" reports "${failureWords.join('", "')}". Only a passing beta-store @running journey promotes.`,
     };
   }
 
