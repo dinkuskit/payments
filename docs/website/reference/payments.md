@@ -23,6 +23,11 @@ The Registry plugin, hosted Payments service and DinkusKit account service have 
 
 ## Connect and payment setup
 
+Configure EmDash with your store's public HTTPS address before connecting
+Payments. You can install the plugin on a local HTTP preview, but to use
+**Connect** or **Finish setup**, reopen **Payment settings** at the configured
+HTTPS address.
+
 Connect [Commerce](/docs/reference/commerce) first: Commerce's Connect makes the store at DinkusKit.com. Until it does, Payments says "Connect the Commerce plugin first."
 
 Then open **Store > Payment settings** in the store admin to reach **Payment setup**, and press **Connect**. Select the **Authorize Payments at DinkusKit** link that appears and press **Approve** there. DinkusKit.com brings you back, the page checks your approval on its own, and it hands Payments its own store key. Nothing is pasted: the plugin keeps the key in its encrypted Connect setting and uses it to read payment status. Stores that pasted a key into the old Store key setting press Connect again once; that setting is gone.

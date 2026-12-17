@@ -46,7 +46,7 @@ export function body(request: ReturnType<Host["http"]["requests"]>[number]) {
   return JSON.parse(new TextDecoder().decode(request.body));
 }
 
-export async function fixture(options: { installedId?: string; storeKey?: string | null } = {}) {
+export async function fixture(options: { installedId?: string; storeKey?: string | null; siteUrl?: string } = {}) {
   const bindings = env as unknown as { EMDASH_PLUGIN_MANIFEST: string };
   const originalManifest = bindings.EMDASH_PLUGIN_MANIFEST;
   let host: Host;
@@ -54,7 +54,7 @@ export async function fixture(options: { installedId?: string; storeKey?: string
     if (options.installedId) {
       bindings.EMDASH_PLUGIN_MANIFEST = JSON.stringify({ ...JSON.parse(originalManifest), id: options.installedId });
     }
-    host = await createPluginRuntimeTestHost({ site: { url: SITE } });
+    host = await createPluginRuntimeTestHost({ site: { url: options.siteUrl ?? SITE } });
   } finally { bindings.EMDASH_PLUGIN_MANIFEST = originalManifest; }
   // DinkusKit.com hands the plugin its own store key at the end of Connect.
   let issuedKey: { store_key?: string } = options.storeKey === null ? {} : { store_key: options.storeKey ?? STORE_KEY };

@@ -10,6 +10,40 @@ import { CONNECT, CONTROL, JWKS, PASSES, SITE, STATUS, STORE_KEY, body, control,
 // answer for that last one, so the line is left off and nothing else changes.
 const STATUS_READ = [PASSES, STATUS, PASSES];
 
+test("compiled Payment setup explains the store's HTTPS prerequisite", async () => {
+  const f = await fixture({ installedId: "r_3brsc2on3bu673rn", siteUrl: "http://127.0.0.1:4321" });
+  try {
+    for (const page of [await f.page(), await f.action("connect"), await f.action("finish_setup")]) {
+      const text = JSON.stringify(page);
+      assert.match(text, /Configure EmDash with your store's public HTTPS address/);
+      assert.doesNotMatch(text, /No Payments service endpoint is configured|"action_id":"(?:connect|finish_setup|setup_processor)"/);
+    }
+    assert.deepEqual(f.host.http.requests(), []);
+    assert.equal((await f.host.inspect.kv.get(CONTROL)) ?? null, null);
+    assert.equal((await f.host.inspect.settings.raw("registry_session")) ?? null, null);
+  } finally { await f.host.dispose(); }
+
+  const https = await fixture({ installedId: "r_3brsc2on3bu673rn" });
+  try {
+    await https.prepareStart("https-store");
+    const text = JSON.stringify(await https.action("connect"));
+    assert.match(text, /Authorize Payments at DinkusKit/);
+    assert.doesNotMatch(text, /Configure EmDash with your store's public HTTPS address/);
+    assert.deepEqual(https.host.http.requests().map(r => r.url), [CONNECT]);
+    assert.equal(body(https.host.http.requests()[0]!).site_origin, SITE);
+
+    // A valid store still gets the failed connection's recovery action.
+    await https.host.http.respond(`${CONNECT}/token`, Response.json({ error: "unavailable" }, { status: 503 }));
+    const failed = JSON.stringify(await https.page());
+    assert.match(failed, /"label":"Connect again","action_id":"connect"/);
+    assert.doesNotMatch(failed, /public HTTPS address/);
+    assert.deepEqual(https.host.http.requests().map(r => r.url), [CONNECT, `${CONNECT}/token`]);
+    await https.prepareStart("https-retry");
+    assert.match(JSON.stringify(await https.action("connect")), /Authorize Payments at DinkusKit/);
+    assert.deepEqual(https.host.http.requests().map(r => r.url), [CONNECT, `${CONNECT}/token`, CONNECT]);
+  } finally { await https.host.dispose(); }
+});
+
 test("compiled setup retains its verified link and diagnostics within ten bridge calls", async () => {
   const f = await fixture({ installedId: "r_3brsc2on3bu673rn" }); const { host } = f;
   const calls: string[] = [];

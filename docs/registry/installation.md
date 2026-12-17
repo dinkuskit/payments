@@ -11,8 +11,11 @@
 5. Complete the documented test-order workflow and confirm the order in
    Commerce before considering live payments.
 
-Your EmDash site needs Registry sandbox support. Installing a plugin does not
-complete the merchant account's setup or enable live payments by itself.
+Your EmDash site needs Registry sandbox support. Configure EmDash with your
+store's public HTTPS address before connecting Payments. You can install the
+plugin on local HTTP, but Connect and Finish setup need that public address.
+Installing a plugin does not complete the merchant account's setup or enable
+live payments by itself.
 
 [Start a DinkusKit store](https://dinkuskit.com/start) ·
 [Browse the source and release notes](https://github.com/dinkuskit/payments)
