@@ -408,7 +408,15 @@ test("connect --dry-run only reads status and returns the confirmation value", a
 	assert.deepEqual(document.confirmation, { value: SITE });
 	const human = await run(["--site", SITE, "connect", "--dry-run"], { routes: connectRoutes() });
 	assert.match(human.stdout, /^dry run: nothing was sent\./);
+	assert.match(human.stdout, /where bodyless setup is supported/);
+	assert.match(human.stdout, /Store > Payment settings.*Business country.*Set up Stripe/);
 	assert.match(human.stdout, /--no-input --confirm site_demo/);
+	assert.deepEqual(human.calls.map((call) => `${call.method} ${call.path}`), ["GET /v1/status"]);
+	const status = await run(["--site", SITE, "status"], { routes: connectRoutes() });
+	assert.match(status.stdout, /Store > Payment settings.*Business country.*Set up Stripe/);
+	const help = await run(["connect", "--help"]);
+	assert.match(help.stdout, /Store > Payment settings.*Business country/);
+	assert.deepEqual(help.calls, []);
 });
 
 test("connect fails closed under --no-input and on a mismatched confirmation", async () => {
@@ -481,6 +489,27 @@ test("end of input at the connect prompt refuses without sending, and no TTY nev
 	assert.equal(piped.calls.length, 0);
 });
 
+test("connect explains the Stripe country refusal without changing machine output or retrying", async () => {
+	const args = ["--site", SITE, "connect", "--no-input", "--confirm", SITE];
+	const routes = connectRoutes(reply(503, { error: "merchant_country_required" }));
+	const human = await run(args, { routes });
+	const json = await run([...args, "--json"], { routes });
+	const plain = await run([...args, "--plain"], { routes });
+	for (const result of [human, json, plain]) {
+		assert.equal(result.code, 3);
+		assert.deepEqual(result.calls.map((call) => `${call.method} ${call.path}`), ["POST /v1/connect"]);
+		assert.equal(result.calls[0].body, undefined);
+		assert.match(result.stderr, /Store > Payment settings.*Business country.*Set up Stripe/);
+		assert.doesNotMatch(result.stderr, /safe to repeat/);
+	}
+	assert.equal(human.stdout, "outcome: unknown (merchant_country_required)\n");
+	assert.deepEqual(json.json(), {
+		schema: "dinkuskit.payments.cli/v1", command: "connect", outcome: "unknown", context: { siteId: SITE },
+		unknown: { reason: "merchant_country_required", next: "dinkus-payments status" },
+	});
+	assert.equal(plain.stdout, `schema=dinkuskit.payments.cli/v1\tcommand=connect\toutcome=unknown\tcontext.siteId=${SITE}\tunknown.reason=merchant_country_required\tunknown.next=dinkus-payments status\n`);
+});
+
 test("connect reports an unknown outcome when the answer is lost after the send", async () => {
 	const cases = [
 		["network", () => { throw new TypeError("socket hang up"); }, 3, "service_unreachable"],
@@ -496,6 +525,7 @@ test("connect reports an unknown outcome when the answer is lost after the send"
 		assert.equal(document.unknown.reason, reason, label);
 		assert.ok(!result.stdout.includes("connect.example.invalid"), "an off-contract link is never printed");
 		assert.match(result.stderr, /safe to repeat/);
+		assert.doesNotMatch(result.stderr, /Store > Payment settings/);
 	}
 	const stalled = await run(["--site", SITE, "--timeout", "50ms", "connect", "--no-input", "--confirm", SITE, "--json"], { routes: connectRoutes(stalledBody) });
 	assert.equal(stalled.code, 3, "a reply that stalls after its headers");

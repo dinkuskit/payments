@@ -115,10 +115,12 @@ function money(value) {
 // ---------------------------------------------------------------------------
 // Connection state guidance (states from src/hosted/connection.ts)
 
+const FIRST_STRIPE_SETUP = "For first-time Stripe setup, open Store > Payment settings, choose your registered Business country, and select Set up Stripe.";
+
 const GUIDANCE = {
 	disconnected: {
 		next: "connect",
-		text: `No payment connection exists for this site. Preview onboarding with '${NAME} connect --dry-run'.`,
+		text: `No payment connection exists for this site. ${FIRST_STRIPE_SETUP} To preview what the CLI can do, run '${NAME} connect --dry-run'.`,
 		effect: "create_binding",
 		plan: "create a new binding for this site, start provider account creation, and return a one-use onboarding link",
 	},
@@ -214,8 +216,9 @@ function connectPreview(context, current, { interactive = false } = {}) {
 	const human = [
 		interactive ? "preview: nothing has been sent yet." : "dry run: nothing was sent.",
 		...connectionLines(context.siteId, connection),
-		`connect would: ${guide.plan}.`,
+		`connect would: ${guide.plan}${connection.state === "disconnected" ? " where bodyless setup is supported" : ""}.`,
 	];
+	if (connection.state === "disconnected") human.push(FIRST_STRIPE_SETUP);
 	if (!interactive) human.push(`to connect: rerun without --dry-run and type the site id, or pass --no-input --confirm ${context.siteId}`);
 	return {
 		outcome: "preview",
@@ -235,12 +238,16 @@ function connectPreview(context, current, { interactive = false } = {}) {
 }
 
 function connectUnknown(context, error) {
+	// Keep the CLI's existing exit and output contract for 5xx answers.
+	const countryRequired = error.code === "merchant_country_required" && error.exit === EXIT.unavailable;
 	return {
 		outcome: "unknown",
 		context,
 		unknown: { reason: error.code, next: `${NAME} status` },
 		human: `outcome: unknown (${error.code})`,
-		notes: [
+		notes: countryRequired ? [
+			`If '${NAME} status' still shows disconnected, a repeat CLI command cannot supply the business country. ${FIRST_STRIPE_SETUP}`,
+		] : [
 			error.message,
 			`connect was sent but its result is unknown. It is safe to repeat: it resumes the same binding and never creates a second one. Check '${NAME} status' first.`,
 		],

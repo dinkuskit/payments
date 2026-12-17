@@ -126,9 +126,10 @@ CLI has no country flag. On a disconnected site its preview reports
 `create_binding`, but the preview only reads status. Confirming from the CLI
 without a saved country leaves the site disconnected: the service returns
 `merchant_country_required`, and the CLI reports `unknown` (exit `3`) for the
-HTTP 503. Check `status`, then use Payment settings if the site is still
-disconnected; repeating the same bodyless POST cannot supply a country. Once
-setup has saved the country, use `status` and `connect` to resume the same
+HTTP 503. It directs you to Payment settings if `status` still shows
+`disconnected`; repeating the same bodyless POST cannot supply a country. The
+terminal status, preview and help also explain the Stripe first-setup step.
+Once setup has saved the country, use `status` and `connect` to resume the same
 binding. See [Business country](business-country.md).
 
 The flow mirrors the Inventory preview/confirmation pattern, with the site id
