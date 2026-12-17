@@ -19,7 +19,7 @@ export const AUTHORIZE_NET_OUTCOME_TRANSITIONS: Readonly<
 };
 
 export const AUTHORIZE_NET_SANDBOX_URL = "https://apitest.authorize.net/xml/v1/request.api";
-export const AUTHORIZE_NET_PRODUCTION_URL = "https://api2.authorize.net/xml/v1/request.api";
+export const AUTHORIZE_NET_PRODUCTION_URL = "https://api.authorize.net/xml/v1/request.api";
 export const AUTHORIZE_NET_HOSTED_SANDBOX_URL = "https://test.authorize.net/payment/payment";
 export const AUTHORIZE_NET_HOSTED_PRODUCTION_URL = "https://accept.authorize.net/payment/payment";
 /**
@@ -36,13 +36,17 @@ export const AUTHORIZE_NET_FORM_TOKEN_SECONDS = 900;
 export const AUTHORIZE_NET_SETTLE_MARGIN_SECONDS = 300;
 export const AUTHORIZE_NET_REQUEST_TIMEOUT_MS = 10_000;
 
-export function authorizeNetEndpoints(mode: "test" | "live"): {
-  api: string;
-  hosted: string;
-} {
-  if (mode === "test") return { api: AUTHORIZE_NET_SANDBOX_URL, hosted: AUTHORIZE_NET_HOSTED_SANDBOX_URL };
-  if (mode === "live") return { api: AUTHORIZE_NET_PRODUCTION_URL, hosted: AUTHORIZE_NET_HOSTED_PRODUCTION_URL };
+/** Sandbox keeps the existing TEST connection, storage and Commerce wire format. */
+export function authorizeNetMode(value: unknown): "test" | "live" {
+  if (value === undefined || value === "sandbox" || value === "test") return "test";
+  if (value === "live") return "live";
   throw new AuthorizeNetError("invalid_mode");
+}
+
+export function authorizeNetEndpoints(mode?: "sandbox" | "test" | "live"): { api: string; hosted: string } {
+  return authorizeNetMode(mode) === "live"
+    ? { api: AUTHORIZE_NET_PRODUCTION_URL, hosted: AUTHORIZE_NET_HOSTED_PRODUCTION_URL }
+    : { api: AUTHORIZE_NET_SANDBOX_URL, hosted: AUTHORIZE_NET_HOSTED_SANDBOX_URL };
 }
 
 export interface AuthorizeNetTransport {
@@ -78,6 +82,8 @@ export function createAuthorizeNetFetchTransport(options: {
       const deadline = Date.now() + timeoutMs;
       const response = await withDeadline(fetch(options.endpoint, {
         method: "POST",
+        // workerd supports manual redirects: reject the 3xx below without forwarding credentials.
+        redirect: "manual",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
       }), deadline);
@@ -278,7 +284,7 @@ export function createAuthorizeNetGateway(options: {
   apiLoginId: string;
   transactionKey: string;
   merchantCurrency: string;
-  mode: "test" | "live";
+  mode: "sandbox" | "test" | "live";
   transport?: AuthorizeNetTransport;
 }): {
   createHostedPayment(input: {
@@ -296,7 +302,7 @@ export function createAuthorizeNetGateway(options: {
 } {
   const endpoints = authorizeNetEndpoints(options.mode);
   if (options.merchantCurrency !== "USD") throw new AuthorizeNetError("unsupported_merchant_currency");
-  if (!options.apiLoginId || !options.transactionKey) throw new AuthorizeNetError("missing_credentials");
+  if (!options.apiLoginId?.trim() || !options.transactionKey?.trim()) throw new AuthorizeNetError("missing_credentials");
   const transport = options.transport ?? createAuthorizeNetFetchTransport({ endpoint: endpoints.api });
   const authentication = { name: options.apiLoginId, transactionKey: options.transactionKey };
   return {

@@ -7,7 +7,7 @@ import { ConnectionError, createConnectionService, type CheckoutBinding, type Co
 import { createAccountAuthenticator } from "../hosted/auth.js";
 import { createHostedHandler } from "../hosted/http.js";
 import { authorizeNetPayPagePath } from "../hosted/manifest.js";
-import { payPageAttemptId } from "../authorize-net/checkout.js";
+import { authorizeNetConfig } from "../authorize-net/config.js";
 import { createStripeCheckout } from "../stripe/checkout.js";
 import {
   assertPlaygroundStripeKey,
@@ -25,7 +25,9 @@ import {
 import { createStripeOnboarding } from "../stripe/onboarding.js";
 import {
   authorizeNetEndpoints,
+  authorizeNetMode,
   authorizeNetStoreTag,
+  payPageAttemptId,
   createAuthorizeNetGateway,
   createAuthorizeNetPaymentPort,
   parseAuthorizeNetInvoiceReference,
@@ -108,24 +110,29 @@ export class PaymentConnection extends DurableObject<Env> {
   }
   private connection() {
     const sql = this.ctx.storage.sql;
+    const authorizeNet = (this.env.PAYMENT_PROVIDER as string) === "authorize_net" ? authorizeNetConfig(this.env) : null;
     return createConnectionService({
-      mode: "test",
+      mode: authorizeNet?.mode ?? "test",
       store: { transaction: fn => this.ctx.storage.transactionSync(() => fn({
         read: () => {
           const row = sql.exec<{ value: string }>("SELECT value FROM connection_state WHERE id=1").toArray()[0];
-          return row ? JSON.parse(row.value) as Connection : null;
+          const record = row ? JSON.parse(row.value) as Connection : null;
+          if (authorizeNet?.mode === "live" && record?.authorizeNetMerchantId && record.authorizeNetMerchantId !== authorizeNet.merchantId) {
+            throw new ConnectionError("binding_mismatch");
+          }
+          return record;
         },
         write: record => { sql.exec("INSERT INTO connection_state (id,value) VALUES (1,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value", JSON.stringify(record)); },
       })) },
-      provider: (this.env.PAYMENT_PROVIDER as string) === "authorize_net"
+      provider: authorizeNet
         ? {
           createAccount: async () => { throw new ConnectionError("stripe_unconfigured"); },
           accountStatus: async () => { throw new ConnectionError("stripe_unconfigured"); },
           createLink: async () => { throw new ConnectionError("stripe_unconfigured"); },
         }
         : createStripeOnboarding({ apiKey: this.env.STRIPE_API_KEY, mode: "test", returnUrl: this.env.ONBOARDING_RETURN_URL, refreshUrl: this.env.ONBOARDING_REFRESH_URL }),
-      providerId: (this.env.PAYMENT_PROVIDER as string) === "authorize_net" ? "authorize_net" : "stripe",
-      authorizeNetMerchantId: (this.env.AUTHORIZE_NET_MERCHANT_ID as string) || this.env.AUTHORIZE_NET_API_LOGIN_ID,
+      providerId: authorizeNet ? "authorize_net" : "stripe",
+      authorizeNetMerchantId: authorizeNet?.merchantId,
     });
   }
   private checkout(returnPages?: ReturnPages, playground = false) {
@@ -240,7 +247,7 @@ export class PaymentConnection extends DurableObject<Env> {
     ).toArray();
     for (const row of due) {
       // Work for a connection that is gone, replaced, or now owned by another account, is dropped before Authorize.net is asked.
-      if (this.checkoutOwner(row.attemptId) !== row.owner) {
+      if ((this.env.PAYMENT_PROVIDER as string) !== "authorize_net" || this.checkoutOwner(row.attemptId) !== row.owner) {
         sql.exec("DELETE FROM authorize_net_open_tries WHERE attempt_id=?", row.attemptId);
         continue;
       }
@@ -257,16 +264,17 @@ export class PaymentConnection extends DurableObject<Env> {
   }
   private authorizeNetCheckout(siteId: string, returnPages?: ReturnPages, origin?: string) {
     const sql = this.ctx.storage.sql;
+    const { mode } = authorizeNetConfig(this.env);
     const gateway = createAuthorizeNetGateway({
       apiLoginId: this.env.AUTHORIZE_NET_API_LOGIN_ID,
       transactionKey: this.env.AUTHORIZE_NET_TRANSACTION_KEY,
       merchantCurrency: "USD",
-      mode: "test",
+      mode,
     });
     return createAuthorizeNetPaymentPort({
       gateway,
       siteId,
-      hostedUrl: authorizeNetEndpoints("test").hosted,
+      hostedUrl: authorizeNetEndpoints(mode).hosted,
       returnUrl: returnPages?.successUrl,
       cancelUrl: returnPages?.cancelUrl,
       payPageUrl: origin ? `${origin}${authorizeNetPayPagePath(siteId)}` : undefined,
@@ -324,9 +332,11 @@ export class PaymentConnection extends DurableObject<Env> {
       const row = sql.exec<{ value: string }>(query, ...binds).toArray()[0];
       try { return row ? JSON.parse(row.value) as Record<string, unknown> : null; } catch { return null; }
     };
-    const connection = read("SELECT value FROM connection_state WHERE id=1") as { owner?: { accountId?: unknown }; providerId?: unknown; mode?: unknown; bindingRef?: unknown } | null;
+    const { mode, merchantId } = authorizeNetConfig(this.env);
+    const connection = read("SELECT value FROM connection_state WHERE id=1") as Partial<Connection> | null;
     const checkout = read("SELECT value FROM authorize_net_attempts WHERE attempt_id=?", attemptId);
-    return connection?.providerId === "authorize_net" && connection.mode === "test" && typeof connection.owner?.accountId === "string" &&
+    return connection?.providerId === "authorize_net" && connection.mode === mode && connection.authorizeNetMerchantId === merchantId &&
+      typeof connection.owner?.accountId === "string" &&
       typeof connection.bindingRef === "string" && checkout?.bindingRef === connection.bindingRef ? connection.owner.accountId : null;
   }
   /**
@@ -567,7 +577,7 @@ export class PaymentConnection extends DurableObject<Env> {
   }
   private assertWakeAssociation(principal: Principal, binding: CheckoutBinding, row: WakeRow): void {
     if (row.siteId !== principal.siteId || row.bindingRef !== binding.bindingRef ||
-        row.mode !== "test" ||
+        row.mode !== binding.mode ||
         (binding.providerId === "stripe" && row.stripeAccountId !== binding.stripeAccountId) ||
         (binding.providerId === "authorize_net" && row.authorizeNetMerchantId !== binding.authorizeNetMerchantId)) {
       throw new WakeError("wake_association_mismatch");
@@ -646,7 +656,11 @@ export class PaymentConnection extends DurableObject<Env> {
   }
   /** The shopper's visit to the Authorize.net pay page; the session segment is the only credential. */
   async authorizeNetPayPage(siteId: string, sessionId: string) {
-    const port = this.authorizeNetCheckout(siteId), attemptId = payPageAttemptId(sessionId);
+    const attemptId = payPageAttemptId(sessionId);
+    if (authorizeNetMode(this.env.AUTHORIZE_NET_MODE) === "live" && (!attemptId || !this.checkoutOwner(attemptId))) {
+      return { action: "not_found" } as const;
+    }
+    const port = this.authorizeNetCheckout(siteId);
     let page: Awaited<ReturnType<typeof port.payPage>> | undefined;
     // Only a visit whose session the pay page accepted may queue reads of Authorize.net.
     try { return page = await port.payPage(sessionId); }
@@ -700,17 +714,18 @@ export class PaymentConnection extends DurableObject<Env> {
         if ((await authorizeNetStoreTag(stored.siteId)) !== parsed.storeTag) {
           throw new AuthorizeNetWebhookError("site_mismatch");
         }
+        const { mode, merchantId } = authorizeNetConfig(this.env);
+        if (mode === "live" && !this.checkoutOwner(attemptId)) throw new AuthorizeNetWebhookError("site_mismatch");
         const port = this.authorizeNetCheckout(siteId);
         if (event.transactionId) port.recordTransaction(attemptId, event.transactionId);
         // Authorize.net notifications are only reconciliation hints. The
         // authoritative lookup remains the checkout port's getTransaction.
         const receivedAt = Date.now();
         sql.exec("INSERT OR IGNORE INTO checkout_wakes (attempt_id,woke_at) VALUES (?,?)", attemptId, receivedAt);
-        const merchantId = (this.env.AUTHORIZE_NET_MERCHANT_ID as string) || this.env.AUTHORIZE_NET_API_LOGIN_ID;
         const wakeEventId = await authorizeNetWakeEventId(event.id);
         sql.exec(
           "INSERT OR IGNORE INTO checkout_wake_events (event_id,attempt_id,site_id,binding_ref,stripe_account_id,authorize_net_merchant_id,mode,received_at,acknowledged_at,delivery_generation) VALUES (?,?,?,?,?,?,?,?,NULL,1)",
-          wakeEventId, attemptId, stored.siteId, stored.bindingRef, "", merchantId, "test", receivedAt,
+          wakeEventId, attemptId, stored.siteId, stored.bindingRef, "", merchantId, mode, receivedAt,
         );
         // A try notified after the checkout was paid is read now, so a second payment reaches the owner: only while
         // the connection the checkout was opened under stands, so a replaced connection's account never sees it.
@@ -755,7 +770,10 @@ function wakeContextFromRow(row: WakeRow): WakeContext {
 }
 
 function stubFor(env: Env, siteId: string) {
-  return env.PAYMENT_CONNECTIONS.getByName(JSON.stringify(["test", siteId]));
+  // Never resume sandbox tokens, paid results or pending notifications against a live gateway.
+  const mode = (env.PAYMENT_PROVIDER as string) === "authorize_net" && siteId !== PLAYGROUND_SITE_ID
+    ? authorizeNetMode(env.AUTHORIZE_NET_MODE) : "test";
+  return env.PAYMENT_CONNECTIONS.getByName(JSON.stringify([mode, siteId]));
 }
 
 const STRIPE_WEBHOOK_REFUSALS = new Set([
@@ -788,21 +806,24 @@ const OPEN_TRY_BATCH = 20;
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    const authorizeNet = (env.PAYMENT_PROVIDER as string) === "authorize_net";
+    const unconfigured = () => Response.json({ error: "payments_service_unconfigured" }, { status: 503, headers: { "Cache-Control": "no-store" } });
+    let mode: "test" | "live" = "test";
+    if (authorizeNet) {
+      try { mode = authorizeNetConfig(env).mode; }
+      catch { return unconfigured(); }
+    } else if (env.PAYMENT_PROVIDER !== "stripe") return unconfigured();
     if (url.pathname === "/health") {
       if (request.method !== "GET") {
         return Response.json({ error: "method_not_allowed" }, { status: 405 });
       }
-      return Response.json({ status: "ok", mode: "test" }, {
+      return Response.json({ status: "ok", mode }, {
         headers: { "Cache-Control": "no-store" },
       });
     }
-    const authorizeNet = (env.PAYMENT_PROVIDER as string) === "authorize_net";
     const issuerConfigured = Boolean(env.ACCOUNT_ISSUER && env.ACCOUNT_AUDIENCE && env.ACCOUNT_JWKS_URL);
-    const authorizeNetConfigured = env.AUTHORIZE_NET_MODE === "test" && Boolean(env.AUTHORIZE_NET_API_LOGIN_ID && env.AUTHORIZE_NET_TRANSACTION_KEY && env.AUTHORIZE_NET_SIGNATURE_KEY);
     const stripeConfigured = Boolean(env.STRIPE_API_KEY && env.ONBOARDING_RETURN_URL && env.ONBOARDING_REFRESH_URL);
-    if (!issuerConfigured || (authorizeNet ? !authorizeNetConfigured : !stripeConfigured)) {
-      return Response.json({ error: "payments_service_unconfigured" }, { status: 503, headers: { "Cache-Control": "no-store" } });
-    }
+    if (!issuerConfigured || (!authorizeNet && !stripeConfigured)) return unconfigured();
     try {
       return await createHostedHandler({
         authenticate: createAccountAuthenticator({ issuer: env.ACCOUNT_ISSUER, audience: env.ACCOUNT_AUDIENCE, jwksUrl: env.ACCOUNT_JWKS_URL }),
@@ -849,7 +870,7 @@ export default {
           };
         },
         webhook: async (payload, signature, stripeAccount) => {
-          if (!env.STRIPE_WEBHOOK_SECRET) throw new Error("webhook_unconfigured");
+          if (authorizeNet || !env.STRIPE_WEBHOOK_SECRET) throw new Error("webhook_unconfigured");
           const verifier = createStripeWebhookVerifier({ apiKey: env.STRIPE_API_KEY, webhookSecret: env.STRIPE_WEBHOOK_SECRET });
           const event = await verifier.verify(payload, signature);
           const session = event.data.object as { object?: string; metadata?: { dinkus_site?: string } };
@@ -869,11 +890,11 @@ export default {
           }
         },
         authorizeNetPayPage: (siteId, sessionId) => {
-          if ((env.PAYMENT_PROVIDER as string) !== "authorize_net" || env.AUTHORIZE_NET_MODE !== "test") return Promise.resolve({ action: "not_found" });
+          if (!authorizeNet || siteId === PLAYGROUND_SITE_ID) return Promise.resolve({ action: "not_found" });
           return stubFor(env, siteId).authorizeNetPayPage(siteId, sessionId);
         },
         authorizeNetWebhook: async (payload, signature, eventId, siteId) => {
-          if ((env.PAYMENT_PROVIDER as string) !== "authorize_net" || env.AUTHORIZE_NET_MODE !== "test") throw new Error("webhook_unconfigured");
+          if (!authorizeNet || siteId === PLAYGROUND_SITE_ID) throw new Error("webhook_unconfigured");
           try {
             return await stubFor(env, siteId).receiveAuthorizeNetWebhook(payload, signature, eventId, siteId);
           } catch (error) {

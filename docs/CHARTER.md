@@ -95,6 +95,7 @@ orchestration; this repository does not edit Commerce.
 
 Registry admin wiring, the shared account-service deployment, Stripe platform
 activation, and real Stripe test-mode proof remain prerequisites for an
-installable end-to-end experience. The Worker has no live mode or public
-deployment configured. See [hosted connections](hosted-connections.md) and
+installable end-to-end experience. The Worker keeps Stripe in TEST mode.
+[Authorize.net](authorize-net.md#configuration) defaults to sandbox and requires
+explicit live configuration. See [hosted connections](hosted-connections.md) and
 [checkout sessions](checkout-sessions.md).

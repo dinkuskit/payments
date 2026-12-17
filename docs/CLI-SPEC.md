@@ -433,7 +433,7 @@ Example 5 prints, when onboarding is unfinished:
   readiness and `binding show` reads the stored recipient.
 - No provider selection, provider switching, owner transfer, account deletion,
   or binding recovery. `recovery_required` is escalated to a human.
-- No live-mode activation; the service is test-mode only.
+- No live-mode activation from the CLI; the hosted service owns processor mode.
 - No direct provider calls, provider secrets, or webhook handling.
 - No refunds, captures, payouts, orders, receipts, carts, or prices.
 - No caching of status, onboarding links, or payment outcomes.
