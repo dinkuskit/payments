@@ -121,9 +121,10 @@ function minorToAmount(minor: string): string {
 function amountToMinor(value: unknown): number | null {
   if (typeof value !== "string" && typeof value !== "number") return null;
   const text = String(value);
-  if (!/^[0-9]+(?:\.[0-9]{1,2})?$/.test(text)) return null;
+  // Transaction details allow four decimal places; Commerce amounts must still be exact cents.
+  if (!/^[0-9]+(?:\.[0-9]{1,2}0{0,2})?$/.test(text)) return null;
   const [dollars, cents = ""] = text.split(".");
-  const minor = BigInt(dollars) * 100n + BigInt(cents.padEnd(2, "0"));
+  const minor = BigInt(dollars) * 100n + BigInt(cents.padEnd(2, "0").slice(0, 2));
   return minor <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(minor) : null;
 }
 
@@ -147,7 +148,10 @@ function transactionFrom(body: unknown, merchantCurrency: string): AuthorizeNetT
   const response = responseBody(body).transaction as Record<string, unknown> | undefined;
   if (!response || typeof response !== "object") throw new AuthorizeNetError("transaction_not_found");
   const authAmountMinor = amountToMinor(response.authAmount);
-  const settleAmountMinor = response.settleAmount === undefined ? null : amountToMinor(response.settleAmount);
+  const settleAmountMinor = amountToMinor(response.settleAmount);
+  if (response.settleAmount !== undefined && settleAmountMinor === null) {
+    throw new AuthorizeNetError("invalid_provider_response");
+  }
   const order = response.order as { invoiceNumber?: unknown } | undefined;
   const responseCode = response.responseCode;
   return {
