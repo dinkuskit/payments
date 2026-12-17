@@ -62,6 +62,8 @@ import {
   parseBetaProofRecord,
   parseChangesetFrontmatter,
   prepareRegistryWorkspace,
+  proofFailureWords,
+  proofNamesVersion,
   readPendingChangesets,
   repositoryRoot,
   resolveTagActor,
@@ -475,6 +477,58 @@ test("validateBetaPromotionGate enforces the beta at its release branch tip, not
   assert.equal(valid.ok, true);
   assert.equal(valid.releaseBranch, "release/0.2.9");
   assert.deepEqual(parseBetaProofRecord(valid.trailer), { betaVersion: "0.2.9-beta.1", betaSha, proofRef });
+});
+
+test("proofNamesVersion reads a whole version, so a longer beta number never stands in for a shorter one", () => {
+  // The promoted version must be named outright: "0.9.0-beta.80" is a different beta from "0.9.0-beta.8".
+  assert.equal(proofNamesVersion("FAILED 0.9.0-beta.80", "0.9.0-beta.8"), false);
+  assert.equal(proofNamesVersion("run 0.9.0-beta.8.1 @running pass", "0.9.0-beta.8"), false);
+  assert.equal(proofNamesVersion("run 10.9.0-beta.8 @running pass", "0.9.0-beta.8"), false);
+  assert.equal(proofNamesVersion("run 0.9.0-beta.8+build.2 @running pass", "0.9.0-beta.8"), false);
+  assert.equal(proofNamesVersion("0.9.0-beta.1 and 0.9.0-beta.80 passed", "0.9.0-beta.8"), false);
+  assert.equal(proofNamesVersion("", "0.9.0-beta.8"), false);
+  assert.equal(proofNamesVersion("0.9.0-beta.8 @running pass", ""), false);
+
+  assert.equal(proofNamesVersion("run 0.9.0-beta.8 @running pass", "0.9.0-beta.8"), true);
+  assert.equal(proofNamesVersion("tag v0.9.0-beta.8 @running pass", "0.9.0-beta.8"), true);
+  assert.equal(proofNamesVersion("journeys passed on v0.9.0-beta.8.", "0.9.0-beta.8"), true);
+  assert.equal(proofNamesVersion("https://example.invalid/runs/100 (0.9.0-beta.8 @running pass)", "0.9.0-beta.8"), true);
+  assert.equal(proofNamesVersion("0.9.0-beta.80 and 0.9.0-beta.8 both ran", "0.9.0-beta.8"), true);
+});
+
+test("proofFailureWords reports the words a proof uses for a run that did not pass", () => {
+  assert.deepEqual(proofFailureWords("FAILED 0.9.0-beta.8"), ["failed"]);
+  assert.deepEqual(proofFailureWords("journey-failed, 2 failures"), ["failed", "failures"]);
+  assert.deepEqual(proofFailureWords("0.9.0-beta.8 is failing"), ["failing"]);
+  assert.deepEqual(proofFailureWords("https://example.invalid/runs/100 (0.9.0-beta.8 @running pass)"), []);
+  assert.deepEqual(proofFailureWords(""), []);
+});
+
+test("validateBetaPromotionGate refuses a proof naming a longer beta number or reporting a failed run", () => {
+  const betaSha = "1234567890abcdef1234567890abcdef12345678";
+  const base = {
+    targetVersion: "0.9.0",
+    betaVersion: "0.9.0-beta.8",
+    betaTagSha: betaSha,
+    branchTipSha: betaSha,
+    registryHasBetaVersion: true,
+  };
+
+  // The reported bug: a substring match let a failed run of a later beta promote 0.9.0-beta.8.
+  const substring = validateBetaPromotionGate({ ...base, proofRef: "FAILED 0.9.0-beta.80" });
+  assert.equal(substring.ok, false);
+  assert.equal(substring.code, "missing_beta_proof");
+  assert.match(substring.message, /naming exactly "0\.9\.0-beta\.8"/);
+
+  // Naming the right beta is not enough when the proof says the run failed.
+  const failed = validateBetaPromotionGate({ ...base, proofRef: "0.9.0-beta.8 @running FAILED" });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.code, "failed_beta_proof");
+  assert.match(failed.message, /reports "failed"/);
+
+  const passing = validateBetaPromotionGate({ ...base, proofRef: "run-100 (v0.9.0-beta.8 @running pass)" });
+  assert.equal(passing.ok, true);
+  assert.equal(passing.proofRef, "run-100 (v0.9.0-beta.8 @running pass)");
 });
 
 test("insertChangelogSection puts a version above the newest section once", () => {

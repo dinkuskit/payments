@@ -45,8 +45,14 @@ receipts, and the final payment decision.
   again from the Durable Object's alarm, after 5 minutes and then twice as long
   each time up to a day, for 12 reads (about 5 days); a try still unreadable
   then is logged for a check by hand. A try read and found not to be a further
-  payment goes in `settled` and is not read again. Payments counts the first
-  payment as the checkout's; it is the one Commerce gets.
+  payment goes in `settled` and is not read again. `alsoPaid` names at most 20
+  further payments, so the Payments page stays within the 21 transaction
+  numbers status carries; `alsoPaidCount` counts every further payment past
+  that, and the owner is told about each one, so a checkout paid more than 21
+  times never loses a payment to the list's bound. A counted further payment
+  the list cannot name also goes in `settled`, since reading it again would
+  prove nothing. Payments counts the first payment as the checkout's; it is the
+  one Commerce gets.
   The Payments page shows "This checkout was paid twice" with every transaction
   number, for 90 days, and the owner refunds the extra by hand. Payments never
   refunds on its own. A checkout belongs to the connection it was opened
