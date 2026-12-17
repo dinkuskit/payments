@@ -36,7 +36,11 @@ receipts, and the final payment decision.
   without asking Authorize.net again. A try that names another checkout or
   another amount, such as a refund made by hand, is not this checkout's payment:
   it never hides a paid try, and refuses the lookup only when no other try
-  decides it.
+  decides it. A refund or void of this checkout, including one for the same
+  amount, is not a payment and not a second payment; repeating that notice
+  does not record another one. A capture settled for less than the checkout
+  stays unconfirmed. A settled amount above the authorized amount is refused.
+  Amounts are exact positive integer cents inside the safe integer range.
 - Paid twice (`payments-authorize-net-paid-twice-044`). Any further paid try is
   kept in `alsoPaid`, including one notified after the checkout was paid: the
   webhook reads it then, and a read that fails leaves the notice for
@@ -72,7 +76,10 @@ receipts, and the final payment decision.
   produce `paid` or terminal `unpaid`. A lost create response, a pending status,
   a browser return, and an unrecognized status remain `unknown`.
 - Details responses provide `authAmount` and, when present, `settleAmount`;
-  both are checked against the Commerce attempt amount. Details do not provide
+  both are checked against the Commerce attempt amount as exact cents. A
+  refund or void may be for that amount or less and is still not `paid`. A
+  smaller settle amount on a capture stays unconfirmed, and a larger one is
+  refused. Details do not provide
   `currencyCode`, so the adapter uses the server-owned merchant currency
   configuration, currently restricted to USD, and fails closed for any other
   configured currency. Currency is never inferred from a shopper response.
