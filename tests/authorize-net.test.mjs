@@ -72,6 +72,9 @@ test("store-bound invoice references fit the 20-char budget and reject overflow 
   assert.equal(identity.length, 20);
   assert.deepEqual(parseAuthorizeNetInvoiceReference(identity), { storeTag: tag, shortRef: "attempt-one" });
   assert.equal(parseAuthorizeNetInvoiceReference("attempt-one"), null);
+  assert.equal(parseAuthorizeNetInvoiceReference("92540"), null);
+  assert.equal(parseAuthorizeNetInvoiceReference("EXT-92540"), null);
+  assert.equal(parseAuthorizeNetInvoiceReference(""), null);
   assert.equal(parseAuthorizeNetInvoiceReference(`${tag}attempt-one`), null);
   assert.equal(parseAuthorizeNetInvoiceReference("abcd.attempt-one"), null);
   const otherTag = await authorizeNetStoreTag("store-b");

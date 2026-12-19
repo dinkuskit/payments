@@ -192,3 +192,39 @@ test("HTTP Authorize.net webhooks map replay and invalid events instead of 500",
   assert.equal(replayed.status, 400);
   assert.deepEqual(await replayed.json(), { error: "replayed_event" });
 });
+
+test("HTTP Authorize.net webhooks return 200 ignored for shared-gateway events while keeping 400 refusals", async () => {
+  let outcome = { ignored: true };
+  const handle = createHostedHandler({
+    authenticate: async () => { throw new Error("unused"); },
+    service: () => { throw new Error("unused"); },
+    authorizeNetWebhook: async () => {
+      if (outcome instanceof Error) throw outcome;
+      return outcome;
+    },
+  });
+  const post = () => handle(new Request("https://service.invalid/v1/webhooks/authorize-net/store-a", {
+    method: "POST",
+    headers: { "x-anet-signature": "sha512=ab", "x-anet-notification-id": "n-shared" },
+    body: "{}",
+  }));
+
+  const ignored = await post();
+  assert.equal(ignored.status, 200);
+  assert.deepEqual(await ignored.json(), { received: true, ignored: true });
+
+  outcome = {};
+  const accepted = await post();
+  assert.equal(accepted.status, 200);
+  assert.deepEqual(await accepted.json(), { received: true });
+
+  outcome = new AuthorizeNetWebhookError("invalid_signature");
+  const badSig = await post();
+  assert.equal(badSig.status, 400);
+  assert.deepEqual(await badSig.json(), { error: "invalid_signature" });
+
+  outcome = new AuthorizeNetWebhookError("site_mismatch");
+  const wrongSite = await post();
+  assert.equal(wrongSite.status, 400);
+  assert.deepEqual(await wrongSite.json(), { error: "site_mismatch" });
+});
