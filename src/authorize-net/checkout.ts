@@ -99,6 +99,10 @@ export interface AuthorizeNetTransaction {
   readonly currency: string | null;
   readonly invoiceNumber: string | null;
   readonly refId: string | null;
+  /** Authorize.net `transactionType`, when the details response includes one. */
+  readonly transactionType?: string | null;
+  /** Original transaction a refund, void, or follow-on capture points at. */
+  readonly refTransId?: string | null;
 }
 
 export class AuthorizeNetError extends Error {
@@ -143,6 +147,16 @@ function responseBody(value: unknown): Record<string, unknown> {
   return body;
 }
 
+function digits(value: unknown): string | null {
+  if (typeof value === "string" && /^[0-9]+$/.test(value)) return value;
+  if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return String(value);
+  return null;
+}
+
+function transactionTypeOf(value: unknown): string | null {
+  return typeof value === "string" && /^[A-Za-z][A-Za-z0-9]{1,40}$/.test(value) ? value : null;
+}
+
 function transactionFrom(body: unknown, merchantCurrency: string): AuthorizeNetTransaction {
   const response = responseBody(body).transaction as Record<string, unknown> | undefined;
   if (!response || typeof response !== "object") throw new AuthorizeNetError("transaction_not_found");
@@ -162,6 +176,8 @@ function transactionFrom(body: unknown, merchantCurrency: string): AuthorizeNetT
     currency: merchantCurrency,
     invoiceNumber: typeof order?.invoiceNumber === "string" ? order.invoiceNumber : null,
     refId: null,
+    transactionType: transactionTypeOf(response.transactionType),
+    refTransId: digits(response.refTransId),
   };
 }
 
@@ -358,14 +374,57 @@ export function createAuthorizeNetGateway(options: {
   };
 }
 
-export function transactionOutcome(transaction: AuthorizeNetTransaction, expected: { minor: string; currency: "USD" }): "paid" | "unpaid" | "unknown" {
-  const expectedMinor = Number(expected.minor);
-  if (transaction.authAmountMinor === null || transaction.authAmountMinor !== expectedMinor ||
-      (transaction.settleAmountMinor !== null && transaction.settleAmountMinor !== expectedMinor) ||
-      transaction.currency !== expected.currency) throw new AuthorizeNetError("amount_or_currency_mismatch");
-  if (transaction.responseCode === 1 &&
-      ["capturedPendingSettlement", "settledSuccessfully"].includes(transaction.status ?? "")) return "paid";
-  if (["declined", "failed", "voided", "errored", "error", "settlementError"].includes(transaction.status ?? "")) return "unpaid";
+const REFUND_TRANSACTION_TYPES = new Set(["refundTransaction"]);
+const VOID_TRANSACTION_TYPES = new Set(["voidTransaction"]);
+const REFUND_TRANSACTION_STATUSES = new Set(["refundPendingSettlement", "refundSettledSuccessfully"]);
+const PAID_TRANSACTION_STATUSES = new Set(["capturedPendingSettlement", "settledSuccessfully"]);
+const UNPAID_TRANSACTION_STATUSES = new Set(["declined", "failed", "voided", "errored", "error", "settlementError"]);
+const MAX_SAFE_MINOR = BigInt(Number.MAX_SAFE_INTEGER);
+
+/**
+ * A checkout amount is exact positive integer cents. Floating-point conversion is not used: `Number`
+ * would collapse out-of-range minors onto a nearby value and could confirm the wrong amount.
+ */
+function exactExpectedMinor(minor: string): bigint {
+  if (!/^(0|[1-9][0-9]*)$/.test(minor)) throw new AuthorizeNetError("amount_or_currency_mismatch");
+  const value = BigInt(minor);
+  if (value <= 0n || value > MAX_SAFE_MINOR) throw new AuthorizeNetError("amount_or_currency_mismatch");
+  return value;
+}
+
+function positiveMinor(value: number | null | undefined): bigint | null {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) return null;
+  return BigInt(value);
+}
+
+function isRefundOrVoid(transaction: AuthorizeNetTransaction): boolean {
+  const type = transaction.transactionType ?? "";
+  const status = transaction.status ?? "";
+  return REFUND_TRANSACTION_TYPES.has(type) || VOID_TRANSACTION_TYPES.has(type) || REFUND_TRANSACTION_STATUSES.has(status);
+}
+
+/**
+ * `paid` and `unpaid` are decisions about a capture. `partial` is a capture settled for less than the
+ * checkout. `nonpayment` is a refund or void: it is not a payment, even when the amount matches.
+ * Neither `partial` nor `nonpayment` confirms the checkout, and neither is a second payment.
+ */
+export function transactionOutcome(transaction: AuthorizeNetTransaction, expected: { minor: string; currency: "USD" }): "paid" | "unpaid" | "unknown" | "partial" | "nonpayment" {
+  if (expected.currency !== "USD" || transaction.currency !== "USD") throw new AuthorizeNetError("amount_or_currency_mismatch");
+  const expectedMinor = exactExpectedMinor(expected.minor);
+  const auth = positiveMinor(transaction.authAmountMinor);
+  if (auth === null) throw new AuthorizeNetError("amount_or_currency_mismatch");
+  const settle = positiveMinor(transaction.settleAmountMinor);
+  if (transaction.settleAmountMinor != null && settle === null) throw new AuthorizeNetError("amount_or_currency_mismatch");
+  if (settle !== null && settle > auth) throw new AuthorizeNetError("amount_or_currency_mismatch");
+  if (isRefundOrVoid(transaction)) {
+    if (auth > expectedMinor || (settle !== null && settle > expectedMinor)) throw new AuthorizeNetError("amount_or_currency_mismatch");
+    return "nonpayment";
+  }
+  if (auth !== expectedMinor) throw new AuthorizeNetError("amount_or_currency_mismatch");
+  if (settle !== null && settle !== expectedMinor) return "partial";
+  const status = transaction.status ?? "";
+  if (transaction.responseCode === 1 && PAID_TRANSACTION_STATUSES.has(status)) return "paid";
+  if (UNPAID_TRANSACTION_STATUSES.has(status)) return "unpaid";
   return "unknown";
 }
 
@@ -528,13 +587,14 @@ export function createAuthorizeNetPaymentPort(options: {
    * Any paid try makes the checkout paid; unpaid needs every try read and unpaid. Every try is read, so a second
    * paid one is found too. A try that names another checkout or another amount (a refund made by hand, say) is
    * not this checkout's payment: it never hides a paid try, and refuses the checkout only when nothing else decides.
+   * A same-amount refund or void, and a capture settled for less than the checkout, are not payments either.
    */
   async function tries(attemptId: string, record: AuthorizeNetAttemptRecord, total: { minor: string; currency: "USD" }):
     Promise<{ paid: string[]; read: string[] } | { pending: true } | { unpaid: number }> {
     const ids = transactionsOf(record);
     const identity = await recordInvoiceReference(options.siteId, attemptId, record);
     // A shopper can be declined and pay on a second try, and Authorize.net's notices can arrive in any order.
-    let pending = false, refused: string | undefined;
+    let pending = false, held = false, refused: string | undefined;
     const paid: string[] = [], undecided: string[] = [];
     for (const id of ids) {
       let transaction;
@@ -552,11 +612,13 @@ export function createAuthorizeNetPaymentPort(options: {
         continue;
       }
       if (outcome === "paid") paid.push(transaction.id);
-      if (outcome === "unknown") { pending = true; undecided.push(id); }
+      else if (outcome === "partial" || outcome === "nonpayment") held = true;
+      else if (outcome === "unknown") { pending = true; undecided.push(id); }
     }
     // A try not yet decided stays open, to be read again even once another try made the checkout paid.
+    // A refund, void, or partial capture is decided: it is kept in `read` so a repeat is not a second payment.
     if (paid.length) return { paid, read: ids.filter(id => !undecided.includes(id)) };
-    if (pending) return { pending: true };
+    if (pending || held) return { pending: true };
     if (refused) throw new AuthorizeNetError(refused);
     return { unpaid: ids.length };
   }
@@ -592,7 +654,10 @@ export function createAuthorizeNetPaymentPort(options: {
 
   async function checkLateTry(attemptId: string, transactionId: string): Promise<void> {
     const record = read(attemptId);
-    if (!record?.paidId || record.paidId === transactionId || record.alsoPaid?.includes(transactionId) || !record.amountMinor) return;
+    // Already counted, or already decided not to be a further payment. A repeat refund, void, or partial
+    // capture must not read Authorize.net again or be recorded as another payment.
+    if (!record?.paidId || record.paidId === transactionId || record.alsoPaid?.includes(transactionId) ||
+        record.settled?.includes(transactionId) || !record.amountMinor) return;
     // A provider error is left to throw, so Authorize.net delivers the notice again later.
     const transaction = await options.gateway.getTransaction(transactionId);
     const identity = await recordInvoiceReference(options.siteId, attemptId, record);
@@ -602,6 +667,7 @@ export function createAuthorizeNetPaymentPort(options: {
     try { outcome = transactionOutcome(transaction, savedTotal(record)); }
     catch { return void remember(attemptId, [], [transactionId]); }
     if (outcome === "paid") remember(attemptId, [transaction.id], []);
+    // A refund, void, or partial capture is recorded once, so the same notice is not a second payment.
     // Still undecided at Authorize.net (held for review, say): left open, to be read again.
     else if (outcome !== "unknown") remember(attemptId, [], [transactionId]);
   }
