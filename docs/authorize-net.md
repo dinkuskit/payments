@@ -75,14 +75,17 @@ receipts, and the final payment decision.
 - Authorize.net's `getTransactionDetailsRequest` is the only source that can
   produce `paid` or terminal `unpaid`. A lost create response, a pending status,
   a browser return, and an unrecognized status remain `unknown`.
-- Details responses provide `authAmount` and, when present, `settleAmount`;
-  both are checked against the Commerce attempt amount as exact cents. A
-  refund or void may be for that amount or less and is still not `paid`. A
-  smaller settle amount on a capture stays unconfirmed, and a larger one is
-  refused. Details do not provide
-  `currencyCode`, so the adapter uses the server-owned merchant currency
-  configuration, currently restricted to USD, and fails closed for any other
-  configured currency. Currency is never inferred from a shopper response.
+- Details responses provide `authAmount`, which must match the Commerce
+  attempt amount as exact cents. If `settleAmount` is also present, it must
+  be readable as exact cents (trailing zeroes up to four decimal places are
+  allowed; fractions of a cent are never rounded). An unreadable settlement
+  amount leaves the try unconfirmed for a later lookup. A refund or void may
+  be for that amount or less and is still not `paid`. A smaller settle amount
+  on a capture stays unconfirmed, and a larger one is refused. Details do not
+  provide `currencyCode`, so the adapter uses the server-owned merchant
+  currency configuration, currently restricted to USD, and fails closed for
+  any other configured currency. Currency is never inferred from a shopper
+  response.
 - `X-ANET-Signature` is verified as HMAC-SHA512 over the original request bytes.
   A payment notice names its transaction as `payload.id`, read only when
   `payload.entityName` is `transaction`, and returns the request's `refId` as
