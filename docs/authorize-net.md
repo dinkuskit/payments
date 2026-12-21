@@ -36,7 +36,11 @@ receipts, and the final payment decision.
   without asking Authorize.net again. A try that names another checkout or
   another amount, such as a refund made by hand, is not this checkout's payment:
   it never hides a paid try, and refuses the lookup only when no other try
-  decides it.
+  decides it. A refund or void of this checkout, including one for the same
+  amount, is not a payment and not a second payment; repeating that notice
+  does not record another one. A capture settled for less than the checkout
+  stays unconfirmed. A settled amount above the authorized amount is refused.
+  Amounts are exact positive integer cents inside the safe integer range.
 - Paid twice (`payments-authorize-net-paid-twice-044`). Any further paid try is
   kept in `alsoPaid`, including one notified after the checkout was paid: the
   webhook reads it then, and a read that fails leaves the notice for
@@ -72,20 +76,28 @@ receipts, and the final payment decision.
   produce `paid` or terminal `unpaid`. A lost create response, a pending status,
   a browser return, and an unrecognized status remain `unknown`.
 - Details responses provide `authAmount`, which must match the Commerce
-  attempt amount. If `settleAmount` is also present, it must be readable and
-  match that same amount. Exact cent amounts can have trailing zeroes;
-  amounts with a fraction of a cent are never rounded. An unreadable
-  settlement amount leaves the try unconfirmed for a later lookup. Details do
-  not provide `currencyCode`, so the adapter uses the server-owned merchant
-  currency, currently restricted to USD, and fails closed for any other
-  configured currency. Currency is never inferred from a shopper response.
+  attempt amount as exact cents. If `settleAmount` is also present, it must
+  be readable as exact cents (trailing zeroes up to four decimal places are
+  allowed; fractions of a cent are never rounded). An unreadable settlement
+  amount leaves the try unconfirmed for a later lookup. A refund or void may
+  be for that amount or less and is still not `paid`. A smaller settle amount
+  on a capture stays unconfirmed, and a larger one is refused. Details do not
+  provide `currencyCode`, so the adapter uses the server-owned merchant
+  currency configuration, currently restricted to USD, and fails closed for
+  any other configured currency. Currency is never inferred from a shopper
+  response.
 - `X-ANET-Signature` is verified as HMAC-SHA512 over the original request bytes.
   A payment notice names its transaction as `payload.id`, read only when
   `payload.entityName` is `transaction`, and returns the request's `refId` as
   `payload.merchantReferenceId`, which is the store-bound invoice reference
   ([Webhooks](https://developer.authorize.net/api/reference/features/webhooks.html)).
-  After signature verification the Worker parses that invoice
-  reference and rejects cross-store or malformed references before any
+  After signature verification the Worker parses that invoice reference:
+  validly signed non-transaction events or notices with a missing or
+  non-DinkusKit `merchantReferenceId` (such as external traffic on a shared
+  Authorize.net merchant account) are ignored with HTTP `200`
+  (`{ received: true, ignored: true }`) and zero durable writes or provider
+  lookups so Authorize.net does not deactivate the webhook endpoint. Cross-store
+  references (`site_mismatch`) are rejected with HTTP `400` before any
   transactionId storage, wake insertion, or paid lookup. Replay and wake
   identity are the signed `notificationId`; a caller event ID that does not
   match is rejected before wake. A failed wake stays retryable. The webhook
@@ -105,11 +117,12 @@ receipts, and the final payment decision.
 ## Invoice reference format
 
 Authorize.net limits `refId` and `invoiceNumber` to 20 characters and accepts
-`[A-Za-z0-9._-]`. Payments encodes a store-bound reference instead of the raw
-Commerce attempt id:
+`[A-Za-z0-9._-]`, while Commerce generates 36-character UUIDs for `attemptId`
+(and Payments accepts attempt IDs up to 200 characters matching `[A-Za-z0-9._-]`).
+Payments encodes a store-bound reference instead of the raw Commerce attempt id:
 
 ```text
-{storeTag}.{attemptId}
+{storeTag}.{shortRef}
 ```
 
 Length budget (20 total; overflow fails closed, never truncates):
@@ -118,13 +131,25 @@ Length budget (20 total; overflow fails closed, never truncates):
 | --- | ---: | --- |
 | `storeTag` | 8 | Lowercase hex of the first 4 bytes of `SHA-256(UTF-8 siteId)` |
 | separator | 1 | Literal `.` |
-| `attemptId` | 1..11 | Commerce attempt id; `[A-Za-z0-9._-]` |
+| `shortRef` | 1..11 | Durable adapter-owned invoice code; `[A-Za-z0-9._-]` |
 
-Malformed or legacy bare attempt ids (no store tag) are rejected with no
-durable writes. Colliding attempt ids across two stores cannot apply a validly
-signed notification to the wrong store: the store tag in the signed body must
-match both the URL `siteId` and the stored attempt's site before any
-transactionId or wake write.
+Each new checkout attempt reserves a collision-checked 1-to-1 mapping between
+`shortRef` and its full Commerce `attemptId` (stored on the attempt record and
+indexed in `authorize_net_invoice_refs`). Short attempt IDs (`<= 11` chars)
+reuse `attemptId` as `shortRef` when unoccupied; longer IDs such as
+36-character UUIDs allocate an 11-character random base62 `shortRef`. Pre-upgrade
+legacy records created with `<= 11`-character attempt IDs and no stored
+`shortRef` remain readable across lookups, pay-page refreshes, and signed
+webhooks.
+
+Validly signed notices carrying non-DinkusKit, missing, or legacy bare
+references (no valid `{storeTag}.{shortRef}`) are ignored with HTTP `200`
+(`{ received: true, ignored: true }`) and zero durable writes so shared
+Authorize.net merchant accounts (for example, an existing storefront or virtual
+terminal alongside DinkusKit) do not trigger webhook deactivation. Colliding
+references across two stores cannot apply a validly signed notification to the
+wrong store: the store tag in the signed body must match both the URL `siteId`
+and the stored attempt's site before any transactionId or wake write.
 
 ## Proof boundary
 

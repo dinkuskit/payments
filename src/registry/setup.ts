@@ -2,7 +2,7 @@ import { decodeDiagnostics, type ConnectionDiagnostics } from "../connection-dia
 import { BUSINESS_COUNTRIES } from "../business-country.js";
 import type { PaidTwiceNotice } from "../paid-twice.js";
 import { describeStatusCheckFailure } from "./check-failure.js";
-import type { PassRefusal, SetupRefusal } from "./connection.js";
+import type { FailureMessage, PassRefusal, SetupRefusal } from "./connection.js";
 import {
   decodeStatus,
   type PaymentsStatus,
@@ -126,7 +126,19 @@ function describeSetupRefusal(refusal: unknown): string {
     : "Payments refused Stripe setup. No Stripe account was created. Select Check connection to try again.";
 }
 
-function connectionStep(status: PaymentsStatus | null, connectionState?: string, diagnostics?: ConnectionDiagnostics, checkFailure?: unknown, pendingChecked = false, refusal?: unknown): SetupStep {
+const FAILURE_TEXT: Record<FailureMessage, string> = {
+  restart_required:
+    "Your DinkusKit connection attempt failed or expired. Select Connect again to start a fresh connection.",
+  connection_unavailable:
+    "Your DinkusKit connection couldn't be completed because the connection service is unavailable. Select Connect again to try again.",
+};
+function describeConnectionFailure(message: unknown): string {
+  return typeof message === "string" && Object.hasOwn(FAILURE_TEXT, message)
+    ? FAILURE_TEXT[message as FailureMessage]
+    : FAILURE_TEXT.restart_required;
+}
+
+function connectionStep(status: PaymentsStatus | null, connectionState?: string, diagnostics?: ConnectionDiagnostics, checkFailure?: unknown, pendingChecked = false, refusal?: unknown, failureMessage?: unknown): SetupStep {
   if (connectionState === "provider_identity") {
     return { title: "Connect payments", status: "incomplete", description: "The identity diagnostic does not refresh payment readiness. Use Check connection to check setup status." };
   }
@@ -177,6 +189,9 @@ function connectionStep(status: PaymentsStatus | null, connectionState?: string,
   }
   if (connectionState === "connecting") {
     return { title: "Connect payments", status: "incomplete", description: "Your DinkusKit sign-in is still finishing. Select Continue to check it again." };
+  }
+  if (connectionState === "failed") {
+    return { title: "Connect payments", status: "incomplete", description: describeConnectionFailure(failureMessage) };
   }
   if (connectionState === "setup_refused") {
     return { title: "Connect payments", status: "incomplete", description: describeSetupRefusal(refusal) };
@@ -264,6 +279,7 @@ export function projectSetupScreen(input: unknown, diagnostics?: ConnectionDiagn
   let checkFailure: unknown;
   let pendingChecked = false;
   let refusal: unknown;
+  let failureMessage: unknown;
   if (typeof input === "object" && input !== null && !Array.isArray(input)) {
     const projection = input as Partial<StatusProjection>;
     if (typeof (input as { state?: unknown }).state === "string") {
@@ -271,6 +287,7 @@ export function projectSetupScreen(input: unknown, diagnostics?: ConnectionDiagn
       checkFailure = (input as { checkFailure?: unknown }).checkFailure;
       pendingChecked = (input as { checked?: unknown }).checked === true;
       refusal = (input as { refusal?: unknown }).refusal;
+      failureMessage = (input as { message?: unknown }).message;
     }
     if (projection.availability === "available") {
       try {
@@ -282,7 +299,7 @@ export function projectSetupScreen(input: unknown, diagnostics?: ConnectionDiagn
   }
 
   const steps: [SetupStep, SetupStep] = [
-    connectionStep(status, connectionState, diagnostics, checkFailure, pendingChecked, refusal),
+    connectionStep(status, connectionState, diagnostics, checkFailure, pendingChecked, refusal, failureMessage),
     testOrderStep(status, connectionState),
   ];
   // Ready to sell needs a verified live connection and a saved TEST order, which
@@ -386,11 +403,13 @@ export function renderSetupScreen(input: unknown, { invalidCountry = false } = {
   const nested = input && typeof input === "object" && "state" in input && "status" in input ? input.status : input;
   const lastChecked = lastCheckedProjection(input);
   const projection = lastChecked?.projection ?? projectSetupScreen(nested, input && typeof input === "object" && "diagnostics" in input ? input.diagnostics as ConnectionDiagnostics : undefined);
-  const banner = lastChecked
-    ? { ...BANNERS[projection.overall], description: `Last checked ${utcTime(lastChecked.at)}. Select Connect again to check the current payment status.` }
-    : BANNERS[projection.overall];
   const state = typeof input === "object" && input !== null && !Array.isArray(input) &&
     typeof (input as { state?: unknown }).state === "string" ? (input as { state: string }).state : "disconnected";
+  const banner = lastChecked
+    ? { ...BANNERS[projection.overall], description: `Last checked ${utcTime(lastChecked.at)}. Select Connect again to check the current payment status.` }
+    : state === "failed"
+      ? { description: "Couldn't complete your DinkusKit connection. See Connect payments and select Connect again.", variant: "error" as const }
+      : BANNERS[projection.overall];
   const refusal = input && typeof input === "object" ? (input as { refusal?: unknown }).refusal : undefined;
   // A missing or refused key is fixed by Connect again, which hands over a new one.
   const keyProblem = state === "store_key_required" || state === "pass_refused" && (refusal === "invalid_store_key" || refusal === "site_mismatch");
@@ -419,7 +438,7 @@ export function renderSetupScreen(input: unknown, { invalidCountry = false } = {
     typeof linkExpiresAt === "number" && Number.isSafeInteger(linkExpiresAt)
     ? `Select Continue setup at Stripe. This Stripe link works once and expires ${utcTime(linkExpiresAt)}. If the link no longer works, select Get a new Stripe link. When you're done at Stripe, select Check connection.`
     : undefined;
-  const actionLabel = action === "finish_setup" ? "Finish setup" : action === "continue" ? "Continue" : action === "check" ? "Check connection" : keyProblem ? "Connect again" : state === "action_required" || state === "pass_refused" ? "Sign in again" : "Connect";
+  const actionLabel = action === "finish_setup" ? "Finish setup" : action === "continue" ? "Continue" : action === "check" ? "Check connection" : keyProblem || state === "failed" ? "Connect again" : state === "action_required" || state === "pass_refused" ? "Sign in again" : "Connect";
   const supportReference = (state === "ready" || state === "processor_setup") && input && typeof input === "object" && "diagnostics" in input
     ? setupSupportReference(statusValue, input.diagnostics) : undefined;
   const connectedTo = state === "ready" ? describeConnectedTo((input as { connectedTo?: unknown }).connectedTo) : undefined;

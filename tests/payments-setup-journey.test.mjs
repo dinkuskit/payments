@@ -196,11 +196,6 @@ test("runPaymentsSetupJourney completes Connect -> Authorize -> Continue -> Chec
             ctx,
           );
           assert.equal(proofRes.status, 200);
-          const controlEntry = await store.kv.getVersioned("state:registry-v2-control");
-          await store.kv.compareAndSet("state:registry-v2-control", controlEntry.revision, {
-            ...controlEntry.value,
-            nextPollAt: 0,
-          });
           approved = true;
         },
       },

@@ -714,10 +714,10 @@ test("compiled beta Registry installation identity (r_sffx6l4z6mpqliki) uses bet
   }
 });
 
-test("compiled page load after DinkusKit's Approve finishes sign-in and shows the connection", async () => {
+test("compiled page load after DinkusKit's Approve finishes sign-in immediately without waiting for poll interval", async () => {
   const f = await fixture(); const { host } = f;
   try {
-    await f.prepareStart("approved-on-return"); await f.action("connect"); await f.pollDue();
+    await f.prepareStart("approved-on-return"); await f.action("connect");
     await f.prepareExchange();
     const page = JSON.stringify(await f.page());
     assert.match(page, /Connected: Stripe test mode\. Test card payments work at checkout/);
@@ -729,8 +729,10 @@ test("compiled Continue pressed inside the poll interval waits it out within ten
   const f = await fixture(); const { host } = f;
   const calls: string[] = [];
   try {
-    // prepareStart answers interval 1, so the poll is about a second away.
+    // prepareStart answers interval 1; a first pending check sets nextPollAt about a second away.
     await f.prepareStart("continue-early"); await f.action("connect");
+    await host.http.respond(`${CONNECT}/token`, Response.json({ error: "authorization_pending" }, { status: 400 }));
+    assert.match(JSON.stringify(await f.page()), /DinkusKit hasn't recorded your approval yet/);
     await f.prepareExchange();
     for (const name of ["kvGet", "kvSet", "kvGetVersioned", "kvCompareAndSet", "settingsGetVersioned", "settingsCompareAndSet", "httpFetch"] as const) {
       const original = PluginBridge.prototype[name];
@@ -745,7 +747,7 @@ test("compiled Continue pressed inside the poll interval waits it out within ten
     const page = JSON.stringify(await f.action("continue"));
     assert.match(page, /Connected: Stripe test mode\. Test card payments work at checkout/);
     assert.equal(calls.length, 10);
-    assert.equal(host.http.requests().filter(r => r.url.endsWith("/token")).length, 1);
+    assert.equal(host.http.requests().filter(r => r.url.endsWith("/token")).length, 2);
   } finally { vi.restoreAllMocks(); await host.dispose(); }
 });
 

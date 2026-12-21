@@ -13,11 +13,11 @@ Payments connects a store to its server-selected processor. It owns provider tra
 
 One provider is active per store. A shopper cannot select a processor in checkout input, and an unknown provider does not trigger fallback to another one. The inspected code includes Stripe and Authorize.net adapters, with USD integer minor units and no currency conversion. An adapter's presence does not qualify its owner setup or release.
 
-On Stripe's payment page each item shows its name, with the quantity when there is more than one ("Wrong Turn Tee × 2"), and the shopper's choices in grey beneath it, such as "Size: M". Items without options have no grey line. When the store collects sales tax with the Tax plugin, Commerce works out the tax and Stripe's page shows it as one **Sales tax** line after shipping. Authorize.net's hosted page shows only the order total; the tax inside it is sent as the transaction's tax, so it appears on the Authorize.net receipt and in its reports. A checkout with no tax shows no tax line.
+On Stripe's payment page each item shows its name, with the quantity when there is more than one ("Wrong Turn Tee × 2"), and the shopper's choices in grey beneath it, such as "Size: M". Items without options have no grey line. Items discounted to $0.00 on a paid order still appear as $0.00 lines so Stripe's page and receipt match the order. When the store collects sales tax with the Tax plugin, Commerce works out the tax and Stripe's page shows it as one **Sales tax** line after shipping. Authorize.net's hosted page shows only the order total; the tax inside it is sent as the transaction's tax, so it appears on the Authorize.net receipt and in its reports. A checkout with no tax shows no tax line.
 
 ## Release scope
 
-This reference describes Payments `{{version}}`, released on the EmDash Registry as `dinkus-payments` on {{release_date}} (tag `v{{version}}`). It is built and tested on EmDash `1.6.0` and also runs on `1.5.0`. Changes merged after that release are not described here until they ship in a stable release.
+This reference describes Payments `{{version}}`, released on the EmDash Registry as `dinkus-payments` on {{release_date}} (tag `v{{version}}`). It is built and tested on EmDash `1.7.1` and also runs on `1.5.0` and `1.6.0`. Changes merged after that release are not described here until they ship in a stable release.
 
 The Registry plugin, hosted Payments service and DinkusKit account service have separate versions. A connected account does not prove that a particular plugin version is installed or that live payments are enabled.
 
@@ -35,13 +35,13 @@ When **Continue setup at Stripe** is shown, use that link to open Stripe. It wor
 
 A verified Stripe test connection shows **Connected: Stripe test mode**. Shoppers can then pay with Stripe test cards; real customer payments need a live Stripe connection. Until a check has run, the page shows "Payment status not checked", and "Not ready to sell" means a step is still incomplete.
 
-If DinkusKit.com no longer knows the plugin's key, for example after Disconnect on DinkusKit.com, or the key belongs to another store, the page asks you to Connect again. Changing your Stripe setup needs a fresh DinkusKit sign-in on the page, through **Sign in again**; checkout does not use that sign-in.
+If a DinkusKit connection attempt fails or cannot reach the connection service, the page says so and offers **Connect again** to start a fresh connection. If a pending first connection expires before approval, the page asks for a fresh sign-in through **Sign in again**. If DinkusKit.com no longer knows the plugin's key, for example after Disconnect on DinkusKit.com, or the key belongs to another store, the page asks you to Connect again. Changing your Stripe setup needs a fresh DinkusKit sign-in on the page, through **Sign in again**; checkout does not use that sign-in.
 
 One provider is active per store. Authorize.net connection checks are not supported in this release, so an Authorize.net connection cannot be verified on this page. Use the Stripe TEST path for the first test order.
 
 ## When an Authorize.net checkout is paid twice
 
-If Authorize.net takes payment more than once for one checkout, for example from two browser tabs, Payments keeps every payment on record and counts the first as the checkout's payment, so Commerce makes one order. The Payments page then shows **This checkout was paid twice** with the amount, every transaction number and which one Payments counts. If Authorize.net is briefly unavailable, Payments checks again over the next few days, so a second payment still shows up. Refund the extra payment yourself in the Authorize.net merchant interface; Payments never refunds on its own. The notice stays on the page for 90 days, inside Authorize.net's 120-day refund limit. Stripe checkouts can't be paid twice.
+If Authorize.net takes payment more than once for one checkout, for example from two browser tabs, Payments keeps every payment on record and counts the first as the checkout's payment, so Commerce makes one order. The Payments page then shows **This checkout was paid twice** with the amount, every transaction number and which one Payments counts. If Authorize.net is briefly unavailable, Payments checks again over the next few days, so a second payment still shows up. Refund the extra payment yourself in the Authorize.net merchant interface; Payments never refunds on its own. The notice stays on the page for 90 days, inside Authorize.net's 120-day refund limit. A refund, a void, or a capture for less than the checkout is not another payment, and repeating that notice does not add it again. Stripe checkouts can't be paid twice.
 
 ## When a test order counts
 

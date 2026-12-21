@@ -217,6 +217,19 @@ jobs:
       RELEASE_APP_ID: ${{ secrets.RELEASE_APP_ID }}
       RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
 
+  # Mirrors the verified version tag to @dinkuskit/payments on npm via OIDC Trusted Publishing
+  # once the primary EmDash Registry publish succeeds.
+  publish-npm:
+    name: Publish @dinkuskit/payments to npm from the version tag
+    needs: [release-tag, publish-emdash]
+    uses: dinkuskit/.github/.github/workflows/npm-publish.yml@93b06d027d6041d119c7b07643074a3551a16cc5
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      version: ${{ needs.release-tag.outputs.version }}
+      release_mode: ${{ needs.release-tag.outputs.release_mode }}
+
   # A beta that a tag run just published is tested at once: this presses dinkuskit/live-journeys' "Live
   # journeys" button, which updates the beta store, beta.sm0ky.dev, to that beta once the Registry
   # offers it and runs the @running journeys there. The run's name carries the beta, its page shows

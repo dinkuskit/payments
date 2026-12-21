@@ -115,6 +115,7 @@ type Control = {
   // Status read with the new grant's token, saved with the grant itself.
   lastStatus?: { checkedAt: number; status: unknown };
 };
+export type FailureMessage = "restart_required" | "connection_unavailable";
 export type RegistryFlowResult =
   | { state: "provider_identity"; providerIdentity: ProviderIdentityDiagnostic }
   | { state: "unconfigured" | "disconnected" | "connecting" | "ready" | "checking" | "recovery_required"; receipt?: ProofReceipt; status?: unknown; diagnostics?: ConnectionDiagnostics; signIn?: true; detailSignIn?: true; connectedTo?: ConnectedTo }
@@ -128,7 +129,7 @@ export type RegistryFlowResult =
   | { state: "setup_unconfirmed"; checkFailure?: StatusCheckFailure }
   | { state: "processor_setup"; onboardingUrl: string; expiresAt: number; status?: unknown; diagnostics?: ConnectionDiagnostics }
   | { state: "pending"; verificationUri: string; interval: number; expiresAt: number; checked?: true }
-  | { state: "failed"; message: "restart_required" | "connection_unavailable" };
+  | { state: "failed"; message: FailureMessage };
 
 export function canonicalOrigin(value: string, testOrigin?: string): string | null {
   try {
@@ -259,7 +260,8 @@ export function createRegistryConnection(options: {
       const fresh = await current();
       if (fresh?.revision !== reservation.revision) return failure();
       if (!(await options.settings.compareAndSet(STATE_SETTING, stored?.revision ?? null, value)).applied) return fail(reservation);
-      const next: Control = { ...c, phase: "pending", expiresAt, interval, nextPollAt: now() + interval * 1000,
+      // First page load after Approve polls immediately; still-pending replies enforce interval.
+      const next: Control = { ...c, phase: "pending", expiresAt, interval, nextPollAt: 0,
         secretHash: await sha256(value), verificationUri: body.verification_uri as string,
         receipt: { version: 2, site_id: siteId, connection_id: connectionId, challenge: body.challenge,
           client_id: REGISTRY_CLIENT_ID, service: REGISTRY_SERVICE, site_origin: origin,
@@ -517,7 +519,7 @@ export function createRegistryConnection(options: {
           // whose verifier is already saved. Only while this reservation still holds.
           if (!holding(c) || (await current())?.revision !== mine.revision) return fail(mine);
           if (!(await options.settings.compareAndSet(STATE_SETTING, stored?.revision ?? null, flow)).applied) return fail(mine);
-          const next: Control = { ...c, phase: "pending", expiresAt, interval, nextPollAt: now() + interval * 1000, secretHash: await sha256(flow) };
+          const next: Control = { ...c, phase: "pending", expiresAt, interval, nextPollAt: 0, secretHash: await sha256(flow) };
           return (await options.kv.compareAndSet(CONTROL_KEY, mine.revision, next)).applied ? pending(next) : failure();
         }
         // Any other refusal ends this attempt, so Connect or Finish setup starts afresh.
