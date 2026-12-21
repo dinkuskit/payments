@@ -513,8 +513,9 @@ test("beta proof gate requires exact version token and explicit passing @running
   for (const passing of [
     "https://github.com/dinkuskit/live-journeys/actions/runs/100 (0.9.0-beta.8 @running pass)",
     "run-100 (v0.9.0-beta.8 @running pass; 0 failures)",
-    "run-100 (0.9.0-beta.8 @running passed; failed=0, 0 errors, exit code 0)",
-    "run-100 (0.9.0-beta.8 @running pass; no failures)",
+    "run-100 (0.9.0-beta.8 @running pass; 0 failures; 0 skipped)",
+    "run-100 (0.9.0-beta.8 @running passed; failed=0, 0 errors, skipped=0, 0 aborted, 0 timed out, exit code 0)",
+    "run-100 (0.9.0-beta.8 @running pass; no failures; no skipped)",
   ]) {
     assert.equal(proofRefIndicatesFailure(passing), false, passing);
     assert.equal(evaluateBetaProofRef(passing, "0.9.0-beta.8").ok, true, passing);
@@ -538,9 +539,12 @@ test("beta proof gate requires exact version token and explicit passing @running
     "0.9.0-beta.8 @running not pass",
     "0.9.0-beta.8 @running pass; 1 failure",
     "0.9.0-beta.8 @running pass; 10 failures",
+    "0.9.0-beta.8 @running pass; 1 skipped",
+    "0.9.0-beta.8 @running pass; skipped=1",
     "0.9.0-beta.8 @running pass; failed=01",
     "0.9.0-beta.8 @running pass; exit code 1",
     "0.9.0-beta.8 @running pass; conclusion=cancelled",
+    "0.9.0-beta.8 @running pass; conclusion=skipped",
   ]) {
     const res = validateBetaPromotionGate({ ...base, proofRef: failed });
     assert.equal(res.ok, false, failed);

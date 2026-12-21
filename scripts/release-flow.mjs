@@ -564,7 +564,7 @@ export function parseBetaProofRecord(text) {
 }
 
 const ZERO_FAILURE_COUNT_PATTERN =
-  /(?<![0-9A-Za-z._-])(?:0(?![0-9.])\s+(?:fail(?:ed|ure|ures|ing)?|error(?:s)?|cancel(?:led|ed)?)|(?:fail(?:ed|ure|ures)?|error(?:s)?|cancel(?:led|ed)?)\s*[:=]\s*0(?![0-9.])|no\s+(?:fail(?:ed|ure|ures)?|error(?:s)?))\b/gi;
+  /(?<![0-9A-Za-z._-])(?:0(?![0-9.])\s+(?:fail(?:ed|ure|ures|ing)?|error(?:s)?|cancel(?:led|ed)?|aborted|timed[_ -]?out|timeout(?:s)?|skipped)|(?:fail(?:ed|ure|ures)?|error(?:s)?|cancel(?:led|ed)?|aborted|timed[_ -]?out|timeout(?:s)?|skipped)\s*[:=]\s*0(?![0-9.])|no\s+(?:fail(?:ed|ure|ures)?|error(?:s)?|cancel(?:led|ed)?|aborted|timed[_ -]?out|timeout(?:s)?|skipped))\b/gi;
 
 // Whole-token version match (optional leading "v") so "0.9.0-beta.80" never satisfies "0.9.0-beta.8".
 export function proofRefNamesExactVersion(proofRef, betaVersion) {
