@@ -9,7 +9,7 @@ their own SAQ; this page is not a compliance attestation.
 
 | Boundary | Where it is enforced | Proof |
 | --- | --- | --- |
-| Card entry happens only on Authorize.net's canonical Accept Hosted page, reached by a full-page POST: `https://test.authorize.net/payment/payment` in test mode, `https://accept.authorize.net/payment/payment` in live mode. | `authorizeNetEndpoints`, the pay page (`form-action` limited to the two Authorize.net origins, `frame-ancestors 'none'`), `assertAcceptHostedFormUrl` | `tests/authorize-net-saq-a.test.mjs` |
+| Card entry happens only on Authorize.net's canonical Accept Hosted page, reached by a full-page POST: `https://test.authorize.net/payment/payment` in test mode, `https://accept.authorize.net/payment/payment` in live mode. | `authorizeNetEndpoints`, the pay page (`form-action` limited to that mode's Authorize.net origin, `frame-ancestors 'none'`), `assertAcceptHostedFormUrl` | `tests/authorize-net-saq-a.test.mjs` |
 | The hosted payment request carries no card or bank fields and no iframe communicator; its return and cancel pages are HTTPS pages on the store's own origins. | `createAuthorizeNetGateway`, `assertFullPageHostedPaymentRequest`, `assertMerchantReturnUrl` | same |
 | `X-ANET-Signature` is exactly `sha512=` plus 128 uniformly upper- or lower-case hex digits, verified with WebCrypto's constant-time HMAC-SHA512 verify over the raw request bytes before the body is parsed. | `verifyAnetSignature`, `verifyAuthorizeNetWebhook` | same |
 | A signed `notificationId` is accepted once; a caller event ID that differs from it is refused. | `verifyAuthorizeNetWebhook` | same |

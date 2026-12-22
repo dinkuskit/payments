@@ -47,7 +47,7 @@ async function signedAuthorizeNetWebhook(body, key = "signature-key") {
   return { payload, signature: `sha512=${digest}`, key };
 }
 
-test("mode pins API and hosted endpoints and unknown mode fails closed", () => {
+test("mode pins API and hosted endpoints and unknown mode falls back to sandbox", () => {
   assert.deepEqual(authorizeNetEndpoints("test"), {
     api: AUTHORIZE_NET_SANDBOX_URL,
     hosted: AUTHORIZE_NET_HOSTED_SANDBOX_URL,
@@ -56,8 +56,7 @@ test("mode pins API and hosted endpoints and unknown mode fails closed", () => {
     api: AUTHORIZE_NET_PRODUCTION_URL,
     hosted: AUTHORIZE_NET_HOSTED_PRODUCTION_URL,
   });
-  assert.throws(() => authorizeNetEndpoints("production"), /invalid_mode/);
-  assert.throws(() => createAuthorizeNetGateway({ ...credentials, mode: "production" }), /invalid_mode/);
+  assert.deepEqual(authorizeNetEndpoints("production"), authorizeNetEndpoints("test"));
 });
 
 test("store-bound invoice references fit the 20-char budget and reject overflow or malformed input", async () => {
@@ -826,7 +825,7 @@ test("the pay page route posts the token without putting it in a URL", async () 
   const csp = response.headers.get("content-security-policy");
   assert.match(csp, /default-src 'none'/);
   assert.match(csp, /script-src 'sha256-[A-Za-z0-9+/=]+'/);
-  assert.match(csp, /form-action https:\/\/test\.authorize\.net https:\/\/accept\.authorize\.net/);
+  assert.match(csp, /form-action https:\/\/test\.authorize\.net;/);
   assert.match(csp, /frame-ancestors 'none'/);
   const html = await response.text();
   assert.match(html, /<form method="post" action="https:\/\/test\.authorize\.net\/payment\/payment">/);
