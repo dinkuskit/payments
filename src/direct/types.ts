@@ -96,6 +96,8 @@ export interface DirectAttemptRecord extends SettlementIdentity, LeasedRecord {
   sessionExpiresAt: number | null;
   /** The provider's payment ID, once known. */
   paymentId: string | null;
+  /** Epoch ms from which settled Authorize.net batches are still to be read for another payment. Missing until one call could not read them all. */
+  scannedTo?: number;
   status: DirectAttemptStatus;
   /** Why the attempt is unclear, was not created, or needs review. */
   reason: string | null;

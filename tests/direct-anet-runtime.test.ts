@@ -266,12 +266,12 @@ test("every Authorize.net route stays inside EmDash's 30 calls, at its worst", a
   const started = Date.now() - 5 * DAY;
   await measure("start", () => host.call("settlement/start", anetInput()));
   const { invoiceRef } = (await host.rows()).attempts[0].data as { invoiceRef: string };
-  // Two full pages of other payments, five settled batches, and this checkout's payments only in the last one.
+  // Two pages of other payments, the second one short of full, five settled batches, and this checkout's payments only in the last one.
   const open = { createdAt: new Date(started).toISOString(), dueAt: new Date().toISOString(), sessionExpiresAt: Math.floor(Date.now() / 1000) - 1 };
   for (let index = 0; index < 2; index += 1) host.anet.add({ invoice: invoiceRef, status: "voided", submittedAt: started });
   const payments = [0, 1].map(() => host.anet.add({ invoice: invoiceRef, submittedAt: started, batchId: "105", status: "settledSuccessfully", settledAt: started + 105_000 }));
   for (let batch = 101; batch < 105; batch += 1) host.anet.add({ invoice: "other", submittedAt: started, batchId: String(batch), status: "settledSuccessfully", settledAt: started + batch * 1000 });
-  for (let index = 0; index < 1999; index += 1) host.anet.add({ invoice: "other", submittedAt: Date.now() });
+  for (let index = 0; index < 1996; index += 1) host.anet.add({ invoice: "other", submittedAt: Date.now() });
   await age(host, "attempts", open);
   const paid = await measure("start, form ran out, payment only in the fifth settled batch", () => host.call<AnetStartResult>("settlement/start", anetInput()));
   assert.deepEqual([paid.outcome, paid.reason, paid.formToken], ["paid", "paid_twice", null]);
@@ -290,6 +290,14 @@ test("every Authorize.net route stays inside EmDash's 30 calls, at its worst", a
   assert.equal(blind.ok ? "accepted" : blind.code, "AUTHORIZE_NET_UNAVAILABLE", "the store answers 5xx, and it comes again");
 
   assert.equal((await verify(host)).outcome, "paid");
+
+  // A third payment in a sixth batch: where the first look stopped is saved, and the next one goes on from there.
+  host.anet.add({ invoice: invoiceRef, submittedAt: started, batchId: "106", status: "settledSuccessfully", settledAt: started + 106_000 });
+  const first = await measure("verify, six settled batches", () => verify(host));
+  assert.deepEqual([first.outcome, first.more, kinds(first.events).filter(kind => kind === "capture").length], ["paid", true, 2]);
+  assert.equal((await host.rows()).attempts[0].data.scannedTo, Math.floor((started + 106_000) / 1000) * 1000);
+  const second = await measure("verify again, from the sixth", () => verify(host));
+  assert.deepEqual([second.outcome, second.more, kinds(second.events).filter(kind => kind === "capture").length], ["paid", false, 3]);
 
   await measure("reverse", () => host.call("settlement/reverse", { commandId: "refund-1", attemptId, amountMinor: 100 }));
   await host.fixtures.plugin.storage("operations", "refund-1", {

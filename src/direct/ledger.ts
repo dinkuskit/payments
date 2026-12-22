@@ -338,7 +338,7 @@ const unleased = (now: number): Partial<LeasedRecord> => {
 export type Progress<T> =
   T extends ReversalOperationRecord ? Partial<Pick<ReversalOperationRecord, "status" | "providerOpId" | "sentAt" | "reason">>
   : T extends DirectAttemptRecord ? Partial<Pick<DirectAttemptRecord,
-      "status" | "paymentId" | "sentAt" | "sessionId" | "sessionUrl" | "sessionCreatedAt" | "sessionExpiresAt" | "reason">>
+      "status" | "paymentId" | "sentAt" | "sessionId" | "sessionUrl" | "sessionCreatedAt" | "sessionExpiresAt" | "scannedTo" | "reason">>
   : Record<string, never>;
 
 type FieldChecks = Record<string, (value: unknown) => boolean>;
@@ -347,7 +347,7 @@ const isStatusIn = (statuses: readonly string[]) => (value: unknown) => hasText(
 const isCountOrNull = (value: unknown) => value === null || isCount(value);
 const ATTEMPT_PROGRESS: FieldChecks = {
   status: isStatusIn(DIRECT_ATTEMPT_STATUSES), paymentId: isTextOrNull, sentAt: isTextOrNull, sessionId: isTextOrNull,
-  sessionUrl: isTextOrNull, sessionCreatedAt: isCountOrNull, sessionExpiresAt: isCountOrNull, reason: isTextOrNull,
+  sessionUrl: isTextOrNull, sessionCreatedAt: isCountOrNull, sessionExpiresAt: isCountOrNull, scannedTo: isCount, reason: isTextOrNull,
 };
 const REVERSAL_PROGRESS: FieldChecks = {
   status: isStatusIn(REVERSAL_OPERATION_STATUSES), providerOpId: isTextOrNull, sentAt: isTextOrNull, reason: isTextOrNull,

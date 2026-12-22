@@ -77,13 +77,22 @@ Each checkout has its own 20-character `invoiceRef`, sent as `invoiceNumber` and
 `refId`. Authorize.net has no search by either, so Payments reads the held
 list, the unsettled list, and the batches settled since the checkout started, then
 reads the transaction itself. A list too long to finish is never "nobody paid":
-the attempt stays `unknown`, and goes to `review` once the checkout is over.
+the attempt stays `unknown`, and goes to `review` once the checkout is over. One
+that shrinks while it is read, with nothing found but declined tries, is read
+again.
 
 - **Held payments** (response code 4, `FDSPendingReview`,
   `FDSAuthorizedPendingReview`) are never paid. `outcome` is `unknown` with the
   reason `held_for_review`, and the attempt is due again in 15 minutes.
 - **Paid twice.** Every further payment gets its own `capture` event, and the
   reason is `paid_twice`. Refund the extra one in the Merchant Interface.
+- **Too much to read in one call.** One call reads up to five pages of settled
+  batches. For a paid checkout, `settlement/verify` then answers `paid` with
+  `more: true`, and the next call goes on from the batch where this one stopped.
+  If asking again at once can't get further, such as with more than 2,000
+  unsettled payments, it answers `review` with the reason `lookup_incomplete`,
+  still with every `capture` event, and is due again a day later. So is a paid
+  checkout with another payment that is still held or settling.
 - **Expired** is said only 5 minutes after the last form stopped working, with
   every list read to its end. Money that turns up later is still recorded.
 
@@ -143,4 +152,5 @@ Codes that differ from Stripe's: `AUTHORIZE_NET_UNAVAILABLE`,
 4. That an approved hold reports response code 1. Until it does, it stays held.
 5. That the held list and `getMerchantDetailsRequest` answer as documented, and
    that `totalNumInResultSet` counts what the list shows. If it counts more, a
-   checkout nobody paid stays `unknown` instead of ending.
+   checkout nobody paid stays `unknown` instead of ending, and a paid one that is
+   looked up keeps answering `more: true`.

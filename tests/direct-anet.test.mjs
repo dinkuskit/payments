@@ -727,6 +727,176 @@ test("a list that shrinks between two pages is read again, not taken for complet
   assert.equal((await f.service.verify(id)).outcome, "paid");
 });
 
+test("a list that shrinks behind a declined try never reads as nobody paid", async () => {
+  // Ours is the oldest of 1,001, or is followed by a page full of payments made before this checkout.
+  for (const older of [0, 1000]) {
+    const f = await store();
+    await f.service.start(anetInput());
+    for (let index = 0; index < older; index += 1) f.anet.add({ invoice: "other", submittedAt: NOW - HOUR });
+    const payment = f.anet.pay({ submittedAt: NOW });
+    for (let index = 0; index < 999; index += 1) f.anet.add({ invoice: "other", submittedAt: NOW + 1000 });
+    f.anet.pay({ status: "declined", code: 2, submittedAt: NOW + 2000 });
+    f.at.now += HOUR;
+    // One newer payment settles after the first page was read, which moves ours onto it.
+    f.anet.after = request => { if (request.name === "getUnsettledTransactionListRequest" && !request.body.status) { f.anet.after = undefined; Object.assign(f.anet.transactions.at(-2), { batchId: "9", settledAt: f.at.now, status: "settledSuccessfully" }); } };
+    const moved = await f.service.verify(id);
+    assert.deepEqual([moved.outcome, moved.reason, moved.more, f.saved("attempts")[0].status], ["unknown", "list_incomplete", true, "open"], `${older} older`);
+    const answer = await f.service.verify(id);
+    assert.deepEqual([answer.outcome, answer.events[0].evidence.providerOpId], ["paid", payment.transId]);
+  }
+});
+
+test("a second payment in the sixth settled batch is found by asking again, and the first is told meanwhile", async () => {
+  for (const [what, ask] of [["verify", f => f.service.verify(id)],
+    // Another notice in between doesn't end the search.
+    ["notice", async f => (await f.service.webhook(event("authcapture.created", f.payment))).result]]) {
+    const f = await paid();
+    const held = f.anet.hold();
+    f.anet.settle();
+    for (let day = 2; day <= 6; day += 1) {
+      f.at.now += DAY;
+      f.anet.add({ invoice: "other" });
+      // Approved at last, and its notice is lost.
+      if (day === 6) Object.assign(held, { status: "capturedPendingSettlement", code: 1 });
+      f.anet.settle();
+    }
+    const first = await f.service.verify(id);
+    const [row] = f.saved("attempts");
+    assert.deepEqual([first.outcome, first.more, first.events.map(item => item.evidence.providerOpId)], ["paid", true, [f.payment.transId]], what);
+    assert.deepEqual([Date.parse(row.dueAt) - f.at.now, row.scannedTo], [MINUTE, f.at.now], "still due, from the sixth batch on");
+    f.anet.requests.length = 0;
+    // At once, in the very second that batch settled.
+    const answer = await ask(f);
+    assert.deepEqual([answer.outcome, answer.reason, answer.more, kinds(answer)], ["paid", "paid_twice", false, ["capture", "capture"]], what);
+    assert.equal(answer.events[1].evidence.providerOpId, held.transId);
+    assert.equal(f.anet.count("getTransactionListRequest"), 1, "batches already read are not read again");
+    assert.equal(f.saved("attempts")[0].dueAt, null);
+  }
+});
+
+test("a batch settled one second before the place to go on from is not read again", async () => {
+  const f = await paid();
+  f.at.now += MINUTE;
+  // Five pages, all one call can read.
+  for (let index = 0; index < 4001; index += 1) f.anet.add({ invoice: "other" });
+  f.anet.settle();
+  f.at.now += 1000;
+  f.anet.pay();
+  f.anet.settle();
+  assert.equal((await f.service.verify(id)).more, true);
+  const answer = await f.service.verify(id);
+  assert.deepEqual([answer.outcome, answer.reason, answer.more], ["paid", "paid_twice", false]);
+});
+
+test("no batch is passed before everything in it is saved, however many there are and however long it took", async () => {
+  const f = await paid();
+  for (let index = 0; index < 5; index += 1) f.anet.pay();
+  for (let batch = 0; batch < 14; batch += 1) { f.anet.settle(); f.at.now += 5 * DAY; f.anet.add({ invoice: "other" }); }
+  f.anet.pay();
+  f.anet.settle();
+  let answer, calls = 0;
+  do { answer = await f.service.verify(id); calls += 1; } while (answer.more && calls < 12);
+  assert.deepEqual([answer.outcome, answer.reason, answer.more, kinds(answer).length], ["paid", "paid_twice", false, 7]);
+});
+
+test("a list that shrinks behind a payment that was found is read again at once, not reviewed", async () => {
+  const f = await store();
+  await f.service.start(anetInput());
+  const extra = f.anet.pay({ submittedAt: NOW });
+  for (let index = 0; index < 999; index += 1) f.anet.add({ invoice: "other", submittedAt: NOW + 1000 });
+  const payment = f.anet.pay({ submittedAt: NOW + 2000 });
+  f.anet.after = request => { if (request.name === "getUnsettledTransactionListRequest" && !request.body.status) { f.anet.after = undefined; f.anet.transactions.at(-2).batchId = "9"; } };
+  const moved = await f.service.verify(id);
+  assert.deepEqual([moved.outcome, moved.reason, moved.more, moved.events.map(item => item.evidence.providerOpId)], ["paid", null, true, [payment.transId]]);
+  assert.equal(Date.parse(f.saved("attempts")[0].dueAt) - f.at.now, MINUTE);
+  const answer = await f.service.verify(id);
+  assert.deepEqual([answer.reason, answer.more, answer.events.some(item => item.evidence.providerOpId === extra.transId)], ["paid_twice", false, true]);
+});
+
+test("a dispute stays in review when the lists are too long, and a second payment still held is looked at again", async () => {
+  const f = await paid();
+  f.payment.status = "chargeback";
+  assert.equal((await f.service.verify(id)).reason, "payment_chargeback");
+  f.payment.status = "underReview";
+  for (let index = 0; index < 2001; index += 1) f.anet.add({ invoice: "other", submittedAt: f.at.now + 1000 });
+  const answer = await f.service.verify(id);
+  assert.deepEqual([answer.outcome, answer.reason], ["review", "payment_chargeback"]);
+
+  // One, or more than one call reads.
+  for (const count of [1, 3]) for (const status of ["FDSPendingReview", "updatingSettlement"]) {
+    const two = await paid();
+    const waiting = Array.from({ length: count }, () => two.anet.hold(status));
+    const first = await two.service.verify(id);
+    assert.deepEqual([first.outcome, first.more, kinds(first)], ["paid", false, ["capture"]], status);
+    assert.equal(Date.parse(two.saved("attempts")[0].dueAt) - two.at.now, DAY, status);
+    Object.assign(waiting[0], { status: "capturedPendingSettlement", code: 1 });
+    assert.equal((await two.service.verify(id)).reason, "paid_twice");
+  }
+  // One that is not even read, behind two that are.
+  const behind = await paid();
+  behind.anet.pay(); behind.anet.pay(); behind.anet.hold();
+  assert.deepEqual([(await behind.service.verify(id)).more, Date.parse(behind.saved("attempts")[0].dueAt) - behind.at.now], [false, DAY]);
+});
+
+test("while the lists can't be read, a paid checkout and what a notice brings are told all the same", async () => {
+  const f = await paid();
+  f.at.now += DAY;
+  f.anet.settle();
+  f.anet.before = request => request.name.includes("List") ? f.anet.error("E00053") : undefined;
+  let answer = await f.service.verify(id);
+  assert.deepEqual([answer.outcome, answer.more, kinds(answer)], ["paid", true, ["capture"]]);
+  answer = (await f.service.webhook(event("refund.created", f.anet.refundInInterface(f.payment.transId, 100)))).result;
+  assert.deepEqual([answer.outcome, answer.more, kinds(answer)], ["paid", true, ["capture", "partial_refund"]]);
+  assert.equal(Date.parse(f.saved("attempts")[0].dueAt) - f.at.now, MINUTE);
+});
+
+test("a batch that was cut short is read again before the search goes on", async () => {
+  const f = await paid();
+  f.anet.settle();
+  f.at.now += DAY;
+  const extra = [f.anet.pay({ submittedAt: NOW }), f.anet.pay()];
+  const cut = f.anet.settle();
+  f.at.now += DAY;
+  f.anet.before = request => request.body.batchId === cut ? Response.json({
+    transactions: [{ transId: extra[1].transId, invoiceNumber: extra[1].invoice, transactionStatus: extra[1].status }], totalNumInResultSet: 2, messages: { resultCode: "Ok" },
+  }) : undefined;
+  const answer = await f.service.verify(id);
+  assert.deepEqual([answer.outcome, answer.more, kinds(answer).length], ["paid", true, 2]);
+  f.anet.before = undefined;
+  const found = await f.service.verify(id);
+  assert.deepEqual([found.outcome, found.more, kinds(found).length], ["paid", false, 3]);
+});
+
+test("a paid checkout goes to review while asking again can't read everything, and comes back from it", async () => {
+  const f = await paid();
+  const extra = f.anet.pay();
+  for (let index = 0; index < 2000; index += 1) f.anet.add({ invoice: "other", submittedAt: f.at.now + 1000 });
+  const answer = await f.service.verify(id);
+  assert.deepEqual([answer.outcome, answer.reason, answer.more, kinds(answer)], ["review", "lookup_incomplete", false, ["capture"]]);
+  assert.equal(Date.parse(f.saved("attempts")[0].dueAt) - f.at.now, DAY);
+  f.at.now += DAY;
+  f.anet.settle();
+  // Even after an error, and while the first one says nothing for a moment.
+  f.payment.status = "updatingSettlement";
+  f.anet.before = request => request.name === "getTransactionDetailsRequest" ? f.anet.error("E00053") : undefined;
+  assert.equal((await f.service.verify(id)).outcome, "unknown");
+  f.anet.before = undefined;
+  const found = await f.service.verify(id);
+  assert.deepEqual([found.outcome, found.reason, found.more, found.events[1]?.evidence.providerOpId], ["paid", "paid_twice", false, extra.transId]);
+
+  // One batch longer than a whole call can read.
+  const long = await paid();
+  long.at.now += HOUR;
+  for (let index = 0; index < 5000; index += 1) long.anet.add({ invoice: "other" });
+  long.anet.settle();
+  // The first look gets as far as that batch.
+  assert.deepEqual([(await long.service.verify(id)).more, long.saved("attempts")[0].scannedTo], [true, long.at.now]);
+  for (let calls = 0; calls < 2; calls += 1) {
+    const stuck = await long.service.verify(id);
+    assert.deepEqual([stuck.outcome, stuck.reason, stuck.more, kinds(stuck)], ["review", "lookup_incomplete", false, ["capture"]]);
+  }
+});
+
 test("statuses that say nothing never crowd out a payment, and a refund's notice comes back until it is recorded", async () => {
   const f = await store();
   await f.service.start(anetInput());
@@ -912,6 +1082,12 @@ test("the longest path of every route, with each list full and every new row tak
     assert.ok(spent() <= 30, `${what}: ${spent()}`);
     longest = Math.max(longest, spent());
   }
+  // Paid, with the search for another payment unfinished, when a notice of the second one's refund comes in.
+  reset();
+  Object.assign(f.rows.attempts.saved.get(id), { status: "paid", paymentId: payments[1].transId, dueAt: new Date(f.at.now).toISOString() });
+  await service.webhook(event("refund.created", made));
+  assert.equal(f.anet.count("getTransactionListRequest"), 5);
+  assert.ok(spent() <= 30, `webhook while a search is unfinished: ${spent()}`);
   assert.ok(taken.hit);
   assert.ok(longest >= 20, `the setup really is the long way round: ${longest}`);
   reset();

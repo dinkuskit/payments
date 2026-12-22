@@ -179,7 +179,9 @@ export interface AnetStartResult extends AttemptResult {
   hostedUrl: string | null;
 }
 
-type Found = { matches: JsonRecord[]; complete: boolean };
+/** `next` is the settlement time to go on from, when batches are left that another call can read. `cut`: a list changed while it was read. */
+type Found = { matches: JsonRecord[]; complete: boolean; next?: number; cut?: boolean };
+const INCOMPLETE = "lookup_incomplete";
 
 export function createAnetService(options: CoreOptions & { anet: AnetClient; keys: AnetKeys }) {
   const { anet, keys } = options;
@@ -195,41 +197,58 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
    * batches settled since. A payment moves in that order, so reading in it misses
    * none that moves meanwhile. Every list is read, because one checkout can be paid
    * more than once; only what there can be one of may stop at the first `wanted`.
+   * A settled batch never changes, so those before `from` need no second look.
    */
-  async function lookup(reference: string, sentAt: string, wanted: (item: JsonRecord) => boolean = () => false): Promise<Found> {
+  async function lookup(reference: string, sentAt: string, wanted: (item: JsonRecord) => boolean = () => false, from?: number): Promise<Found> {
     const since = Date.parse(sentAt) - CLOCK_MS;
     const matches: JsonRecord[] = [];
-    let complete = true;
+    let complete = true, cut = false;
     const read = async (params: JsonRecord, pages: number): Promise<number> => {
       let promised = 0;
       for (let page = 1; page <= pages; page += 1) {
         const { items, total } = await anet.transactions(params, page);
         promised = Math.max(promised, total);
-        // It ended before all it promised: cut short, or payments that settled between two pages moved one past the
-        // page just read. Either would read as "never paid", so it is all read again later.
-        if (items.length < PAGE && (page - 1) * PAGE + items.length < promised && matches.length === 0) throw new AuthorizeNetError("list_incomplete");
         matches.push(...items.filter(item => item.invoiceNumber === reference));
+        // It ended before all it promised, or promises less than before: cut short, or payments that settled between two
+        // pages moved one past the page just read. With nothing but dead tries that would read as "never paid", so it is
+        // all read again later. A payment that was found is still told.
+        if ((items.length < PAGE ? (page - 1) * PAGE + items.length : total) < promised) {
+          if (matches.every(item => DEAD.includes(String(item.transactionStatus)))) throw new AuthorizeNetError("list_incomplete");
+          cut = true;
+          break;
+        }
         if (items.length < PAGE || Date.parse(String(items.at(-1)?.submitTimeUTC)) < since) return page;
       }
       complete = false;
-      return pages;
+      return Infinity;
     };
     await read({ status: "pendingApproval" }, 1);
     await read({}, 2);
+    const start = from ?? since;
+    let next = 0;
     if (!matches.some(wanted)) {
       const seconds = (time: number) => `${iso(time).slice(0, 19)}Z`;
-      const until = Math.min(now(), since + BATCH_RANGE_MS);
-      if (until < now()) complete = false;
-      const batches = await anet.batches(seconds(since), seconds(until));
+      // From a second before: a batch can settle in this very second, and an empty range is refused.
+      const until = Math.min(now(), start + BATCH_RANGE_MS);
+      if (until < now()) {
+        complete = false;
+        next = until;
+      }
+      const batches = await anet.batches(seconds(start - 1000), seconds(until));
       const settled = (batch: JsonRecord) => String(batch.settlementTimeUTC);
       let left = MAX_BATCH_PAGES;
-      for (const { batchId } of batches.sort((a, b) => (settled(a) < settled(b) ? -1 : 1))) {
+      for (const batch of batches.sort((a, b) => (settled(a) < settled(b) ? -1 : 1))) {
         if (matches.some(wanted)) break;
-        if (left === 0) { complete = false; break; }
-        left -= await read({ batchId }, left);
+        if (Date.parse(settled(batch)) < start) continue;
+        left -= await read({ batchId: batch.batchId }, left);
+        if (left < 0) {
+          next = Date.parse(settled(batch));
+          break;
+        }
       }
     }
-    return { matches, complete };
+    // A batch too long for a whole call would get no further next time either.
+    return { matches, complete, cut, ...(next > start ? { next } : {}) };
   }
 
   /** What one payment proves. `amountMinor` is what was really taken. */
@@ -260,13 +279,22 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
     // From the first proof on, the attempt is about this one payment. A held one can still come to nothing.
     let settledId = row.status === "held" ? null : row.paymentId;
     const readings = () => [...seen.values()].filter(tx => !isRefund(tx) && tx.invoiceNumber === row.invoiceRef).map(tx => reading(tx, row));
-    let unread = false;
+    let unread = false, partial = false;
     try {
       if (row.paymentId && !seen.has(row.paymentId)) seen.set(row.paymentId, await anet.transaction(row.paymentId));
-      // A paid checkout can be paid again in another tab, so without a notice to go by it is looked up as well.
-      if (settledId ? hints.length === 0 : !readings().some(({ state }) => state === "paid")) {
-        found ??= await lookup(row.invoiceRef, row.createdAt);
+      // A paid checkout can be paid again in another tab, so without a notice to go by it is looked up as well,
+      // and even with one while an earlier look is unfinished.
+      if (settledId ? hints.length === 0 || row.dueAt : !readings().some(({ state }) => state === "paid")) {
+        found ??= await lookup(row.invoiceRef, row.createdAt, undefined, row.scannedTo).catch((error: unknown) => {
+          anetCode(error);
+          if (!settledId) throw error;
+          // What is known about a paid checkout, or just came in a notice, is told all the same.
+          unread = true;
+          return undefined;
+        });
       }
+      partial = found?.complete === false;
+      unread ||= found?.cut === true;
       const matches = new Map((found?.matches ?? []).map(item => [String(item.transId), String(item.transactionStatus)]));
       // A payment recorded by a call that then died is this attempt's, even if it was voided since.
       settledId ??= [...seen.keys(), ...matches.keys()].filter(captured).sort(byNumber)[0] ?? null;
@@ -279,11 +307,12 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
       for (const id of wanted.slice(0, MAX_READS)) seen.set(id, await anet.transaction(id));
       const rest = wanted.slice(MAX_READS);
       // A hold, or a status that says nothing yet, can only be waited for, so it is no reason to ask again at once.
-      unread = rest.some(id => rank(id, matches.get(id)!) < 3);
+      unread ||= rest.some(id => rank(id, matches.get(id)!) < 3);
       if (rest.length > 0 && found) found.complete = false;
     } catch (error) {
       const reason = anetCode(error);
-      if (held) await finish(row, now() + RETRY_MS, { reason });
+      // Why it is in review is still needed.
+      if (held) await finish(row, now() + RETRY_MS, row.status === "review" ? {} : { reason });
       return result(row, { outcome: "unknown", reason, more: true });
     }
 
@@ -306,16 +335,24 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
       if (isRefunded(tx) && amountMinor && capturedMinor) facts.push(fact(refundType(amountMinor, capturedMinor), tx.id, amountMinor));
     }
     const { events, more: unsaved, conflict } = await record(row, facts, known, true);
-    const more = unsaved || unread;
+    // Batches are done with only once everything found in them is saved.
+    const next = !unsaved && !unread && found?.next;
+    const more = unsaved || unread || Boolean(next);
     const problem = conflict ? "ledger_conflict"
       : !main ? "payment_mismatch"
       : main.state === "dead" || main.tx.status === "chargeback" || main.tx.status === "returnedItem" ? `payment_${main.tx.status}`
-      : (taken(paymentId) ?? row.amountMinor) !== row.amountMinor ? "amount_mismatch" : null;
-    // An unclear status is a payment on its way to settling, or in a dispute that already ended.
-    const status = problem || (row.status === "review" && main?.state === "unclear") ? "review" : "paid";
+      : (taken(paymentId) ?? row.amountMinor) !== row.amountMinor ? "amount_mismatch"
+      // An unclear status is a payment on its way to settling, or in a dispute that already ended.
+      : row.status === "review" && row.reason !== INCOMPLETE && main.state === "unclear" ? row.reason
+      // Asking again at once gets no further, and what was not read could hold another payment.
+      : partial && !more ? INCOMPLETE : null;
+    const status = problem ? "review" : "paid";
     const captures = events.filter(({ evidence }) => evidence.operationType === "capture").length;
-    const reason = problem ?? (status === "review" ? row.reason : captures > 1 ? "paid_twice" : null);
-    const saved = held && await finish(row, more ? now() + RETRY_MS : null, { status, paymentId, reason });
+    const reason = problem ?? (captures > 1 ? "paid_twice" : null);
+    // Within a day, what is unsettled now is in a batch. Another payment that is held or settling could still go through.
+    const later = found?.complete === false || all.some(({ tx, state }) => tx.id !== paymentId && (state === "held" || state === "unclear"));
+    const saved = held && await finish(row, more ? now() + RETRY_MS : later ? now() + DAY_MS : null,
+      { status, paymentId, reason, ...(next ? { scannedTo: next } : {}) });
     return result({ ...row, status, paymentId, reason }, { events, more: more || !saved });
   }
 
@@ -332,7 +369,7 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
       : late ? "review" : "open";
     const paymentId = waiting?.tx.id ?? null;
     const reason = waiting ? (waiting.state === "held" ? "held_for_review" : "payment_unclear")
-      : !over && found?.complete === false ? "lookup_incomplete" : tried ? "declined" : null;
+      : !over && found?.complete === false ? INCOMPLETE : tried ? "declined" : null;
     const saved = held && await finish(row, over || late ? null : now() + (waiting ? HELD_MS : RETRY_MS), { status, paymentId, reason });
     return result({ ...row, status, paymentId, reason }, {
       // Everything there is to know was read, so nobody has to send this again. A held payment waits for the owner.
