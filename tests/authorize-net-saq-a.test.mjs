@@ -94,7 +94,7 @@ test("hosted form URLs that are not byte-for-byte canonical are refused", () => 
     " https://accept.authorize.net/payment/payment",
     "https://accept.authorize.net/payment/payment\n",
     "https://accept.authorize.net/customer/addPayment",
-    "https://api2.authorize.net/xml/v1/request.api",
+    "https://api.authorize.net/xml/v1/request.api",
     "",
   ];
   for (const value of hostile) {
@@ -246,7 +246,7 @@ test("the pay page is a top-level POST to the canonical form URL, unframeable, w
   assert.match(csp, /frame-ancestors 'none'/);
   assert.match(csp, /default-src 'none'/);
   const formAction = /form-action ([^;]+)/.exec(csp)[1].trim().split(/\s+/);
-  assert.deepEqual(formAction, ["https://test.authorize.net", "https://accept.authorize.net"]);
+  assert.deepEqual(formAction, ["https://test.authorize.net"]);
   const html = await response.text();
   const forms = [...html.matchAll(/<form method="post" action="([^"]+)">/g)].map(match => match[1]);
   assert.deepEqual(forms, [AUTHORIZE_NET_HOSTED_SANDBOX_URL]);

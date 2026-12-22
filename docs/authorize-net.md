@@ -169,8 +169,8 @@ AUTHNET_SANDBOX_SIGNATURE_KEY
 ```
 
 The sandbox endpoint is
-`https://apitest.authorize.net/xml/v1/request.api`. No live endpoint,
-credentials, deployment, or live traffic is part of this change.
+`https://apitest.authorize.net/xml/v1/request.api`. The proof scripts stay on
+sandbox, and live-mode tests never contact Authorize.net.
 The opt-in proof command runs on Node `24.22.0` from `.nvmrc`:
 
 ```bash
@@ -208,6 +208,24 @@ AUTHORIZE_NET_SIGNATURE_KEY
 Set `PAYMENT_PROVIDER=authorize_net` and keep `AUTHORIZE_NET_MODE=test` in
 server-owned Worker configuration to exercise this path. Empty local
 placeholders are provided in `.dev.vars.example`.
+
+The adapter itself maps each mode to one pair of hosts:
+
+| Mode | API host (`/xml/v1/request.api`) | Accept Hosted form (`/payment/payment`) |
+| --- | --- | --- |
+| exactly `live` | `api.authorize.net` | `accept.authorize.net` |
+| anything else, including a misspelling | `apitest.authorize.net` | `test.authorize.net` |
+
+The hosted Worker does not offer live: it runs the adapter in `test`, and with
+any other `AUTHORIZE_NET_MODE` it answers `503` everywhere but `/health`. API
+calls never follow a redirect, because the request body carries the credentials.
+
+`authorizeNetConfig` (`src/authorize-net/config.ts`) checks one account's
+settings for a direct connection; nothing calls it yet. All three secrets are
+required. `AUTHORIZE_NET_MERCHANT_ID` is a public identifier of at most 200
+characters and can never equal the transaction key or signature key. Live mode
+also requires it to be set and to differ from the login ID.
+
 The server-owned connection binding stores the provider merchant identity in
 `authorizeNetMerchantId`; it never stores it in Stripe's `stripeAccountId`
 field. Stripe bindings use `stripeAccountId` only. Missing or cross-provider
@@ -220,7 +238,7 @@ identity fields fail closed.
   keeps a usable token inside it. The lease is not provider evidence.
 - Refund and void operations are not implemented. In v1 owners refund or void
   by hand in the Authorize.net merchant interface.
-- The live endpoint and live credentials remain explicitly disabled. The
+- Live checkout remains disabled: no shipped path selects live mode. The
   credentialed sandbox proof is left for stack-pilot to run on its box against
   the wiring branch.
 - Before Authorize.net goes live, in the sandbox: pay a second time in a tab
