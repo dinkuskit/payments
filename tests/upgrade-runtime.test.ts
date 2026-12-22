@@ -6,6 +6,7 @@ import ledgerFixtureCode from "virtual:ledger-fixture-code";
 import type { LedgerCall } from "./fixtures/direct-ledger/src/plugin.js";
 // The manifest `emdash-plugin build` writes at tag v0.6.1, unedited.
 import released from "./fixtures/payments-0.6.1/manifest.json";
+import { ACCOUNT, finishedAccount, joined, TEST_KEY } from "./helpers/fake-stripe.js";
 import { PASSES, SETTING, STORE_KEY, fixture, session, snapshot, type Host } from "./helpers/registry-runtime.js";
 
 const INSTALLED_ID = "r_3brsc2on3bu673rn";
@@ -58,35 +59,64 @@ test("a v0.6.1 store keeps its encrypted Connect session and gains the ledger st
       "operations.dueAt", "operations.orderId", "operations.refundRef", "operations.refundRef unique",
     ]);
 
-    // No shipped route writes these collections yet, so the ledger fixture's code takes the
-    // plugin's place, with the same installed ID, storage and settings.
+    console.log("[9 upgrade] saved by 0.6.1, read by this version: encrypted Connect session unchanged and used for status and sign-in; 10 storage indexes added");
+
+    // The owner switches to their own Stripe key. The Connect session stays as v0.6.1 saved it,
+    // the page stops asking DinkusKit.com, and disconnecting the key brings Connect back.
+    const stripe = "https://api.stripe.com/v1";
+    const webhooks = `${stripe}/webhook_endpoints`;
+    await upgraded.http.respond(`${stripe}/account`, Response.json(finishedAccount(ACCOUNT)));
+    await upgraded.http.respond(`${webhooks}?limit=100`, Response.json({ object: "list", data: [], has_more: false }));
+    await upgraded.http.respond(webhooks, Response.json({ id: "we_demo1", secret: joined("whsec", "madefortheupgrade") }));
+    const connectCalls = () => upgraded.http.requests().filter(request => request.url.includes("dinkuskit.com")).length;
+    const before = connectCalls();
+    const keyed = JSON.stringify(await upgraded.admin.submit("/status", "save_stripe_key", { stripeKey: TEST_KEY }, { user: f.admin }));
+    assert.match(keyed, /Stripe key saved/);
+    assert.match(JSON.stringify(await f.page()), /Stripe is connected, but checkout is closed/);
+    await f.action("check");
+    assert.equal(connectCalls(), before, "with a key saved, DinkusKit.com is not asked");
+    assert.deepEqual(await snapshot(upgraded), saved);
+    assert.deepEqual(await session(upgraded), savedSession);
+    await upgraded.http.respond(`${webhooks}/we_demo1`, Response.json({ id: "we_demo1", deleted: true }));
+    await f.prepareStatus();
+    assert.match(JSON.stringify(await f.action("disconnect_stripe")), /Stripe disconnected.*Connected: Stripe test mode/);
+    assert.deepEqual([connectCalls() > before, await upgraded.inspect.settings.raw("provider_keys") ?? null], [true, null]);
+    assert.deepEqual(await session(upgraded), savedSession);
+
+    console.log("[9 upgrade] own Stripe key saved, then disconnected: Connect session unchanged throughout, DinkusKit.com calls while the key was saved=0, Connect works again after");
+
+    // Settlement routes are proven in direct-stripe-runtime.test.ts. Here the ledger fixture's code takes
+    // the plugin's place, with the same installed ID, storage and settings, to reach every index.
     const ledger = await f.upgrade({
       code: ledgerFixtureCode, manifest: { hooks: [], routes: [{ name: "ledger", public: true, methods: ["POST"] }] },
     }); hosts.push(ledger);
     const send = async (call: LedgerCall) => {
       const response = await ledger.actions.routes.request("ledger", { method: "POST", body: call });
       assert.equal(response.status, 200);
-      return (await response.json() as { data: { value?: any; error?: string } }).data;
+      return (await response.json() as { data: { value?: { created: boolean; record: { id: string }; proof: { kid: string } }; error?: string } }).data;
     };
     const facts = {
       provider: "stripe", merchantAccountId: "acct_demo_001", mode: "test", storeId: "store_demo_001",
       orderId: "ord_demo_1001", lockVersion: 1, amountMinor: 2500, currency: "USD",
     } as const;
-    const attempt = (id: string) => send({ op: "attempt", now: NOW, facts: { ...facts, id, invoiceRef: "invoice-1", dueAt: NOW } });
+    const attempt = (id: string) => send({ op: "attempt", now: NOW, facts: {
+      ...facts, id, invoiceRef: "invoice-1", fingerprint: "synthetic-fingerprint", request: "mode=payment",
+      requestExpiresAt: 1_800_001_845, dueAt: NOW,
+    } });
     const reversal = (id: string) => send({ op: "reversal", now: NOW,
       facts: { ...facts, id, operationType: "full_refund", paymentId: "pi_demo_001", refundRef: "refund-1", dueAt: NOW } });
 
-    assert.equal((await attempt("attempt-1")).value.created, true);
-    assert.equal((await reversal("command-1")).value.created, true);
+    assert.equal((await attempt("attempt-1")).value?.created, true);
+    assert.equal((await reversal("command-1")).value?.created, true);
     const event = await send({ op: "event", facts: { ...facts, operationType: "capture", providerOpId: "pi_demo_001", observedAt: NOW } });
-    assert.equal(event.value.created, true);
+    assert.equal(event.value?.created, true);
     assert.equal((await send({ op: "put", rows: "cursors", id: "stripe", value: { after: "evt_demo_001" } })).error, undefined);
     assert.deepEqual(await ledger.inspect.storage.get("cursors", "stripe"), { after: "evt_demo_001" });
 
     await send({ op: "put", rows: "attempts", id: "attempt-paid", value: { invoiceRef: "invoice-2", paymentId: "pi_demo_001" } });
     assert.equal((await attempt("attempt-2")).error, "duplicate_reference");
     assert.equal((await reversal("command-2")).error, "duplicate_reference");
-    const eventId = event.value.record.id;
+    const eventId = event.value!.record.id;
     const due = new Date(NOW).toISOString();
     for (const [rows, where, id] of [
       ["attempts", { invoiceRef: "invoice-1" }, "attempt-1"], ["attempts", { dueAt: due }, "attempt-1"],
@@ -100,7 +130,7 @@ test("a v0.6.1 store keeps its encrypted Connect session and gains the ledger st
     assert.equal((await send({ op: "sign", id: eventId })).error, "invalid_key_ring");
     await ledger.actions.plugin.updateSettings({ host_proof_key: JSON.stringify({ activeKid: "v1", keys: { v1: "42".repeat(32) } }) });
     assert.ok(isEncryptedPluginSetting(await ledger.inspect.settings.raw("host_proof_key")));
-    assert.equal((await send({ op: "sign", id: eventId })).value.proof.kid, "v1");
+    assert.equal((await send({ op: "sign", id: eventId })).value?.proof.kid, "v1");
     assert.deepEqual(await snapshot(ledger), saved);
     assert.deepEqual(await session(ledger), savedSession);
   } finally { for (const host of hosts.reverse()) await host.dispose(); }

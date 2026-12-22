@@ -143,6 +143,10 @@ async function createOnce<T extends { id: string }>(
 export interface NewAttempt extends SettlementIdentity {
   id: string;
   invoiceRef: string;
+  fingerprint: string;
+  request: string;
+  /** Unix seconds. */
+  requestExpiresAt: number;
   /** Epoch ms of the first check with the provider. */
   dueAt: number;
 }
@@ -153,12 +157,14 @@ export async function createAttempt(
   facts: NewAttempt,
   now: number,
 ): Promise<CreateResult<DirectAttemptRecord>> {
-  const { id, invoiceRef, dueAt } = facts;
-  requireRecord(isId(id) && hasText(invoiceRef));
+  const { id, invoiceRef, fingerprint, request, requestExpiresAt, dueAt } = facts;
+  requireRecord(isId(id) && hasText(invoiceRef) && hasText(fingerprint) && hasText(request) && isCount(requestExpiresAt));
   const record: DirectAttemptRecord = {
-    ...chargeIdentity(facts), ...newLease(dueAt, now), id, invoiceRef, paymentId: null, status: "creating",
+    ...chargeIdentity(facts), ...newLease(dueAt, now), id, invoiceRef, fingerprint, request, requestExpiresAt,
+    sentAt: null, sessionId: null, sessionUrl: null, sessionCreatedAt: null, sessionExpiresAt: null,
+    paymentId: null, status: "creating", reason: null,
   };
-  return createOnce(attempts, record, IDENTITY_FIELDS, "invoiceRef");
+  return createOnce(attempts, record, [...IDENTITY_FIELDS, "fingerprint"], "invoiceRef");
 }
 
 export interface NewReversalOperation extends SettlementIdentity {
@@ -227,16 +233,22 @@ export interface ClaimOptions {
   leaseOwner: string;
 }
 
+function newClaim({ now, leaseMs, leaseOwner }: Omit<ClaimOptions, "limit">): Partial<LeasedRecord> {
+  if (!isTime(now) || !isCount(leaseMs) || !isTime(now + leaseMs) || !hasText(leaseOwner)) {
+    throw new DirectLedgerError("invalid_claim");
+  }
+  return { leaseUntil: now + leaseMs, leaseOwner, updatedAt: iso(now) };
+}
+
 /**
  * Lease up to `limit` due rows, oldest first. Another worker's live lease is
  * never taken. A worker can crash after its provider or Commerce call, so the
  * same work can be claimed again: whatever it does must be safe to repeat.
  */
 async function claimDue<T extends LeasedRecord>(rows: RowStore<T>, options: ClaimOptions): Promise<T[]> {
-  const { now, limit, leaseMs, leaseOwner } = options;
-  if (!isTime(now) || !isCount(leaseMs) || !isTime(now + leaseMs) || !hasText(leaseOwner) || !isCount(limit) || limit > MAX_CLAIM) {
-    throw new DirectLedgerError("invalid_claim");
-  }
+  const { now, limit } = options;
+  if (!isCount(limit) || limit > MAX_CLAIM) throw new DirectLedgerError("invalid_claim");
+  const lease = newClaim(options);
   // Leased rows stay due, so read past them: they must not hide the unleased rows behind.
   const due = { dueAt: { lte: iso(now) } };
   const free: string[] = [];
@@ -247,7 +259,6 @@ async function claimDue<T extends LeasedRecord>(rows: RowStore<T>, options: Clai
     cursor = found.cursor;
     if (!cursor) break;
   }
-  const lease: Partial<LeasedRecord> = { leaseUntil: now + leaseMs, leaseOwner, updatedAt: iso(now) };
   const claimed: T[] = [];
   for (const id of free.slice(0, limit)) {
     try {
@@ -272,6 +283,30 @@ export const claimDueLedgerEvents = (ledger: RowStore<SettlementLedgerRecord>, o
   claimDue(ledger, options);
 export const claimDueOperations = (operations: RowStore<ReversalOperationRecord>, options: ClaimOptions) =>
   claimDue(operations, options);
+
+/**
+ * Lease one named row, due or not, for work someone asked for by its ID. Null
+ * when it does not exist or another worker's lease is live. One write.
+ */
+export async function claimById<T extends LeasedRecord>(
+  rows: RowStore<T>,
+  id: string,
+  options: Omit<ClaimOptions, "limit">,
+  where: { ackedAt?: null } = {},
+): Promise<T | null> {
+  const lease = newClaim(options);
+  requireRecord(isId(id));
+  const result = await rows.updateIf(id, {
+    where: { ...where, leaseUntil: { lt: options.now } },
+    set: lease as Partial<T>,
+    delta: { attempts: { inc: 1 } } as UpdateIfArgs<T>["delta"],
+  });
+  return result.applied ? result.data : null;
+}
+
+/** True when both rows say the same about the order and the money. */
+export const sameSettlement = (a: SettlementIdentity, b: SettlementIdentity): boolean =>
+  IDENTITY_FIELDS.every(field => a[field] === b[field]);
 
 /** A row as returned by a claim. */
 export type HeldLease = Pick<LeasedRecord, "leaseOwner" | "attempts"> & { id: string };
@@ -301,13 +336,18 @@ const unleased = (now: number): Partial<LeasedRecord> => {
 /** What a worker may change on a row it holds. Order and money facts never change. */
 export type Progress<T> =
   T extends ReversalOperationRecord ? Partial<Pick<ReversalOperationRecord, "status" | "providerOpId" | "sentAt" | "reason">>
-  : T extends DirectAttemptRecord ? Partial<Pick<DirectAttemptRecord, "status" | "paymentId">>
+  : T extends DirectAttemptRecord ? Partial<Pick<DirectAttemptRecord,
+      "status" | "paymentId" | "sentAt" | "sessionId" | "sessionUrl" | "sessionCreatedAt" | "sessionExpiresAt" | "reason">>
   : Record<string, never>;
 
 type FieldChecks = Record<string, (value: unknown) => boolean>;
 const isTextOrNull = (value: unknown) => value === null || hasText(value);
 const isStatusIn = (statuses: readonly string[]) => (value: unknown) => hasText(value) && statuses.includes(value);
-const ATTEMPT_PROGRESS: FieldChecks = { status: isStatusIn(DIRECT_ATTEMPT_STATUSES), paymentId: isTextOrNull };
+const isCountOrNull = (value: unknown) => value === null || isCount(value);
+const ATTEMPT_PROGRESS: FieldChecks = {
+  status: isStatusIn(DIRECT_ATTEMPT_STATUSES), paymentId: isTextOrNull, sentAt: isTextOrNull, sessionId: isTextOrNull,
+  sessionUrl: isTextOrNull, sessionCreatedAt: isCountOrNull, sessionExpiresAt: isCountOrNull, reason: isTextOrNull,
+};
 const REVERSAL_PROGRESS: FieldChecks = {
   status: isStatusIn(REVERSAL_OPERATION_STATUSES), providerOpId: isTextOrNull, sentAt: isTextOrNull, reason: isTextOrNull,
 };

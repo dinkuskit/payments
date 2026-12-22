@@ -9,7 +9,7 @@ version_scope: "Payments {{version}}"
 
 ## What Payments owns
 
-Payments connects a store to its server-selected processor. It owns provider transport, verified webhooks, connection status, and normalized payment results. [Commerce](/docs/reference/commerce) owns prices, carts, checkout attempts, receipts, and orders. Payment status and a saved Commerce order are distinct pieces of evidence.
+Payments connects a store to its server-selected processor, through DinkusKit Connect or with the store's own Stripe key. It owns provider transport, verified webhooks, connection status, and normalized payment results. [Commerce](/docs/reference/commerce) owns prices, carts, checkout attempts, receipts, and orders. Payment status and a saved Commerce order are distinct pieces of evidence.
 
 One provider is active per store. A shopper cannot select a processor in checkout input, and an unknown provider does not trigger fallback to another one. The inspected code includes Stripe and Authorize.net adapters, with USD integer minor units and no currency conversion. An adapter's presence does not qualify its owner setup or release.
 
@@ -27,7 +27,7 @@ Connect [Commerce](/docs/reference/commerce) first: Commerce's Connect makes the
 
 Then open **Store > Payment settings** in the store admin to reach **Payment setup**, and press **Connect**. Select the **Authorize Payments at DinkusKit** link that appears and press **Approve** there. DinkusKit.com brings you back, the page checks your approval on its own, and it hands Payments its own store key. Nothing is pasted: the plugin keeps the key in its encrypted Connect setting and uses it to read payment status. Stores that pasted a key into the old Store key setting press Connect again once; that setting is gone.
 
-The plugin's settings also list an encrypted **Store proof key**. No feature uses it yet, so leave it empty.
+The plugin's settings also list an encrypted **Store proof key** and **Payment provider keys**. Your store and the Payment settings page fill them in, so don't edit them there.
 
 If the store is already connected to DinkusKit, for example through Commerce, the page says "Almost ready: this store is already connected to DinkusKit" and shows one **Finish setup** button instead. Press it: there is no second approval at DinkusKit.com, Payments gets its own store key, and the page goes straight on to the business country and Stripe. DinkusKit.com emails the business owner that Dinkus Payments joined the store. If the owner pressed Disconnect or Revoke for Payments under Your stores, the page asks for the owner's Approve again instead. Once connected, the page says which business the store is connected to and which DinkusKit plugins share it. Uninstalling Payments cancels only Payments' own key at DinkusKit.com; to disconnect a plugin, use Your stores at DinkusKit.com.
 
@@ -40,6 +40,28 @@ A verified Stripe test connection shows **Connected: Stripe test mode**. Shopper
 If a DinkusKit connection attempt fails or cannot reach the connection service, the page says so and offers **Connect again** to start a fresh connection. If a pending first connection expires before approval, the page asks for a fresh sign-in through **Sign in again**. If DinkusKit.com no longer knows the plugin's key, for example after Disconnect on DinkusKit.com, or the key belongs to another store, the page asks you to Connect again. Changing your Stripe setup needs a fresh DinkusKit sign-in on the page, through **Sign in again**; checkout does not use that sign-in.
 
 One provider is active per store. Authorize.net connection checks are not supported in this release, so an Authorize.net connection cannot be verified on this page. Use the Stripe TEST path for the first test order.
+
+## Use your own Stripe key
+
+Instead of Connect, you can paste your own Stripe key on **Store > Payment settings**. Your store then talks to Stripe directly, and this page stops asking DinkusKit.com anything. This needs a store whose own code supports direct payments; on other stores, keep using Connect, because a saved key does nothing at checkout there.
+
+1. In your Stripe Dashboard, open **Developers > API keys** and copy the secret key. A restricted key works too if it can read its own account and write Checkout Sessions, Refunds and Webhook Endpoints, and read PaymentIntents, Charges and Disputes.
+2. Paste it on **Payment settings** and press **Save Stripe key**. The key also says whether it is for test or live.
+3. Read the result. **Stripe connected: test mode** means only Stripe's test cards work. **Stripe connected: live mode** means shoppers pay with real cards.
+
+Payments sets up Stripe's webhook for you. Stripe can only send updates to a public HTTPS address, so on your own computer, or if the key can't make webhooks, the page says payments are **checked every minute** instead, which a store built for direct payments does by itself. You can paste a webhook signing secret yourself, for example from `stripe listen`.
+
+The key and signing secret are encrypted, and the page never shows them again. Paste a new key for the same Stripe account at any time. To change accounts, or to go from test to live, let open checkouts finish, press **Disconnect Stripe**, then save the new key.
+
+| The page says | What to do |
+| --- | --- |
+| **Finish your Stripe account** | Open your Stripe Dashboard, finish what it lists, then press **Check Stripe**. Live checkout stays closed until then |
+| **Stripe is connected, but checkout is closed** | Your store hasn't set its proof key yet. It does that by itself |
+| **This key can't read its own Stripe account** | Use your secret key, or give the restricted key that permission. Nothing was saved |
+| **Stripe stopped sending payment updates** | The webhook was turned off, changed or deleted in Stripe, and Payments couldn't make a new one. Press **Check Stripe** to try again. If that doesn't help, give the key write access to Webhook Endpoints |
+| **Some payments aren't finished** | Wait, or press **Disconnect anyway**. Saving the same account's key later picks them up again |
+
+Developers: the [Direct Stripe contract](https://github.com/dinkuskit/payments/blob/v{{version}}/docs/direct-stripe.md) describes the private routes a store calls.
 
 ## When an Authorize.net checkout is paid twice
 

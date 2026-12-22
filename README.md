@@ -66,6 +66,11 @@ The plugin is adapter-ready rather than permanently Stripe-only. Future
 processors may be added as isolated modules behind the same Commerce-owned
 payment-provider contract. They do not require a second checkout model.
 
+Payment settings also takes the store's own Stripe key. The plugin then talks to
+Stripe itself, without the hosted service, through private routes the store's own
+code calls ([Direct Stripe](docs/direct-stripe.md)). It has been tested only
+against a stand-in for Stripe, and no released store calls those routes yet.
+
 ## Install type
 
 See [what ships and where it runs](https://dinkuskit.com/docs/developers/contribute#what-ships-and-where-it-runs)

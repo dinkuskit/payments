@@ -253,7 +253,7 @@ test('future not-before and wrong service scope fail closed', async () => {
 test('the plugin may contact exactly the hosts of its server-owned endpoints', async () => {
   // EmDash refuses any host not listed exactly, so the status endpoint's host must be declared.
   const manifest = JSON.parse(await readFile(new URL('../emdash-plugin.jsonc', import.meta.url), 'utf8'));
-  const hosts = new Set([REGISTRY_CONNECT_URL, REGISTRY_JWKS_URL, PRODUCTION_STATUS_ENDPOINT].map(url => new URL(url).hostname));
+  const hosts = new Set([REGISTRY_CONNECT_URL, REGISTRY_JWKS_URL, PRODUCTION_STATUS_ENDPOINT, 'https://api.stripe.com/v1'].map(url => new URL(url).hostname));
   assert.deepEqual([...manifest.allowedHosts].sort(), [...hosts].sort());
 });
 
