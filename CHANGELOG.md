@@ -1,5 +1,17 @@
 # @dinkuskit/payments
 
+## 0.6.1
+
+### Patch Changes
+
+- [#161](https://github.com/dinkuskit/payments/pull/161) [`2d5def7`](https://github.com/dinkuskit/payments/commit/2d5def7fbaaac56495d90c0642f6b5411c22492f) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Keep Authorize.net refunds, voids, and partial captures from counting as another payment, and reject amounts outside the checkout's exact cent bounds.
+
+- [#162](https://github.com/dinkuskit/payments/pull/162) [`e36e176`](https://github.com/dinkuskit/payments/commit/e36e1762add2b70c27118a772564b7c4d26c4121) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Harden the Authorize.net SAQ A boundary. `X-ANET-Signature` must now be exactly `sha512=` followed by 128 uniformly upper- or lower-case hex digits and is checked with WebCrypto's constant-time HMAC-SHA512 verify over the raw body bytes; a `SHA512=` prefix or mixed-case hex is refused as `invalid_signature`. The browser return hint also refuses credentialed, fragment, or non-ASCII return URLs. A new `accept-hosted-guard` module adds offline checks for the canonical Accept Hosted form URL per mode, store-origin return pages, full-page (no iframe, no card data) hosted payment requests, and an opt-in signed `eventDate` drift check.
+
+- [#150](https://github.com/dinkuskit/payments/pull/150) [`b247ce0`](https://github.com/dinkuskit/payments/commit/b247ce0601867a105c1c87e83d02bffb6d888072) Thanks [@saarius](https://github.com/saarius)! - Keep an Authorize.net payment unconfirmed when its transaction details include an unreadable settlement amount. A later lookup can confirm it from corrected details.
+
+- [#158](https://github.com/dinkuskit/payments/pull/158) [`b013514`](https://github.com/dinkuskit/payments/commit/b013514f8f8fb69ded86bbf9b0e9b8201ce1d5ae) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Ignore validly signed, non-replayed Authorize.net webhooks that are non-transaction events or carry a missing or non-DinkusKit `merchantReferenceId` with HTTP `200` (`{ received: true, ignored: true }`) and zero durable writes or provider lookups, preventing webhook deactivation on shared Authorize.net merchant accounts (for example, an existing storefront or virtual terminal alongside DinkusKit) while preserving signature, replay, and cross-store `site_mismatch` enforcement.
+
 ## 0.6.0
 
 ### Minor Changes
