@@ -9,6 +9,12 @@
     "dinkuskit.com",
     "payments.dinkuskit.com"
   ],
+  "storage": {
+    "attempts": { "indexes": ["dueAt", "paymentId"], "uniqueIndexes": ["invoiceRef"] },
+    "ledger": { "indexes": ["dueAt", "orderId"] },
+    "operations": { "indexes": ["dueAt", "orderId"], "uniqueIndexes": ["refundRef"] },
+    "cursors": { "indexes": [] }
+  },
   "admin": {
     "pages": [
       {
@@ -22,6 +28,11 @@
       "registry_session": {
         "label": "Payments Registry session",
         "description": "Encrypted Payments Connect session and this plugin's DinkusKit store key. Managed by Connect; don't change it here.",
+        "type": "secret"
+      },
+      "host_proof_key": {
+        "label": "Store proof key",
+        "description": "Encrypted key that lets Payments and Commerce trust each other's payment records. Managed by your store; don't change it here.",
         "type": "secret"
       }
     }
