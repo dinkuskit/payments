@@ -76,7 +76,7 @@ function anetForm(label: string, saved?: AnetKeys): Block {
       { type: "select", action_id: "mode", label: "Mode", initial_value: saved?.mode ?? "test",
         options: [{ label: "Test (sandbox account)", value: "test" }, { label: "Live (real cards)", value: "live" }] },
       { type: "text_input", action_id: "merchantId", initial_value: saved?.merchantId ?? "",
-        label: "Merchant ID (your Payment Gateway ID; empty: Payments reads it)" },
+        label: "Merchant ID (optional: your Payment Gateway ID)" },
       secret("apiLoginId", "API Login ID"),
       secret("transactionKey", "Transaction Key"),
       secret("signatureKey", "Signature Key"),
