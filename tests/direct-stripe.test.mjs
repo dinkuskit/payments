@@ -599,7 +599,9 @@ function page(stripe, siteUrl = "https://shop.example") {
   const ctx = { settings, storage: {}, site: { url: siteUrl }, http: { fetch: (...args) => stripe.fetch(...args) } };
   const save = (stripeKey, webhookSecret = "") =>
     directScreen(ctx, { type: "form_submit", action_id: "save_stripe_key", values: { stripeKey, webhookSecret } });
-  return { save, settings, saved, keys: () => readProviderKeys(settings) };
+  const check = async () => JSON.stringify((await directScreen(ctx, { type: "block_action", action_id: "check_stripe" })).screen);
+  const show = async () => JSON.stringify((await directScreen(ctx, { type: "page_load" })).screen);
+  return { save, check, show, ctx, settings, saved, keys: () => readProviderKeys(settings) };
 }
 
 test("a lost answer while making the webhook is asked for once more, with the same key", async () => {
@@ -621,6 +623,106 @@ test("a signing secret the owner pasted is kept, and replaces the webhook made b
   assert.deepEqual(stripe.webhooks, []);
   await save(RESTRICTED_KEY);
   assert.deepEqual([(await keys()).keys.webhook.secret, stripe.webhooks.length, stripe.count("POST", "/v1/webhook_endpoints")], [PASTED_SECRET, 0, 1]);
+});
+
+const LIVE_UPDATES = /as they happen/;
+const WEBHOOKS = "/v1/webhook_endpoints";
+
+test("a saved webhook Stripe shows is dead is forgotten when no new one can be made", async () => {
+  const broken = {
+    disabled: hook => { hook.status = "disabled"; },
+    deleted: (_hook, stripe) => { stripe.webhooks.length = 0; },
+    "sent elsewhere": hook => { hook.url = "https://other.example/hook"; },
+    "missing an event": hook => { hook.enabled_events = hook.enabled_events.slice(1); },
+    "missing an event and our tag": hook => { hook.enabled_events = hook.enabled_events.slice(1); hook.metadata = {}; },
+  };
+  const lost = () => { throw new Error("synthetic outage"); };
+  for (const [how, damage] of Object.entries(broken)) {
+    for (const status of [403, 429, 500, 0]) {
+      const name = `${how}, ${status}`;
+      const stripe = fakeStripe();
+      const { save, check, keys } = page(stripe);
+      await save(TEST_KEY);
+      damage(stripe.webhooks[0], stripe);
+      stripe.before = request => request.method !== "POST" ? undefined : status ? stripe.fail(status, {}) : lost();
+      const shown = await check();
+      assert.equal((await keys()).keys.webhook, null, name);
+      assert.match(shown, /Stripe stopped sending payment updates.*Select Check Stripe to try again/, name);
+      assert.doesNotMatch(shown, LIVE_UPDATES, name);
+      // Its secret is gone, so ours is removed; an address that isn't ours is never touched.
+      assert.equal(stripe.webhooks.length, how === "sent elsewhere" ? 1 : 0, name);
+      assert.doesNotMatch(await check(), LIVE_UPDATES, name);
+
+      stripe.before = undefined;
+      assert.match(await check(), LIVE_UPDATES, name);
+      assert.equal((await keys()).keys.webhook.endpointId, stripe.webhooks[0].id, name);
+    }
+  }
+});
+
+test("a saved webhook stays when Stripe's list can't be read or finished, or shows it still delivers", async () => {
+  const unread = {
+    "list 403": stripe => stripe.fail(403, {}),
+    "list 429": stripe => stripe.fail(429, {}),
+    "list 500": stripe => stripe.fail(500, {}),
+    "list lost": () => { throw new Error("synthetic outage"); },
+    "list cut short": () => Response.json({ object: "list", data: [], has_more: true }),
+    "older API version": undefined,
+  };
+  for (const [name, list] of Object.entries(unread)) {
+    const stripe = fakeStripe();
+    const { save, check, keys } = page(stripe);
+    await save(TEST_KEY);
+    const before = (await keys()).keys.webhook;
+    // Off at Stripe, but no complete list says so. The last case does get a list, and an older version still delivers.
+    if (list) stripe.webhooks[0].status = "disabled"; else stripe.webhooks[0].api_version = "2024-01-01";
+    stripe.before = request => request.path !== WEBHOOKS ? undefined : request.method === "GET" ? list?.(stripe) : stripe.fail(500, {});
+    const asked = stripe.count("POST", WEBHOOKS);
+    assert.match(await check(), LIVE_UPDATES, name);
+    if (list) assert.equal(stripe.count("POST", WEBHOOKS), asked, `${name}: no second webhook is asked for`);
+    assert.deepEqual((await keys()).keys.webhook, before, name);
+    assert.equal(stripe.webhooks.length, 1, name);
+  }
+});
+
+test("a saved webhook the owner edited is kept while it still delivers, and no second one is made", async () => {
+  const edits = { "all events": { enabled_events: ["*"] }, "our tag removed": { metadata: {} } };
+  for (const [name, edit] of Object.entries(edits)) {
+    for (const status of [200, 500]) {
+      const stripe = fakeStripe();
+      const { save, check, keys } = page(stripe);
+      await save(TEST_KEY);
+      const before = (await keys()).keys.webhook;
+      Object.assign(stripe.webhooks[0], edit);
+      stripe.before = request => request.method === "POST" && status !== 200 ? stripe.fail(status, {}) : undefined;
+      assert.match(await check(), LIVE_UPDATES, name);
+      assert.deepEqual((await keys()).keys.webhook, before, name);
+      assert.deepEqual([stripe.webhooks.length, stripe.count("POST", WEBHOOKS)], [1, 1], name);
+    }
+  }
+});
+
+test("a store that changed address isn't told its old webhook still reaches it", async () => {
+  const stripe = fakeStripe();
+  const { save, show, check, ctx } = page(stripe);
+  await save(TEST_KEY);
+  assert.match(await show(), LIVE_UPDATES);
+  for (const [url, says] of [["http://localhost:4321", /public HTTPS address/], ["https://new.example", /select Check Stripe to try again/]]) {
+    ctx.site.url = url;
+    assert.match(await show(), says);
+    assert.doesNotMatch(await show(), LIVE_UPDATES);
+  }
+  assert.match(await check(), LIVE_UPDATES);
+});
+
+test("a pasted signing secret is kept while Stripe's webhook calls fail", async () => {
+  const stripe = fakeStripe();
+  const { save, check, keys } = page(stripe);
+  await save(TEST_KEY, PASTED_SECRET);
+  stripe.before = request => request.path === WEBHOOKS ? stripe.fail(500, {}) : undefined;
+  assert.match(await check(), /through the webhook you set up/);
+  assert.deepEqual((await keys()).keys.webhook, { secret: PASTED_SECRET, endpointId: null, url: null });
+  assert.equal(stripe.count("GET", WEBHOOKS), 0);
 });
 
 test("of two saves at once, the loser removes only the webhook it made", async () => {

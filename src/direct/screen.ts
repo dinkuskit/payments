@@ -61,10 +61,12 @@ export function withKeyForm(screen: { blocks: unknown[] }, notice?: Notice): Scr
 }
 
 function updatesText(webhook: SavedWebhook | null, siteUrl: string): string {
-  if (webhook?.endpointId) return "Payment updates: Stripe sends them to your store as they happen.";
-  if (webhook) return "Payment updates: Stripe sends them through the webhook you set up.";
-  return publicWebhookUrl(siteUrl)
-    ? "Payment updates: checked every minute, if your store is set up for direct payments. Stripe didn't let this key set up a webhook. To get updates at once, give the key write access to Webhook Endpoints, then select Check Stripe."
+  const url = publicWebhookUrl(siteUrl);
+  if (webhook?.endpointId === null) return "Payment updates: Stripe sends them through the webhook you set up.";
+  // One made for an address this store no longer has reaches nobody here.
+  if (webhook && webhook.url === url) return "Payment updates: Stripe sends them to your store as they happen.";
+  return url
+    ? "Payment updates: checked every minute, if your store is set up for direct payments. Payments couldn't set up a webhook in Stripe. To get updates at once, select Check Stripe to try again. If that doesn't help, give the key write access to Webhook Endpoints first."
     : "Payment updates: checked every minute, if your store is set up for direct payments. Stripe can only send updates to a public HTTPS address, and this store doesn't have one.";
 }
 
@@ -154,6 +156,7 @@ async function connect(ctx: Context, saved: SavedKeys, key: string, pastedSecret
   let webhook = current?.webhook && (current.webhook.endpointId === null || current.webhook.url === url) ? current.webhook : null;
   let made: string | null = null;
   let stale: string[] = [];
+  let lost = false;
   if (pastedSecret) {
     // Ours would go on signing with a secret this store no longer has.
     if (webhook?.endpointId) stale = [webhook.endpointId];
@@ -164,9 +167,10 @@ async function connect(ctx: Context, saved: SavedKeys, key: string, pastedSecret
       const setup = await ensureStripeWebhook(stripe, url, webhook, `dinkus-webhook-${crypto.randomUUID()}`);
       webhook = setup.webhook;
       stale = setup.stale;
-      if (setup.created) made = setup.webhook.endpointId;
+      if (setup.created) made = webhook?.endpointId ?? null;
+      lost = webhook === null;
     } catch (error) {
-      // Payments still works without it, and the page says how.
+      // Nothing is known against a saved webhook, so it stays. Without one Payments still works, and the page says how.
       if (!(error instanceof StripeError)) throw error;
     }
   }
@@ -181,6 +185,10 @@ async function connect(ctx: Context, saved: SavedKeys, key: string, pastedSecret
   }
   // Only now is the new secret safe, so only now can the old endpoints go.
   for (const id of stale) await remove(id);
+  if (lost) {
+    return { variant: "alert", title: "Stripe stopped sending payment updates",
+      description: "The webhook Payments made was turned off, changed or deleted in Stripe, and a new one couldn't be made. Your key is saved and still works. Select Check Stripe to try again." };
+  }
   return { variant: "default", title: "Stripe key saved", description: `Payments checked it with Stripe: account ${account.id}, ${mode} mode.` };
 }
 

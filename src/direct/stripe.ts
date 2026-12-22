@@ -250,7 +250,8 @@ export interface SavedWebhook {
 }
 
 export interface WebhookSetup {
-  webhook: SavedWebhook & { endpointId: string };
+  /** Null when Stripe showed that the saved endpoint can't deliver, and no new one could be made. */
+  webhook: SavedWebhook | null;
   created: boolean;
   /** This plugin's other endpoints for the same address. Remove them only once `webhook` is saved. */
   stale: string[];
@@ -260,6 +261,9 @@ export interface WebhookSetup {
  * Keep the saved endpoint if Stripe still has it as this version needs it;
  * otherwise make one. Stripe shows an endpoint's signing secret only when it is
  * made, so one whose secret is not saved cannot be reused.
+ *
+ * It throws when nothing can be said against the saved endpoint: Stripe's list
+ * could not be read, or shows that it still delivers.
  */
 export async function ensureStripeWebhook(
   stripe: StripeClient,
@@ -267,15 +271,17 @@ export async function ensureStripeWebhook(
   saved: SavedWebhook | null,
   idempotencyKey: string,
 ): Promise<WebhookSetup> {
-  const { items } = await stripe.webhooks();
-  const mine = items.filter(item => item.url === url && recordOf(item.metadata).managed_by === OWNER_TAG && typeof item.id === "string");
-  const current = mine.find(item =>
-    saved !== null && saved.url === url && item.id === saved.endpointId && item.status === "enabled" &&
-    item.api_version === STRIPE_API_VERSION && Array.isArray(item.enabled_events) &&
-    STRIPE_WEBHOOK_EVENTS.every(event => (item.enabled_events as unknown[]).includes(event)));
+  const { items, more } = await stripe.webhooks();
+  if (saved && more && !items.some(item => item.id === saved.endpointId)) throw new StripeError("list_incomplete");
+  // The saved one is known by its ID: an owner can edit our tag, or choose all events, and it still delivers.
+  const mine = items.filter(item => item.url === url && typeof item.id === "string" &&
+    (item.id === saved?.endpointId || recordOf(item.metadata).managed_by === OWNER_TAG));
+  const delivering = mine.find(({ id, status, enabled_events: events }) =>
+    saved !== null && saved.url === url && id === saved.endpointId && status === "enabled" &&
+    Array.isArray(events) && (events.includes("*") || STRIPE_WEBHOOK_EVENTS.every(event => events.includes(event))));
   const others = (keep: unknown) => mine.map(item => item.id as string).filter(id => id !== keep).slice(0, MAX_REMOVALS);
-  if (current && saved) {
-    return { webhook: { ...saved, endpointId: current.id as string }, created: false, stale: others(current.id) };
+  if (saved && delivering?.api_version === STRIPE_API_VERSION) {
+    return { webhook: saved, created: false, stale: others(saved.endpointId) };
   }
 
   const form = encodeForm({
@@ -284,12 +290,17 @@ export async function ensureStripeWebhook(
   });
   const make = () => stripe.createWebhook(form, idempotencyKey);
   // A lost answer would lose the secret with it, so ask once more with the same key.
-  const made = await make().catch(error => {
-    if (error instanceof StripeError && error.status === 0 && error.code !== "redirect_refused") return make();
-    throw error;
-  });
-  if (typeof made.id !== "string" || !isWebhookSecret(made.secret)) throw new StripeError("webhook_unreadable");
-  return { webhook: { secret: made.secret, endpointId: made.id, url }, created: true, stale: others(made.id) };
+  try {
+    const made = await make().catch(error => {
+      if (error instanceof StripeError && error.status === 0 && error.code !== "redirect_refused") return make();
+      throw error;
+    });
+    if (typeof made.id !== "string" || !isWebhookSecret(made.secret)) throw new StripeError("webhook_unreadable");
+    return { webhook: { secret: made.secret, endpointId: made.id, url }, created: true, stale: others(made.id) };
+  } catch (error) {
+    if (!(error instanceof StripeError) || !saved || delivering) throw error;
+    return { webhook: null, created: false, stale: others(null) };
+  }
 }
 
 // ---------------------------------------------------------------------------

@@ -404,13 +404,41 @@ test("a store Stripe can't reach, or a key that can't make webhooks, is saved an
   limited.stripe.before = request => request.path === "/v1/webhook_endpoints"
     ? limited.stripe.fail(403, { type: "invalid_request_error", message: "synthetic private text" }) : undefined;
   const page = assertNoSecrets(limited, await saveKey(limited, RESTRICTED_KEY));
-  assert.match(page, /checked every minute, if your store is set up for direct payments\. Stripe didn't let this key set up a webhook/);
+  assert.match(page, /checked every minute, if your store is set up for direct payments\. Payments couldn't set up a webhook in Stripe.*give the key write access to Webhook Endpoints/);
   assert.doesNotMatch(page, /synthetic private text/);
   assert.equal((await limited.setting<StripeKeys>("provider_keys"))!.webhook, null);
   // Once the key may, Check Stripe finishes the job.
   limited.stripe.before = undefined;
   assert.match(texts(await press(limited, "check_stripe")), /Stripe sends them to your store as they happen/);
   trace("8 polling", "restricted key without webhook access: saved, page says why; after the permission is given, Check Stripe makes the webhook");
+});
+
+test("Check Stripe forgets a webhook Stripe turned off when it can't make another, and keeps one it can't check", async () => {
+  const host = await store();
+  const { stripe } = host;
+  await saveKey(host, TEST_KEY);
+  const webhook = async () => (await host.setting<StripeKeys>("provider_keys"))!.webhook;
+  const first = await webhook();
+  const live = /Stripe sends them to your store as they happen/;
+
+  stripe.before = request => request.path === "/v1/webhook_endpoints" ? stripe.fail(500, { type: "api_error" }) : undefined;
+  assert.match(assertNoSecrets(host, await press(host, "check_stripe")), live);
+  assert.deepEqual(await webhook(), first, "a list that can't be read says nothing about the webhook");
+
+  stripe.webhooks[0].status = "disabled";
+  stripe.before = request => request.method === "POST" ? stripe.fail(403, { type: "invalid_request_error" }) : undefined;
+  const shown = assertNoSecrets(host, await press(host, "check_stripe"));
+  assert.match(shown, /Stripe stopped sending payment updates/);
+  assert.match(shown, /checked every minute.*Payments couldn't set up a webhook in Stripe.*select Check Stripe to try again/);
+  assert.doesNotMatch(shown, live);
+  assert.equal(await webhook(), null);
+  assert.doesNotMatch(texts(await load(host)), live);
+  assert.equal((await host.trusted("settlement/webhook", new TextEncoder().encode("{}")) as { code: string }).code, "WEBHOOK_NOT_SET_UP");
+
+  stripe.before = undefined;
+  assert.match(assertNoSecrets(host, await press(host, "check_stripe")), live);
+  assert.deepEqual(stripe.webhooks.map(item => item.id), [(await webhook())!.endpointId]);
+  trace("8 polling", "webhook list fails: saved webhook kept; webhook turned off and a new one refused: forgotten, page says updates stopped; next Check Stripe makes one");
 });
 
 test("a key is saved only with its own readable account, and never replaces another account's", async () => {

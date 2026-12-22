@@ -27,7 +27,8 @@ secret keys work, and the key itself says whether it is for test or live.
 | Situation | Result |
 | --- | --- |
 | Localhost, or no public HTTPS address | Saved without a webhook. The page says payments are checked every minute if the store is set up for it: that is the store's own schedule calling `settlement/verify` |
-| The key may not make webhooks | The same, and the page says which permission is missing |
+| The key may not make webhooks | The same, and the page says which permission to give |
+| The webhook Payments made was turned off, changed or deleted in Stripe, and a new one can't be made | The old webhook is forgotten, removed from Stripe if it is still at this address, and the page says updates stopped. **Check Stripe** tries again. If Stripe's list of webhooks can't be read, the saved one is kept |
 | The owner pastes a signing secret, for example from `stripe listen` | That secret is used from then on, no webhook is made, and the one Payments made before is removed |
 | The account isn't finished at Stripe | Saved. The page links to the Stripe Dashboard. A test key takes test payments; a live key opens no checkout until **Check Stripe** finds the account ready |
 | The key is for another account or mode than the saved one | Refused. Disconnect first |

@@ -58,6 +58,7 @@ The key and signing secret are encrypted, and the page never shows them again. P
 | **Finish your Stripe account** | Open your Stripe Dashboard, finish what it lists, then press **Check Stripe**. Live checkout stays closed until then |
 | **Stripe is connected, but checkout is closed** | Your store hasn't set its proof key yet. It does that by itself |
 | **This key can't read its own Stripe account** | Use your secret key, or give the restricted key that permission. Nothing was saved |
+| **Stripe stopped sending payment updates** | The webhook was turned off, changed or deleted in Stripe, and Payments couldn't make a new one. Press **Check Stripe** to try again. If that doesn't help, give the key write access to Webhook Endpoints |
 | **Some payments aren't finished** | Wait, or press **Disconnect anyway**. Saving the same account's key later picks them up again |
 
 Developers: the [Direct Stripe contract](https://github.com/dinkuskit/payments/blob/v{{version}}/docs/direct-stripe.md) describes the private routes a store calls.
