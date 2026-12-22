@@ -54,7 +54,7 @@ const attempt = (changes: Partial<NewAttempt> = {}): NewAttempt =>
     requestExpiresAt: 1_800_001_845, dueAt: NOW, ...changes,
   });
 const reversal = (changes: Partial<NewReversalOperation> = {}): NewReversalOperation =>
-  ({ ...identity, id: "command-1", operationType: "full_refund", paymentId: "pi_demo_001", refundRef: "refund-1", dueAt: NOW, ...changes });
+  ({ ...identity, id: "command-1", operationType: "full_refund", attemptId: "attempt-1", paymentId: "pi_demo_001", refundRef: "refund-1", dueAt: NOW, ...changes });
 const EVENT_ID = "stripe:acct_demo_001:test:capture:pi_demo_001";
 
 const insert = (changes?: Partial<LedgerFacts>) => ok<CreateResult<SettlementLedgerRecord>>({ op: "event", facts: event(changes) });
