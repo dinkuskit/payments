@@ -119,6 +119,8 @@ export type ReversalOperationStatus = (typeof REVERSAL_OPERATION_STATUSES)[numbe
 
 export interface ReversalOperationRecord extends SettlementIdentity, LeasedRecord {
   id: string;
+  /** The payment attempt the command was first sent for. */
+  attemptId: string;
   operationType: ReversalOperationType;
   /** The provider payment being refunded or voided. */
   paymentId: string;

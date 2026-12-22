@@ -170,6 +170,7 @@ export async function createAttempt(
 export interface NewReversalOperation extends SettlementIdentity {
   /** The command ID, so repeating a command finds the same reversal. */
   id: string;
+  attemptId: string;
   operationType: ReversalOperationType;
   paymentId: string;
   refundRef: string;
@@ -182,15 +183,15 @@ export async function createReversalOperation(
   facts: NewReversalOperation,
   now: number,
 ): Promise<CreateResult<ReversalOperationRecord>> {
-  const { id, operationType, paymentId, refundRef, dueAt } = facts;
+  const { id, attemptId, operationType, paymentId, refundRef, dueAt } = facts;
   requireRecord(
-    isId(id) && hasText(paymentId) && hasText(refundRef) && REVERSAL_OPERATION_TYPES.includes(operationType),
+    isId(id) && isId(attemptId) && hasText(paymentId) && hasText(refundRef) && REVERSAL_OPERATION_TYPES.includes(operationType),
   );
   const record: ReversalOperationRecord = {
-    ...chargeIdentity(facts), ...newLease(dueAt, now), id, operationType, paymentId, refundRef,
+    ...chargeIdentity(facts), ...newLease(dueAt, now), id, attemptId, operationType, paymentId, refundRef,
     status: "intent", providerOpId: null, sentAt: null, reason: null,
   };
-  return createOnce(operations, record, [...IDENTITY_FIELDS, "operationType", "paymentId"], "refundRef");
+  return createOnce(operations, record, [...IDENTITY_FIELDS, "attemptId", "operationType", "paymentId"], "refundRef");
 }
 
 export type LedgerFacts = FinancialEventEvidence & {

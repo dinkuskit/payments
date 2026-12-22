@@ -104,7 +104,7 @@ test("a v0.6.1 store keeps its encrypted Connect session and gains the ledger st
       requestExpiresAt: 1_800_001_845, dueAt: NOW,
     } });
     const reversal = (id: string) => send({ op: "reversal", now: NOW,
-      facts: { ...facts, id, operationType: "full_refund", paymentId: "pi_demo_001", refundRef: "refund-1", dueAt: NOW } });
+      facts: { ...facts, id, attemptId: "attempt-1", operationType: "full_refund", paymentId: "pi_demo_001", refundRef: "refund-1", dueAt: NOW } });
 
     assert.equal((await attempt("attempt-1")).value?.created, true);
     assert.equal((await reversal("command-1")).value?.created, true);

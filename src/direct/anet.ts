@@ -93,13 +93,10 @@ export function createAnetClient(fetch: StripeFetch, keys: Pick<AnetKeys, "mode"
     if (recordOf(body.messages).resultCode !== "Ok") throw new AuthorizeNetError("invalid_provider_response");
     return body;
   };
-  /** `from` items came on earlier pages. A page with fewer than `full` has to be the last one. */
-  async function list(name: string, field: string, params: JsonRecord, from = 0, full = Infinity): Promise<JsonRecord[]> {
+  async function list(name: string, field: string, params: JsonRecord): Promise<{ items: JsonRecord[]; total: number }> {
     const { [field]: items = [], totalNumInResultSet } = await call(name, params);
-    // An answer that counts more than it lists would read as "never paid".
-    if (!Array.isArray(items) || !items.every(isRecord) ||
-        (items.length < full && Number(totalNumInResultSet ?? 0) > from + items.length)) throw new AuthorizeNetError("invalid_provider_response");
-    return items;
+    if (!Array.isArray(items) || !items.every(isRecord)) throw new AuthorizeNetError("invalid_provider_response");
+    return { items, total: Number(totalNumInResultSet) || 0 };
   }
 
   return {
@@ -110,10 +107,10 @@ export function createAnetClient(fetch: StripeFetch, keys: Pick<AnetKeys, "mode"
     /** One page, newest first. Without a `batchId`, the payments that have not settled yet. */
     transactions: (params: JsonRecord, offset = 1, limit = PAGE) => {
       const page = { sorting: { orderBy: "submitTimeUTC", orderDescending: true }, paging: { limit, offset } };
-      return list(params.batchId ? "getTransactionListRequest" : "getUnsettledTransactionListRequest", "transactions", { ...params, ...page }, (offset - 1) * limit, limit);
+      return list(params.batchId ? "getTransactionListRequest" : "getUnsettledTransactionListRequest", "transactions", { ...params, ...page });
     },
-    batches: (firstSettlementDate: string, lastSettlementDate: string) =>
-      list("getSettledBatchListRequest", "batchList", { firstSettlementDate, lastSettlementDate }),
+    batches: async (firstSettlementDate: string, lastSettlementDate: string) =>
+      (await list("getSettledBatchListRequest", "batchList", { firstSettlementDate, lastSettlementDate })).items,
     /** Move money back. Answers only when Authorize.net clearly did or clearly refused; anything else is an error. */
     async reverse(transactionRequest: JsonRecord, refId?: string): Promise<{ transId: string } | { refused: string }> {
       const body = await transport.request({ createTransactionRequest: { merchantAuthentication, refId, transactionRequest } });
@@ -204,8 +201,13 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
     const matches: JsonRecord[] = [];
     let complete = true;
     const read = async (params: JsonRecord, pages: number): Promise<number> => {
+      let promised = 0;
       for (let page = 1; page <= pages; page += 1) {
-        const items = await anet.transactions(params, page);
+        const { items, total } = await anet.transactions(params, page);
+        promised = Math.max(promised, total);
+        // It ended before all it promised: cut short, or payments that settled between two pages moved one past the
+        // page just read. Either would read as "never paid", so it is all read again later.
+        if (items.length < PAGE && (page - 1) * PAGE + items.length < promised && matches.length === 0) throw new AuthorizeNetError("list_incomplete");
         matches.push(...items.filter(item => item.invoiceNumber === reference));
         if (items.length < PAGE || Date.parse(String(items.at(-1)?.submitTimeUTC)) < since) return page;
       }
@@ -505,9 +507,12 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
     const status = tx.status ?? "";
     if (isRefund(tx) || tx.invoiceNumber !== attempt.invoiceRef || tx.authAmountMinor !== attempt.amountMinor) return review(held, attempt, "payment_mismatch");
     const whole = held.amountMinor === attempt.amountMinor;
-    // Approved since it was last read as held: Commerce has to hear of the payment before it hears it was given back.
-    if (attempt.status !== "paid" && status !== "voided" && reading(tx, attempt).state === "paid") {
-      await record(attempt, [fact("capture", tx.id, attempt.amountMinor)]);
+    const { state, amountMinor } = reading(tx, attempt);
+    if (state === "paid") {
+      if (amountMinor !== attempt.amountMinor) return review(held, attempt, "amount_mismatch");
+      // Approved since it was last read as held: Commerce has to hear of the payment before it hears it was given back.
+      const known = await core.savedRows(attempt);
+      if (!core.captureOf(known, tx.id)) await record(attempt, [fact("capture", tx.id, amountMinor)], known);
     }
     if (status === "voided" && whole) return core.completeReversal(held, attempt.id, held.paymentId);
 
@@ -519,7 +524,6 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
     }
     if (SETTLING.includes(status)) return wait(held, attempt, "not_settled");
     if (status !== "settledSuccessfully" || tx.responseCode !== 1) return review(held, attempt, `payment_${/^\w{1,40}$/.test(status) ? status : "unknown"}`);
-    if (tx.settleAmountMinor !== attempt.amountMinor) return review(held, attempt, "amount_mismatch");
     // Written so that a missing date is too late as well.
     if (!(now() - Date.parse(tx.settledAt ?? "") <= REFUND_DAYS * DAY_MS)) return review(held, attempt, "refund_too_late");
     if (!tx.cardLast4) return review(held, attempt, "card_unknown");

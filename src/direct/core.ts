@@ -298,11 +298,10 @@ export function createDirectCore(
     let row = await operations.get(commandId);
     if (!row && (!allowed.includes(attempt.status) || !paymentId)) return refuse("NOT_PAID");
     requireInput(amountMinor <= attempt.amountMinor);
-    // Authorize.net's attempt lets go of a hold once it is voided, so its own payment can differ from the saved one.
-    if (row && (!sameSettlement(row, { ...attempt, amountMinor }) || (provider === "stripe" && row.paymentId !== paymentId))) refuse("REQUEST_CHANGED");
+    if (row && (row.attemptId !== attemptId || !sameSettlement(row, { ...attempt, amountMinor }))) refuse("REQUEST_CHANGED");
     if (!row) {
       const saved = await createReversalOperation(operations, {
-        id: commandId, provider, merchantAccountId, mode, storeId, orderId, lockVersion, amountMinor, currency,
+        id: commandId, attemptId, provider, merchantAccountId, mode, storeId, orderId, lockVersion, amountMinor, currency,
         operationType: refundType(amountMinor, attempt.amountMinor), paymentId: paymentId!, refundRef: await newRef(attempt, commandId), dueAt: now(),
       }, now());
       if (!saved.created && saved.conflict) refuse("REQUEST_CHANGED");

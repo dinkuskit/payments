@@ -20,7 +20,7 @@ const identity = {
 };
 const event = { ...identity, operationType: "capture", providerOpId: "pi_demo_001", observedAt: NOW };
 const attempt = { ...identity, id: "attempt-1", invoiceRef: "invoice-1", fingerprint: "synthetic-fingerprint", request: "mode=payment", requestExpiresAt: 1_800_001_845, dueAt: NOW };
-const reversal = { ...identity, id: "command-1", operationType: "void", paymentId: "pi_demo_001", refundRef: "refund-1", dueAt: NOW };
+const reversal = { ...identity, id: "command-1", attemptId: "attempt-1", operationType: "void", paymentId: "pi_demo_001", refundRef: "refund-1", dueAt: NOW };
 const claimOptions = { now: NOW, limit: 2, leaseMs: 45_000, leaseOwner: "worker" };
 
 test("the manifest declares the ledger storage and proof key, and adds only the two providers' API hosts", async () => {

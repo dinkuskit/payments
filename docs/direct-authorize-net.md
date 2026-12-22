@@ -141,4 +141,6 @@ Codes that differ from Stripe's: `AUTHORIZE_NET_UNAVAILABLE`,
 2. Receive one real signed notice. Payments uses the Signature Key as text.
 3. How soon a new payment is in the unsettled list.
 4. That an approved hold reports response code 1. Until it does, it stays held.
-5. That the held list and `getMerchantDetailsRequest` answer as documented.
+5. That the held list and `getMerchantDetailsRequest` answer as documented, and
+   that `totalNumInResultSet` counts what the list shows. If it counts more, a
+   checkout nobody paid stays `unknown` instead of ending.

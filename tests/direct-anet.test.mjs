@@ -680,6 +680,53 @@ test("a hold approved just before it is reversed is told as a payment first", as
   }
 });
 
+test("a hold approved for another amount, or behind another payment, is never given back untold", async () => {
+  const short = await store();
+  await short.service.start(anetInput());
+  const held = short.anet.hold();
+  await short.service.verify(id);
+  Object.assign(held, { status: "capturedPendingSettlement", code: 1, authorized: 2500, amount: 2400 });
+  const refused = await short.service.reverse(refund());
+  assert.deepEqual([refused.outcome, refused.reason, short.anet.count("createTransactionRequest")], ["review", "amount_mismatch", 0]);
+  assert.equal((await short.service.verify(id)).events[0].evidence.amountMinor, 2400);
+
+  // The command for the hold got nowhere, the shopper paid another way, and only then the hold was approved.
+  const f = await store();
+  await f.service.start(anetInput());
+  const first = f.anet.hold();
+  await f.service.verify(id);
+  f.anet.before = lose;
+  await f.service.reverse(refund());
+  f.anet.before = undefined;
+  f.anet.pay();
+  await f.service.verify(id);
+  Object.assign(first, { status: "capturedPendingSettlement", code: 1 });
+  assert.deepEqual(kinds(await f.service.reverse(refund())), ["void"]);
+  assert.deepEqual(f.saved("ledger").map(row => [row.operationType, row.providerOpId === first.transId]), [["capture", false], ["capture", true], ["void", true]]);
+});
+
+test("a command repeated for another attempt of the same order is refused", async () => {
+  const f = await paid();
+  assert.equal((await f.service.reverse(refund())).outcome, "done");
+  await f.service.start(anetInput({}, { attemptId: "attempt-1002" }));
+  f.anet.pay();
+  assert.equal((await f.service.verify("attempt-1002")).outcome, "paid");
+  await assert.rejects(f.service.reverse({ ...refund(), attemptId: "attempt-1002" }), { code: "REQUEST_CHANGED" });
+});
+
+test("a list that shrinks between two pages is read again, not taken for complete", async () => {
+  const f = await store();
+  await f.service.start(anetInput());
+  f.anet.pay({ submittedAt: NOW });
+  for (let index = 0; index < 1000; index += 1) f.anet.add({ invoice: "other", submittedAt: NOW + 1000 });
+  f.at.now += HOUR;
+  // One newer payment settles after the first page was read, which moves ours onto it.
+  f.anet.after = request => { if (request.name === "getUnsettledTransactionListRequest" && !request.body.status) { f.anet.after = undefined; Object.assign(f.anet.transactions.at(-1), { batchId: "9", settledAt: f.at.now, status: "settledSuccessfully" }); } };
+  const moved = await f.service.verify(id);
+  assert.deepEqual([moved.outcome, moved.reason], ["unknown", "list_incomplete"]);
+  assert.equal((await f.service.verify(id)).outcome, "paid");
+});
+
 test("statuses that say nothing never crowd out a payment, and a refund's notice comes back until it is recorded", async () => {
   const f = await store();
   await f.service.start(anetInput());
