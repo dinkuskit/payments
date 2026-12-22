@@ -23,7 +23,7 @@ first line of each route then refuses every signed-in person as well, an
 Administrator or their API token included, so only an in-process call gets
 through. Never list them as public: Stripe calls the store's own
 `/webhooks/payments/stripe` page, which passes the raw bytes on
-([Direct Stripe](direct-stripe.md)).
+([Direct Stripe](direct-stripe.md), [Direct Authorize.net](direct-authorize-net.md)).
 
 `src/registry/manifest.ts` exports `registryRouteManifest` (for stable
 `r_3brsc2on3bu673rn`) and `betaRegistryRouteManifest` (for beta

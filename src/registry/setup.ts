@@ -79,41 +79,41 @@ function utcTime(ms: number): string {
   return `${MONTHS[at.getUTCMonth()]} ${at.getUTCDate()}, ${at.getUTCFullYear()} at ${hour % 12 || 12}:${minute} ${hour < 12 ? "AM" : "PM"} UTC`;
 }
 
-function testOrderStep(status: PaymentsStatus | null, connectionState?: string): SetupStep {
-  const title = "Place a test order";
+function testOrderProgress(status: PaymentsStatus | null, connectionState?: string): Pick<SetupStep, "description"> & Partial<SetupStep> {
   if (connectionState === "action_required" || connectionState === "store_key_required" || connectionState === "pass_refused") {
-    return { title, status: "unchecked", description: "Your test orders can't be checked until this page can read your payment status." };
+    return { status: "unchecked", description: "Your test orders can't be checked until this page can read your payment status." };
   }
   if (connectionState === "authorized") {
-    return { title, status: "incomplete", description: `${unconfirmedCommerceOrder} Check the payment connection before placing a test order.` };
+    return { description: `${unconfirmedCommerceOrder} Check the payment connection before placing a test order.` };
   }
   const order = status?.testOrder;
   if (order) {
     const provider = providerName(order.provider);
     const paid = `${provider} confirmed a paid TEST order of ${dollars(order.total.minor)} on ${utcTime(order.paidAt)}`;
     if (order.state === "recorded") {
-      return { title, status: "complete", description: `${paid}, and Commerce saved it. You'll find it in Orders, marked TEST.` };
+      return { status: "complete", description: `${paid}, and Commerce saved it. You'll find it in Orders, marked TEST.` };
     }
     if (order.state === "awaiting_commerce") {
-      return { title, status: "incomplete", description: `${paid}. Waiting for Commerce to save it; Commerce checks for payment notices every 5 minutes.` };
+      return { description: `${paid}. Waiting for Commerce to save it; Commerce checks for payment notices every 5 minutes.` };
     }
-    return { title, status: "incomplete", description: `${paid}. Waiting for ${provider}'s payment notice to reach Payments.` };
+    return { description: `${paid}. Waiting for ${provider}'s payment notice to reach Payments.` };
   }
   if (status?.state === "ready") {
-    if (status.mode !== "test" || !status.connectionEvidence) return { title, status: "incomplete", description: unconfirmedCommerceOrder };
+    if (status.mode !== "test" || !status.connectionEvidence) return { description: unconfirmedCommerceOrder };
     const provider = providerName(status.connectionEvidence.provider);
     const card = `${provider === "Authorize.net" ? "an" : "a"} ${provider} test card`;
     return {
-      title,
-      status: "incomplete",
       description: `Place an order on your store and pay with ${card}. This step completes when ${provider} confirms the payment and Commerce saves the order.`,
     };
   }
   if (status?.state === "checking" || (!status && (connectionState === "checking" || connectionState === "check_failed" || connectionState === "setup_unconfirmed"))) {
-    return { title, status: "incomplete", description: `${unconfirmedCommerceOrder} It could not be checked right now. Try again shortly.` };
+    return { description: `${unconfirmedCommerceOrder} It could not be checked right now. Try again shortly.` };
   }
-  return { title, status: "incomplete", description: `${unconfirmedCommerceOrder} Connect payments first, then place a test order.` };
+  return { description: `${unconfirmedCommerceOrder} Connect payments first, then place a test order.` };
 }
+/** Not complete unless it says otherwise. */
+const testOrderStep = (...input: Parameters<typeof testOrderProgress>): SetupStep =>
+  ({ title: "Place a test order", status: "incomplete", ...testOrderProgress(...input) });
 
 const SETUP_REFUSAL_TEXT: Record<SetupRefusal, string> = {
   merchant_country_required: "Stripe setup needs your business country. No Stripe account was created. Select Check connection, choose the country where your business is registered, then select Set up Stripe.",
@@ -138,18 +138,18 @@ function describeConnectionFailure(message: unknown): string {
     : FAILURE_TEXT.restart_required;
 }
 
-function connectionStep(status: PaymentsStatus | null, connectionState?: string, diagnostics?: ConnectionDiagnostics, checkFailure?: unknown, pendingChecked = false, refusal?: unknown, failureMessage?: unknown): SetupStep {
+function connectionProgress(status: PaymentsStatus | null, connectionState?: string, diagnostics?: ConnectionDiagnostics, checkFailure?: unknown, pendingChecked = false, refusal?: unknown, failureMessage?: unknown): Pick<SetupStep, "description"> & Partial<SetupStep> {
   if (connectionState === "provider_identity") {
-    return { title: "Connect payments", status: "incomplete", description: "The identity diagnostic does not refresh payment readiness. Use Check connection to check setup status." };
+    return { description: "The identity diagnostic does not refresh payment readiness. Use Check connection to check setup status." };
   }
   if (connectionState === "setup_unconfirmed") {
-    return { title: "Connect payments", status: "incomplete", description: describeStatusCheckFailure(checkFailure, true) };
+    return { description: describeStatusCheckFailure(checkFailure, true) };
   }
   if (connectionState === "authorized") {
-    return { title: "Connect payments", status: "incomplete", description: "Your DinkusKit authorization was saved. Use Check connection to read the payment account status. No processor setup was attempted." };
+    return { description: "Your DinkusKit authorization was saved. Use Check connection to read the payment account status. No processor setup was attempted." };
   }
   if (connectionState === "check_failed") {
-    return { title: "Connect payments", status: "incomplete", description: describeStatusCheckFailure(checkFailure) };
+    return { description: describeStatusCheckFailure(checkFailure) };
   }
   if (status?.state === "connecting" || status?.state === "recovery_required") {
     const messages = {
@@ -162,67 +162,57 @@ function connectionStep(status: PaymentsStatus | null, connectionState?: string,
       unknown: "Account setup failed, but no safe detailed cause is available. Contact support.",
     };
     const description = diagnostics?.lastFailure ? messages[diagnostics.lastFailure.category] : "The payment account has not been confirmed. No recorded failure detail is available for this attempt.";
-    return { title: "Connect payments", status: "incomplete", description: `${description} ${status.state === "recovery_required" ? "The safe setup retry window has ended. Contact support to recover this connection; do not start another account." : "Your DinkusKit authorization is connected. Check status before deciding whether to explicitly resume setup."}` };
+    return { description: `${description} ${status.state === "recovery_required" ? "The safe setup retry window has ended. Contact support to recover this connection; do not start another account." : "Your DinkusKit authorization is connected. Check status before deciding whether to explicitly resume setup."}` };
   }
   if (connectionState === "finish_setup") {
     return {
-      title: "Connect payments",
-      status: "incomplete",
       description: "Almost ready: this store is already connected to DinkusKit. Select Finish setup to connect Payments to the same business, then choose your business country and set up Stripe here.",
     };
   }
   if (connectionState === "unconfigured") {
     return {
-      title: "Connect payments",
-      status: "incomplete",
       description: "Connect your DinkusKit account to check payment setup. No Payments service endpoint is configured.",
     };
   }
   if (connectionState === "pending") {
     return {
-      title: "Connect payments",
-      status: "incomplete",
       description: pendingChecked
         ? "DinkusKit hasn't recorded your approval yet. Select Authorize Payments at DinkusKit, select Approve there, and DinkusKit brings you back here."
         : "Select Authorize Payments at DinkusKit and select Approve there. DinkusKit brings you back here, and this page checks your approval on its own.",
     };
   }
   if (connectionState === "connecting") {
-    return { title: "Connect payments", status: "incomplete", description: "Your DinkusKit sign-in is still finishing. Select Continue to check it again." };
+    return { description: "Your DinkusKit sign-in is still finishing. Select Continue to check it again." };
   }
   if (connectionState === "failed") {
-    return { title: "Connect payments", status: "incomplete", description: describeConnectionFailure(failureMessage) };
+    return { description: describeConnectionFailure(failureMessage) };
   }
   if (connectionState === "setup_refused") {
-    return { title: "Connect payments", status: "incomplete", description: describeSetupRefusal(refusal) };
+    return { description: describeSetupRefusal(refusal) };
   }
   if (connectionState === "action_required") {
-    return { title: "Connect payments", status: "unchecked", description: signInNeeded };
+    return { status: "unchecked", description: signInNeeded };
   }
   if (connectionState === "store_key_required") {
-    return { title: "Connect payments", status: "unchecked", description: storeKeyNeeded };
+    return { status: "unchecked", description: storeKeyNeeded };
   }
   if (connectionState === "commerce_required") {
-    return { title: "Connect payments", status: "incomplete", description: commerceFirst };
+    return { description: commerceFirst };
   }
   if (connectionState === "pass_refused") {
-    return { title: "Connect payments", status: "unchecked", description: describePassRefusal(refusal) };
+    return { status: "unchecked", description: describePassRefusal(refusal) };
   }
   if (connectionState === "checking") {
     return {
-      title: "Connect payments",
-      status: "incomplete",
       description: "Checking Payments setup. Processor account connection is not implied by a DinkusKit grant.",
     };
   }
   if (status?.state === "disconnected") {
     const next = status.businessCountry === null ? "Choose your business country and select Set up Stripe" : "Select Set up or resume Stripe";
-    return { title: "Connect payments", status: "incomplete", description: `DinkusKit Payments status was checked. No processor account is connected. ${next} to connect your processor account. Already have Stripe? Sign in during setup to reuse your details.` };
+    return { description: `DinkusKit Payments status was checked. No processor account is connected. ${next} to connect your processor account. Already have Stripe? Sign in during setup to reuse your details.` };
   }
   if (!status?.connectionEvidence) {
     return {
-      title: "Connect payments",
-      status: "incomplete",
       description:
         `${unavailableConnection} Connect your DinkusKit account to continue.`,
     };
@@ -231,8 +221,6 @@ function connectionStep(status: PaymentsStatus | null, connectionState?: string,
   const evidence = status.connectionEvidence;
   if (evidence.provider === "authorize_net") {
     return {
-      title: "Connect payments",
-      status: "incomplete",
       description:
         "Authorize.net connection checks are not supported in this build, so its connection cannot be verified here.",
     };
@@ -240,7 +228,6 @@ function connectionStep(status: PaymentsStatus | null, connectionState?: string,
 
   if (evidence.result === "verified" && evidence.mode === "test") {
     return {
-      title: "Connect payments",
       status: "test_mode",
       description:
         "Test card payments work at checkout. Real customer payments need a live Stripe connection, which isn't set up yet.",
@@ -249,7 +236,6 @@ function connectionStep(status: PaymentsStatus | null, connectionState?: string,
 
   if (evidence.result === "verified" && evidence.mode === "live") {
     return {
-      title: "Connect payments",
       status: "complete",
       description:
         "Stripe live connection is verified. A provider-paid TEST order still needs to be confirmed.",
@@ -258,20 +244,20 @@ function connectionStep(status: PaymentsStatus | null, connectionState?: string,
 
   if (evidence.result === "action_required") {
     return {
-      title: "Connect payments",
-      status: "incomplete",
       description:
         "Stripe needs more information before it can take payments. Select Set up or resume Stripe to open Stripe's setup, which lists what's missing. For a TEST account, use Stripe's test values. Then select Check connection.",
     };
   }
 
   return {
-    title: "Connect payments",
-    status: "incomplete",
     description:
       "Stripe connection status could not be confirmed. Check the payment account connection and try again.",
   };
 }
+
+/** Every state is a not-yet-complete "Connect payments" step unless it says otherwise. */
+const connectionStep = (...input: Parameters<typeof connectionProgress>): SetupStep =>
+  ({ title: "Connect payments", status: "incomplete", ...connectionProgress(...input) });
 
 export function projectSetupScreen(input: unknown, diagnostics?: ConnectionDiagnostics): SetupScreenProjection {
   let status: PaymentsStatus | null = null;

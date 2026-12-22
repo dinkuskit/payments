@@ -12,9 +12,9 @@ the plugin's installation alone proves neither.
 
 ## Can I connect Authorize.net here?
 
-Authorize.net adapter work exists, but this listing does not promise a
-released, verified Authorize.net onboarding workflow. Follow the documented
-Stripe test path.
+On a store built for direct payments, you can paste your own Authorize.net keys
+on the Payment settings page. That path has not been run against a real
+Authorize.net account yet. Connect with DinkusKit sets up Stripe only.
 
 ## Does Payments create my storefront or manage shipping?
 

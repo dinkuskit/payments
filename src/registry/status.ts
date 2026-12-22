@@ -52,14 +52,16 @@ const evidenceKeys = new Set(["provider", "mode", "result", "accountRef"]);
 // Latest instant a JavaScript Date can show.
 const MAX_DATE_MS = 8_640_000_000_000_000;
 
+function invalidStatus(): never { throw new Error("invalid_status"); }
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function decodeConnectionEvidence(value: unknown, status: { state: StatusState; mode: StatusMode }): ConnectionEvidence {
-  if (!isRecord(value)) throw new Error("invalid_status");
+  if (!isRecord(value)) invalidStatus();
   for (const key of Object.keys(value)) {
-    if (!evidenceKeys.has(key)) throw new Error("invalid_status");
+    if (!evidenceKeys.has(key)) invalidStatus();
   }
   const provider = value.provider;
   const mode = value.mode;
@@ -69,20 +71,20 @@ function decodeConnectionEvidence(value: unknown, status: { state: StatusState; 
       (mode !== "test" && mode !== "live") ||
       (result !== "verified" && result !== "action_required" && result !== "unknown" && result !== "unsupported") ||
       mode !== status.mode) {
-    throw new Error("invalid_status");
+    invalidStatus();
   }
   if (provider === "authorize_net") {
-    if (result !== "unsupported" || accountRef !== undefined || status.state !== "ready") throw new Error("invalid_status");
+    if (result !== "unsupported" || accountRef !== undefined || status.state !== "ready") invalidStatus();
   } else {
     if (result === "unsupported" || typeof accountRef !== "string" || accountRef.length > 200 || !/^acct_[A-Za-z0-9]+$/.test(accountRef)) {
-      throw new Error("invalid_status");
+      invalidStatus();
     }
     if ((result === "verified" || result === "action_required") &&
         (typeof accountRef !== "string" || status.state !== (result === "verified" ? "ready" : "action_required"))) {
-      throw new Error("invalid_status");
+      invalidStatus();
     }
     if (result === "unknown" && status.state !== "setup_required" && status.state !== "checking") {
-      throw new Error("invalid_status");
+      invalidStatus();
     }
   }
   return {
@@ -97,7 +99,7 @@ function decodeTestOrder(
   value: unknown,
   status: { mode: StatusMode; bindingRef?: unknown; connectionEvidence?: ConnectionEvidence },
 ): TestOrderEvidence {
-  if (!isRecord(value) || Object.keys(value).sort().join() !== "paidAt,provider,state,total") throw new Error("invalid_status");
+  if (!isRecord(value) || Object.keys(value).sort().join() !== "paidAt,provider,state,total") invalidStatus();
   const { provider, total, paidAt, state } = value;
   if ((provider !== "stripe" && provider !== "authorize_net") ||
       !isRecord(total) || Object.keys(total).sort().join() !== "currency,minor" || total.currency !== "USD" ||
@@ -107,7 +109,7 @@ function decodeTestOrder(
       // TEST orders exist only for a TEST connection with a binding, from its own provider.
       status.mode !== "test" || status.bindingRef === undefined ||
       (status.connectionEvidence !== undefined && status.connectionEvidence.provider !== provider)) {
-    throw new Error("invalid_status");
+    invalidStatus();
   }
   return { provider, total: { currency: "USD", minor: total.minor }, paidAt, state: state as TestOrderEvidence["state"] };
 }
@@ -115,23 +117,23 @@ function decodeTestOrder(
 function decodePaidTwice(value: unknown, connectionEvidence?: ConnectionEvidence): PaidTwiceNotice[] {
   // Only Authorize.net can take a second payment for one checkout.
   if (!Array.isArray(value) || value.length < 1 || value.length > 10 ||
-      (connectionEvidence !== undefined && connectionEvidence.provider !== "authorize_net")) throw new Error("invalid_status");
+      (connectionEvidence !== undefined && connectionEvidence.provider !== "authorize_net")) invalidStatus();
   return value.map(item => {
-    if (!isRecord(item) || Object.keys(item).sort().join() !== "at,total,transactionIds") throw new Error("invalid_status");
+    if (!isRecord(item) || Object.keys(item).sort().join() !== "at,total,transactionIds") invalidStatus();
     const { transactionIds, total, at } = item;
     if (!Array.isArray(transactionIds) || transactionIds.length < 2 || transactionIds.length > 21 ||
         transactionIds.some(id => typeof id !== "string" || !/^[0-9]{1,20}$/.test(id)) || new Set(transactionIds).size !== transactionIds.length ||
         !isRecord(total) || Object.keys(total).sort().join() !== "currency,minor" || total.currency !== "USD" ||
         typeof total.minor !== "string" || !/^[1-9][0-9]{0,15}$/.test(total.minor) || !Number.isSafeInteger(Number(total.minor)) ||
-        typeof at !== "number" || !Number.isSafeInteger(at) || at <= 0 || at > MAX_DATE_MS) throw new Error("invalid_status");
+        typeof at !== "number" || !Number.isSafeInteger(at) || at <= 0 || at > MAX_DATE_MS) invalidStatus();
     return { transactionIds: [...transactionIds] as string[], total: { currency: "USD" as const, minor: total.minor }, at };
   });
 }
 
 export function decodeStatus(value: unknown): PaymentsStatus {
-  if (!isRecord(value)) throw new Error("invalid_status");
+  if (!isRecord(value)) invalidStatus();
   for (const key of Object.keys(value)) {
-    if (!statusKeys.has(key)) throw new Error("invalid_status");
+    if (!statusKeys.has(key)) invalidStatus();
   }
   if (
     typeof value.state !== "string" ||
@@ -140,14 +142,14 @@ export function decodeStatus(value: unknown): PaymentsStatus {
     (value.bindingRef !== undefined &&
       (typeof value.bindingRef !== "string" || value.bindingRef.length < 1 || value.bindingRef.length > 200))
   ) {
-    throw new Error("invalid_status");
+    invalidStatus();
   }
   const connectionEvidence = value.connectionEvidence === undefined
     ? undefined
     : decodeConnectionEvidence(value.connectionEvidence, { state: value.state as StatusState, mode: value.mode });
-  if (value.businessCountry !== undefined && value.businessCountry !== null && !listedCountry(value.businessCountry)) throw new Error("invalid_status");
+  if (value.businessCountry !== undefined && value.businessCountry !== null && !listedCountry(value.businessCountry)) invalidStatus();
   // Only Stripe asks, so the field never sits beside Authorize.net evidence.
-  if (value.businessCountry !== undefined && connectionEvidence?.provider === "authorize_net") throw new Error("invalid_status");
+  if (value.businessCountry !== undefined && connectionEvidence?.provider === "authorize_net") invalidStatus();
   const testOrder = value.testOrder === undefined
     ? undefined
     : decodeTestOrder(value.testOrder, { mode: value.mode, bindingRef: value.bindingRef, connectionEvidence });

@@ -755,3 +755,12 @@ test("saved keys changed by hand are refused whole", async () => {
   saved.value = "";
   assert.equal((await keys()).state, "none");
 });
+
+test("a refund command repeated for another paid attempt of the same order is refused, not answered with the first one's refund", async () => {
+  const f = await paid();
+  assert.equal((await f.service.reverse(refund())).outcome, "done");
+  await f.service.start(startInput({}, { attemptId: "attempt-1002" }));
+  f.stripe.pay();
+  assert.equal((await f.service.verify("attempt-1002")).outcome, "paid");
+  await assert.rejects(f.service.reverse({ ...refund(), attemptId: "attempt-1002" }), { code: "REQUEST_CHANGED" });
+});

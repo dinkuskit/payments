@@ -53,20 +53,21 @@ export async function verifyAuthorizeNetWebhook(
   payload: Uint8Array,
   signature: string,
   signatureKey: string,
-  eventId: string,
+  /** From `X-ANET-Notification-Id`. Authorize.net does not document that header, so a caller may have none. */
+  eventId: string | undefined,
   seenEventIds: Set<string>,
 ): Promise<AuthorizeNetWebhookEvent> {
   if (!(payload instanceof Uint8Array)) throw new AuthorizeNetWebhookError("raw_payload_required");
   if (!signatureKey) throw new AuthorizeNetWebhookError("missing_signature_key");
   if (!parseAnetSignature(signature)) throw new AuthorizeNetWebhookError("invalid_signature");
-  if (!/^[-A-Za-z0-9_:.]{1,200}$/.test(eventId)) throw new AuthorizeNetWebhookError("invalid_event_id");
+  if (eventId !== undefined && !/^[-A-Za-z0-9_:.]{1,200}$/.test(eventId)) throw new AuthorizeNetWebhookError("invalid_event_id");
   if (!await verifyAnetSignature(payload, signature, signatureKey)) throw new AuthorizeNetWebhookError("invalid_signature");
 
   let parsed: unknown;
   try { parsed = JSON.parse(new TextDecoder().decode(payload)); }
   catch { throw new AuthorizeNetWebhookError("invalid_payload"); }
   const notificationId = signedNotificationId(parsed);
-  if (notificationId !== eventId) throw new AuthorizeNetWebhookError("notification_id_mismatch");
+  if (eventId !== undefined && notificationId !== eventId) throw new AuthorizeNetWebhookError("notification_id_mismatch");
   if (seenEventIds.has(notificationId)) throw new AuthorizeNetWebhookError("replayed_event");
   const { transactionId, invoiceReference } = noticeFields(parsed as Record<string, unknown>);
   return { id: notificationId, payload: parsed, transaction: null, invoiceReference, transactionId };
