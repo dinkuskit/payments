@@ -8,7 +8,9 @@
   "allowedHosts": [
     "dinkuskit.com",
     "payments.dinkuskit.com",
-    "api.stripe.com"
+    "api.stripe.com",
+    "api.authorize.net",
+    "apitest.authorize.net"
   ],
   "storage": {
     "attempts": { "indexes": ["dueAt", "paymentId"], "uniqueIndexes": ["invoiceRef"] },
@@ -38,7 +40,7 @@
       },
       "provider_keys": {
         "label": "Payment provider keys",
-        "description": "Encrypted Stripe key and webhook signing secret. Set them on the Payment settings page; don't change them here.",
+        "description": "Encrypted Stripe or Authorize.net keys. Set them on the Payment settings page; don't change them here.",
         "type": "secret"
       }
     }

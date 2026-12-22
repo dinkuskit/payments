@@ -4,7 +4,7 @@ DinkusKit Payments connects your DinkusKit Commerce store to Stripe and shows
 the payment connection's status in your EmDash admin.
 
 - Connect with your DinkusKit account instead of pasting API keys, or, on a
-  store built for it, paste your own Stripe key.
+  store built for it, paste your own Stripe or Authorize.net keys.
 - Set up or resume Stripe onboarding and check the connection.
 - Follow the test-order workflow before considering a live launch.
 

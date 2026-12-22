@@ -1,5 +1,9 @@
 # Authorize.net adapter
 
+This page is about the hosted service. For a store with its own Authorize.net
+keys (setup, `E00011`, the pay page, voids and refunds, and the webhook that
+turns itself off), read [Direct Authorize.net](direct-authorize-net.md).
+
 This is an isolated `authorize_net` adapter behind the same server-owned
 provider selection boundary as Stripe. Stripe remains the reference adapter.
 Commerce owns prices, USD integer minor-unit totals, attempt state, orders,
@@ -220,9 +224,9 @@ The hosted Worker does not offer live: it runs the adapter in `test`, and with
 any other `AUTHORIZE_NET_MODE` it answers `503` everywhere but `/health`. API
 calls never follow a redirect, because the request body carries the credentials.
 
-`authorizeNetConfig` (`src/authorize-net/config.ts`) checks one account's
-settings for a direct connection; nothing calls it yet. All three secrets are
-required. `AUTHORIZE_NET_MERCHANT_ID` is a public identifier of at most 200
+`checkAuthorizeNetAccount` (`src/authorize-net/config.ts`) checks one account's
+settings for a direct connection, and the plugin's keys screen uses it. All
+three secrets are required. `AUTHORIZE_NET_MERCHANT_ID` is a public identifier of at most 200
 characters and can never equal the transaction key or signature key. Live mode
 also requires it to be set and to differ from the login ID.
 
@@ -236,9 +240,11 @@ identity fields fail closed.
 - Accept Hosted does not report a provider expiry. The session uses the
   Commerce request window (1800–1860 seconds) as its lease, and the pay page
   keeps a usable token inside it. The lease is not provider evidence.
-- Refund and void operations are not implemented. In v1 owners refund or void
-  by hand in the Authorize.net merchant interface.
-- Live checkout remains disabled: no shipped path selects live mode. The
+- The hosted service has no refund or void: its owners refund or void by hand in
+  the Merchant Interface. A store with its own keys has both
+  ([Direct Authorize.net](direct-authorize-net.md)).
+- Live checkout remains disabled on the hosted service. Only a store's own live
+  keys select live mode, and no live account has been tried. The
   credentialed sandbox proof is left for stack-pilot to run on its box against
   the wiring branch.
 - Before Authorize.net goes live, in the sandbox: pay a second time in a tab

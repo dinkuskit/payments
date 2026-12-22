@@ -178,7 +178,8 @@ encryption, signature, binding, or race guard is changed.
 ## Setup status request budget (0.2.5 preparation)
 
 The page now makes one more call than the counts below: it first reads whether
-the store has its own Stripe key ([Direct Stripe](direct-stripe.md)). With one
+the store has its own Stripe or Authorize.net keys ([Direct Stripe](direct-stripe.md),
+[Direct Authorize.net](direct-authorize-net.md)). With one
 saved, it makes no DinkusKit.com call at all. EmDash 1.5 to 1.7.1 allow 30 calls
 per request.
 

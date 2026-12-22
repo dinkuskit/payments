@@ -20,10 +20,10 @@ const identity = {
 };
 const event = { ...identity, operationType: "capture", providerOpId: "pi_demo_001", observedAt: NOW };
 const attempt = { ...identity, id: "attempt-1", invoiceRef: "invoice-1", fingerprint: "synthetic-fingerprint", request: "mode=payment", requestExpiresAt: 1_800_001_845, dueAt: NOW };
-const reversal = { ...identity, id: "command-1", operationType: "void", paymentId: "pi_demo_001", refundRef: "refund-1", dueAt: NOW };
+const reversal = { ...identity, id: "command-1", attemptId: "attempt-1", operationType: "void", paymentId: "pi_demo_001", refundRef: "refund-1", dueAt: NOW };
 const claimOptions = { now: NOW, limit: 2, leaseMs: 45_000, leaseOwner: "worker" };
 
-test("the manifest declares the ledger storage and proof key, and adds only the Stripe API host", async () => {
+test("the manifest declares the ledger storage and proof key, and adds only the two providers' API hosts", async () => {
   const read = async path => parse(await readFile(new URL(path, import.meta.url), "utf8"));
   const manifest = await read("../emdash-plugin.jsonc");
   assert.deepEqual(manifest.storage, {
@@ -34,7 +34,7 @@ test("the manifest declares the ledger storage and proof key, and adds only the 
   });
   assert.equal(manifest.admin.settingsSchema.host_proof_key.type, "secret");
   assert.equal(manifest.admin.settingsSchema.provider_keys.type, "secret");
-  assert.deepEqual(manifest.allowedHosts, ["dinkuskit.com", "payments.dinkuskit.com", "api.stripe.com"]);
+  assert.deepEqual(manifest.allowedHosts, ["dinkuskit.com", "payments.dinkuskit.com", "api.stripe.com", "api.authorize.net", "apitest.authorize.net"]);
   // The runtime tests prove the fixture's storage, so it has to be the shipped one.
   const fixture = await read("fixtures/direct-ledger/emdash-plugin.jsonc");
   assert.deepEqual(fixture.storage, manifest.storage);

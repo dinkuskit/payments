@@ -43,6 +43,7 @@ export default defineConfig({
       project("registry", "tests/registry-runtime.test.ts"),
       project("upgrade", "tests/upgrade-runtime.test.ts"),
       project("direct-stripe", "tests/direct-stripe-runtime.test.ts"),
+      project("direct-anet", "tests/direct-anet-runtime.test.ts"),
       // A test-only plugin that reaches ledger steps no shipped route exposes on its own.
       project("direct-ledger", "tests/direct-ledger-runtime.test.ts", LEDGER_FIXTURE),
     ],

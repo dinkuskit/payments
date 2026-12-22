@@ -20,6 +20,11 @@ import { createPricedChargeLines, CURRENT_CHARGE_LINE_MAPPING, type ChargeLineMa
 
 export class CheckoutError extends Error {}
 
+/* One place per code keeps the plugin bundle small. */
+function invalidPricing(): never { throw new CheckoutError("invalid_pricing"); }
+function invalidRequest(): never { throw new CheckoutError("invalid_request"); }
+function invalidAmount(): never { throw new CheckoutError("invalid_amount"); }
+
 /**
  * A provider adapter throws this when the provider DID respond and
  * conclusively rejected the request before creating any session, so no
@@ -142,18 +147,20 @@ export interface CheckoutProvider {
 }
 
 export function parseMinorUnits(minor: string): bigint {
-  if (!MINOR_PATTERN.test(minor)) throw new CheckoutError("invalid_amount");
+  if (!MINOR_PATTERN.test(minor)) invalidAmount();
   const value = BigInt(minor);
-  if (value > MAX_SAFE_MINOR) throw new CheckoutError("invalid_amount");
+  if (value > MAX_SAFE_MINOR) invalidAmount();
   return value;
 }
 
+const isObject = (value: unknown): boolean => typeof value === "object" && value !== null && !Array.isArray(value);
+const usd = ({ minor }: { minor: string }) => ({ currency: "USD" as const, minor });
 function canonicalizeLine(line: CheckoutLine): CheckoutLine {
   return {
     catalogItemId: line.catalogItemId,
     quantity: line.quantity,
     name: line.name,
-    unitPrice: { currency: "USD", minor: line.unitPrice.minor },
+    unitPrice: usd(line.unitPrice),
     ...(Object.hasOwn(line, "options") ? { options: line.options } : {}),
   };
 }
@@ -161,25 +168,25 @@ function canonicalizeLine(line: CheckoutLine): CheckoutLine {
 function canonicalizePricing(pricing: CheckoutPricingSnapshot): CheckoutPricingSnapshot {
   return {
     schema: CHECKOUT_PRICING_SCHEMA,
-    merchandiseSubtotal: { currency: "USD", minor: pricing.merchandiseSubtotal.minor },
-    couponDiscount: { currency: "USD", minor: pricing.couponDiscount.minor },
-    netMerchandise: { currency: "USD", minor: pricing.netMerchandise.minor },
+    merchandiseSubtotal: usd(pricing.merchandiseSubtotal),
+    couponDiscount: usd(pricing.couponDiscount),
+    netMerchandise: usd(pricing.netMerchandise),
     shipping: {
       configurationId: pricing.shipping.configurationId,
       revision: pricing.shipping.revision,
       mode: pricing.shipping.mode,
-      charge: { currency: "USD", minor: pricing.shipping.charge.minor },
+      charge: usd(pricing.shipping.charge),
     },
-    ...(pricing.tax ? { tax: { currency: "USD" as const, minor: pricing.tax.minor } } : {}),
-    finalTotal: { currency: "USD", minor: pricing.finalTotal.minor },
+    ...(pricing.tax ? { tax: usd(pricing.tax) } : {}),
+    finalTotal: usd(pricing.finalTotal),
     lines: pricing.lines.map(line => ({
       catalogItemId: line.catalogItemId,
       quantity: line.quantity,
-      unitPrice: { currency: "USD", minor: line.unitPrice.minor },
-      lineSubtotal: { currency: "USD", minor: line.lineSubtotal.minor },
-      discount: { currency: "USD", minor: line.discount.minor },
-      netAmount: { currency: "USD", minor: line.netAmount.minor },
-      ...(line.tax ? { tax: { currency: "USD" as const, minor: line.tax.minor } } : {}),
+      unitPrice: usd(line.unitPrice),
+      lineSubtotal: usd(line.lineSubtotal),
+      discount: usd(line.discount),
+      netAmount: usd(line.netAmount),
+      ...(line.tax ? { tax: usd(line.tax) } : {}),
     })),
   };
 }
@@ -189,7 +196,7 @@ function canonicalizeLegacyRequest(request: LegacyExact1800PaymentRequest): Lega
     attemptId: request.attemptId,
     bindingRef: request.bindingRef,
     lines: request.lines.map(canonicalizeLine),
-    total: { currency: "USD", minor: request.total.minor },
+    total: usd(request.total),
     paymentWindowSeconds: LEGACY_EXACT_PAYMENT_WINDOW_SECONDS,
     paymentMethods: ["card"],
   };
@@ -200,7 +207,7 @@ function canonicalizeCurrentRequest(request: CurrentPaymentRequest): CurrentPaym
     attemptId: request.attemptId,
     bindingRef: request.bindingRef,
     lines: request.lines.map(canonicalizeLine),
-    total: { currency: "USD", minor: request.total.minor },
+    total: usd(request.total),
     ...(request.pricing ? { pricing: canonicalizePricing(request.pricing) } : {}),
     paymentWindow: {
       minSeconds: CURRENT_PAYMENT_WINDOW_MIN_SECONDS,
@@ -212,7 +219,7 @@ function canonicalizeCurrentRequest(request: CurrentPaymentRequest): CurrentPaym
 
 export function canonicalizePaymentRequest(request: PaymentRequest): PaymentRequest {
   const handoff = paymentRequestHandoff(request);
-  if (!handoff) throw new CheckoutError("invalid_request");
+  if (!handoff) invalidRequest();
   if (handoff.kind === "current-bounded-1800-1860") return canonicalizeCurrentRequest(handoff.request);
   return canonicalizeLegacyRequest(handoff.request);
 }
@@ -253,10 +260,10 @@ function text(value: unknown, maxLength = MAX_ID_LENGTH): value is string {
 }
 
 function pricingMoney(value: unknown): bigint {
-  if (!value || typeof value !== "object" || Array.isArray(value) ||
-      !exactKeys(value, ["currency", "minor"])) throw new CheckoutError("invalid_pricing");
+  if (!isObject(value) ||
+      !exactKeys(value as object, ["currency", "minor"])) invalidPricing();
   const money = value as { currency: unknown; minor: unknown };
-  if (money.currency !== "USD" || typeof money.minor !== "string") throw new CheckoutError("invalid_pricing");
+  if (money.currency !== "USD" || typeof money.minor !== "string") invalidPricing();
   return parseMinorUnits(money.minor);
 }
 
@@ -266,39 +273,39 @@ function pricingMoney(value: unknown): bigint {
  */
 function validatePricing(pricing: CheckoutPricingSnapshot, originalLines: CheckoutLine[], requestTotal: Money): void {
   const taxed = Boolean(pricing) && typeof pricing === "object" && Object.hasOwn(pricing, "tax");
-  if (!pricing || typeof pricing !== "object" || Array.isArray(pricing) ||
+  if (!isObject(pricing) ||
       !exactKeys(pricing, ["schema", "merchandiseSubtotal", "couponDiscount", "netMerchandise", "shipping", "finalTotal", "lines", ...(taxed ? ["tax"] : [])])) {
-    throw new CheckoutError("invalid_pricing");
+    invalidPricing();
   }
   const tax = taxed ? pricingMoney(pricing.tax) : 0n;
-  if (tax < 0n) throw new CheckoutError("invalid_pricing");
+  if (tax < 0n) invalidPricing();
   if (pricing.schema !== CHECKOUT_PRICING_SCHEMA || !Array.isArray(pricing.lines) ||
-      pricing.lines.length !== originalLines.length) throw new CheckoutError("invalid_pricing");
+      pricing.lines.length !== originalLines.length) invalidPricing();
   const merchandise = pricingMoney(pricing.merchandiseSubtotal);
   const couponDiscount = pricingMoney(pricing.couponDiscount);
   const netMerchandise = pricingMoney(pricing.netMerchandise);
   const finalTotal = pricingMoney(pricing.finalTotal);
-  if (pricing.finalTotal.minor !== requestTotal.minor || finalTotal === 0n) throw new CheckoutError("invalid_pricing");
-  if (!pricing.shipping || typeof pricing.shipping !== "object" || Array.isArray(pricing.shipping) ||
+  if (pricing.finalTotal.minor !== requestTotal.minor || finalTotal === 0n) invalidPricing();
+  if (!isObject(pricing.shipping) ||
       !exactKeys(pricing.shipping, ["configurationId", "revision", "mode", "charge"]) ||
       !text(pricing.shipping.configurationId) || !Number.isSafeInteger(pricing.shipping.revision) ||
       pricing.shipping.revision < 1 || (pricing.shipping.mode !== "free" && pricing.shipping.mode !== "flat")) {
-    throw new CheckoutError("invalid_pricing");
+    invalidPricing();
   }
   const shipping = pricingMoney(pricing.shipping.charge);
-  if (pricing.shipping.mode === "free" && shipping !== 0n) throw new CheckoutError("invalid_pricing");
+  if (pricing.shipping.mode === "free" && shipping !== 0n) invalidPricing();
   let lineSubtotal = 0n, lineDiscount = 0n, lineNet = 0n, lineTax = 0n;
   for (let i = 0; i < originalLines.length; i++) {
     const original = originalLines[i];
     const line = pricing.lines[i];
-    if (!line || typeof line !== "object" || Array.isArray(line) ||
+    if (!isObject(line) ||
         !exactKeys(line, ["catalogItemId", "quantity", "unitPrice", "lineSubtotal", "discount", "netAmount", ...(taxed ? ["tax"] : [])]) ||
         line.catalogItemId !== original.catalogItemId || line.quantity !== original.quantity ||
         !Number.isSafeInteger(line.quantity) || line.quantity < 1 ||
         !line.unitPrice || typeof line.unitPrice !== "object" ||
         Array.isArray(line.unitPrice) ||
         line.unitPrice.currency !== "USD" || line.unitPrice.minor !== original.unitPrice.minor) {
-      throw new CheckoutError("invalid_pricing");
+      invalidPricing();
     }
     const unit = pricingMoney(line.unitPrice);
     const subtotal = pricingMoney(line.lineSubtotal);
@@ -306,20 +313,20 @@ function validatePricing(pricing: CheckoutPricingSnapshot, originalLines: Checko
     const net = pricingMoney(line.netAmount);
     const taxOnLine = taxed ? pricingMoney(line.tax) : 0n;
     if (unit * BigInt(line.quantity) !== subtotal || discount > subtotal || subtotal - discount !== net || taxOnLine < 0n) {
-      throw new CheckoutError("invalid_pricing");
+      invalidPricing();
     }
     lineSubtotal += subtotal; lineDiscount += discount; lineNet += net; lineTax += taxOnLine;
   }
   // The lines' tax is all of it but shipping's, which is never below zero.
   if (lineSubtotal !== merchandise || lineDiscount !== couponDiscount ||
       merchandise < couponDiscount || merchandise - couponDiscount !== netMerchandise || lineTax > tax ||
-      netMerchandise + shipping + tax !== finalTotal) throw new CheckoutError("invalid_pricing");
+      netMerchandise + shipping + tax !== finalTotal) invalidPricing();
 }
 
 export function requestFingerprint(request: PaymentRequest): string {
   const canonical = canonicalizePaymentRequest(request);
   const handoff = paymentRequestHandoff(canonical);
-  if (!handoff) throw new CheckoutError("invalid_request");
+  if (!handoff) invalidRequest();
   if (handoff.kind === "current-bounded-1800-1860") return currentFingerprint(handoff.request);
   return legacyFingerprint(handoff.request);
 }
@@ -338,44 +345,44 @@ export function assertStripeLineItemLimit(request: PaymentRequest, mapping: Char
 }
 
 export function validatePaymentRequest(request: PaymentRequest): PaymentRequest {
-  if (!request || typeof request !== "object") throw new CheckoutError("invalid_request");
-  if (!text(request.attemptId) || !text(request.bindingRef)) throw new CheckoutError("invalid_request");
+  if (!request || typeof request !== "object") invalidRequest();
+  if (!text(request.attemptId) || !text(request.bindingRef)) invalidRequest();
   const handoff = paymentRequestHandoff(request);
-  if (!handoff) throw new CheckoutError("invalid_request");
+  if (!handoff) invalidRequest();
   const requestKeys = handoff.kind === "current-bounded-1800-1860"
     ? ["attemptId", "bindingRef", "lines", "total", "paymentMethods", "paymentWindow", ...(Object.hasOwn(request, "pricing") ? ["pricing"] : [])]
     : ["attemptId", "bindingRef", "lines", "total", "paymentMethods", "paymentWindowSeconds"];
-  if (!exactKeys(request, requestKeys)) throw new CheckoutError("invalid_request");
+  if (!exactKeys(request, requestKeys)) invalidRequest();
   if (!Array.isArray(request.paymentMethods) || request.paymentMethods.length !== 1 || request.paymentMethods[0] !== "card") {
-    throw new CheckoutError("invalid_request");
+    invalidRequest();
   }
-  if (!request.total || typeof request.total !== "object" || Array.isArray(request.total) ||
+  if (!isObject(request.total) ||
       !exactKeys(request.total, ["currency", "minor"]) ||
-      request.total.currency !== "USD" || typeof request.total.minor !== "string") throw new CheckoutError("invalid_amount");
+      request.total.currency !== "USD" || typeof request.total.minor !== "string") invalidAmount();
   const totalMinor = parseMinorUnits(request.total.minor);
-  if (totalMinor <= 0n) throw new CheckoutError("invalid_amount");
-  if (!Array.isArray(request.lines) || request.lines.length === 0 || request.lines.length > 100) throw new CheckoutError("invalid_request");
+  if (totalMinor <= 0n) invalidAmount();
+  if (!Array.isArray(request.lines) || request.lines.length === 0 || request.lines.length > 100) invalidRequest();
   let sum = 0n;
   for (const line of request.lines) {
-    if (!line || typeof line !== "object" || Array.isArray(line) ||
+    if (!isObject(line) ||
         !exactKeys(line, ["catalogItemId", "quantity", "name", "unitPrice", ...(Object.hasOwn(line, "options") ? ["options"] : [])]) ||
         !text(line.catalogItemId) || !text(line.name, MAX_LINE_NAME_LENGTH) ||
         // Commerce sends the choices already made one line; anything else is not its text.
         (Object.hasOwn(line, "options") && (!text(line.options, MAX_LINE_OPTIONS_LENGTH) ||
           line.options !== line.options.trim() || /[\p{Cc}\u2028\u2029]/u.test(line.options)))) {
-      throw new CheckoutError("invalid_request");
+      invalidRequest();
     }
-    if (!Number.isSafeInteger(line.quantity) || line.quantity <= 0) throw new CheckoutError("invalid_request");
-    if (!line.unitPrice || typeof line.unitPrice !== "object" || Array.isArray(line.unitPrice) ||
+    if (!Number.isSafeInteger(line.quantity) || line.quantity <= 0) invalidRequest();
+    if (!isObject(line.unitPrice) ||
         !exactKeys(line.unitPrice, ["currency", "minor"]) ||
-        line.unitPrice.currency !== "USD" || typeof line.unitPrice.minor !== "string") throw new CheckoutError("invalid_amount");
+        line.unitPrice.currency !== "USD" || typeof line.unitPrice.minor !== "string") invalidAmount();
     sum += parseMinorUnits(line.unitPrice.minor) * BigInt(line.quantity);
-    if (sum > MAX_SAFE_MINOR) throw new CheckoutError("invalid_amount");
+    if (sum > MAX_SAFE_MINOR) invalidAmount();
   }
-  if (!Object.hasOwn(request, "pricing") && sum !== totalMinor) throw new CheckoutError("invalid_amount");
-  if (handoff.kind === "legacy-exact-1800" && Object.hasOwn(request, "pricing")) throw new CheckoutError("invalid_request");
+  if (!Object.hasOwn(request, "pricing") && sum !== totalMinor) invalidAmount();
+  if (handoff.kind === "legacy-exact-1800" && Object.hasOwn(request, "pricing")) invalidRequest();
   if (handoff.kind === "current-bounded-1800-1860" && Object.hasOwn(request, "pricing")) {
-    if (!request.pricing) throw new CheckoutError("invalid_pricing");
+    if (!request.pricing) invalidPricing();
     pricingMoney(request.total);
     for (const line of request.lines) pricingMoney(line.unitPrice);
     validatePricing(request.pricing, request.lines, request.total);
@@ -556,7 +563,7 @@ export function createCheckoutSessionService(options: {
     }
     const claimedAtMs = now();
     const handoff = paymentRequestHandoff(request);
-    if (!handoff) throw new CheckoutError("invalid_request");
+    if (!handoff) invalidRequest();
     const isCurrent = handoff.kind === "current-bounded-1800-1860";
     const windowSeconds = isCurrent ? CURRENT_PAYMENT_WINDOW_MAX_SECONDS : LEGACY_EXACT_PAYMENT_WINDOW_SECONDS;
     const policyKind: PaymentWindowPolicyKind = handoff.kind;

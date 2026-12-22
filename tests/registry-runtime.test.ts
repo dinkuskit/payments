@@ -256,7 +256,7 @@ test("loads the built registry plugin and validates its private status page", as
   try {
     assert.equal(host.manifest.id, "dinkus-payments");
     assert.deepEqual(host.manifest.capabilities, ["network:request"]);
-    assert.deepEqual(host.manifest.allowedHosts, ["dinkuskit.com", "payments.dinkuskit.com", "api.stripe.com"]);
+    assert.deepEqual(host.manifest.allowedHosts, ["dinkuskit.com", "payments.dinkuskit.com", "api.stripe.com", "api.authorize.net", "apitest.authorize.net"]);
     assert.equal(host.manifest.admin.pages[0].path, "/status");
 
     const page = await host.admin.loadPage("/status");
@@ -459,7 +459,7 @@ test("real host allowed-host denial blocks status before synthetic transport and
     // Runtime-host entries share the parsed manifest arrays. Narrow this test
     // host's policy and restart its production runner; the built code and
     // repository manifest stay unchanged. DinkusKit.com remains permitted, status does not.
-    assert.deepEqual(host.manifest.allowedHosts, ["dinkuskit.com", "payments.dinkuskit.com", "api.stripe.com"]);
+    assert.deepEqual(host.manifest.allowedHosts, ["dinkuskit.com", "payments.dinkuskit.com", "api.stripe.com", "api.authorize.net", "apitest.authorize.net"]);
     host.manifest.allowedHosts!.splice(1, 1);
     await host.restart();
     host.http.clear();

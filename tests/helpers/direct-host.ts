@@ -10,17 +10,18 @@ import * as pluginSettings from "emdash/internal/routes/api/admin/plugins/_id_/s
 import * as pluginRoutes from "emdash/internal/routes/api/plugins/_pluginId_/_...path_";
 import { EmDashRuntime } from "emdash/internal/plugin-test-runtime";
 import { vi } from "vitest";
-import { keyBinding } from "../../src/direct/keys.js";
+import { anetBinding, keyBinding, type AnetKeys } from "../../src/direct/keys.js";
 import { deriveHostProofKeyHex } from "../../src/direct/evidence.js";
 import type { StripeKeys } from "../../src/direct/keys.js";
 import type { HostProofKeyRing } from "../../src/direct/types.js";
 import contract from "../fixtures/d10-hmac-contract.json";
+import { ANET_WEBHOOK_URL, fakeAnet, LOGIN, MERCHANT, SIGNATURE_KEY, TRANSACTION_KEY } from "./fake-anet.js";
 import { ACCOUNT, fakeStripe, joined, TEST_KEY, type FakeStripe } from "./fake-stripe.js";
 
 /*
  * One store, run for real inside workerd: the built plugin in EmDash's Worker
  * Loader sandbox, its PluginBridge on local D1, and EmDash's own auth middleware
- * and route modules in front. Only Stripe's network answers and Astro's session
+ * and route modules in front. Only the providers' network answers and Astro's session
  * storage are stand-ins.
  */
 const encryptionKey = `emdash_enc_v1_${btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
@@ -43,6 +44,10 @@ export const savedKeys = async (changes: Partial<StripeKeys> = {}): Promise<stri
     binding: await keyBinding(keys.key, keys.accountId), ...keys, ...changes,
   });
 };
+export const savedAnetKeys = async (changes: Partial<AnetKeys> = {}): Promise<string> => {
+  const keys = { provider: "authorize_net" as const, mode: "test" as const, merchantId: MERCHANT, apiLoginId: LOGIN, transactionKey: TRANSACTION_KEY, signatureKey: SIGNATURE_KEY, ...changes };
+  return JSON.stringify({ ready: true, webhook: { webhookId: "demo-hook", url: ANET_WEBHOOK_URL }, binding: await anetBinding(keys), ...keys });
+};
 
 type Runtime = Awaited<ReturnType<typeof EmDashRuntime.create>>;
 type Dependencies = Parameters<typeof EmDashRuntime.create>[0];
@@ -57,13 +62,16 @@ const ROUTES = [
 
 export async function directHost({ siteUrl = "https://shop.example", stripe = fakeStripe() }: { siteUrl?: string; stripe?: FakeStripe } = {}) {
   let runtime!: Runtime;
+  const anet = fakeAnet();
+  const provider: typeof fetch = (input, init) =>
+    (new URL(input instanceof Request ? input.url : String(input)).hostname.endsWith("authorize.net") ? anet : stripe).fetch(input as string, init);
   const create = EmDashRuntime.create.bind(EmDashRuntime);
   const spy = vi.spyOn(EmDashRuntime, "create").mockImplementation(async (deps: Dependencies) => {
     runtime = await create({
       ...deps,
-      // The same runner the test host builds, with Stripe's answers behind EmDash's own HTTP policy.
+      // The same runner the test host builds, with the providers' answers behind EmDash's own HTTP policy.
       createSandboxRunner: options => new CloudflareSandboxRunner({
-        ...options, httpFetch: stripe.fetch as typeof fetch, isolateKey: crypto.randomUUID(),
+        ...options, httpFetch: provider, isolateKey: crypto.randomUUID(),
       }),
     });
     return runtime;
@@ -111,7 +119,7 @@ export async function directHost({ siteUrl = "https://shop.example", stripe = fa
   }
 
   return {
-    ...host, stripe, http, trusted, call, pluginId,
+    ...host, stripe, anet, http, trusted, call, pluginId,
     async signIn(email: string, role: 40 | 50): Promise<Headers_> {
       const user = await users.createUser({ email, name: "Demo", role, emailVerified: true });
       const id = crypto.randomUUID();
@@ -127,6 +135,9 @@ export async function directHost({ siteUrl = "https://shop.example", stripe = fa
     /** Saved through EmDash's settings code, so they are encrypted as in a real store. */
     async connect(keys: Partial<StripeKeys> = {}) {
       await host.actions.plugin.updateSettings({ host_proof_key: JSON.stringify(await proofRing()), provider_keys: await savedKeys(keys) });
+    },
+    async connectAnet(keys: Partial<AnetKeys> = {}) {
+      await host.actions.plugin.updateSettings({ host_proof_key: JSON.stringify(await proofRing()), provider_keys: await savedAnetKeys(keys) });
     },
     async setting<T>(key: string): Promise<T | null> {
       const raw = await host.inspect.settings.raw(key);

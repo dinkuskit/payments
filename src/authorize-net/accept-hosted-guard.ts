@@ -111,7 +111,7 @@ export function assertFullPageHostedPaymentRequest(body: unknown, allowedReturnO
 const SIGNATURE_HEADER = /^sha512=(?:[0-9a-f]{128}|[0-9A-F]{128})$/;
 
 /** Decodes `X-ANET-Signature` to its 64 HMAC bytes, or null when missing, truncated, padded or oddly cased. */
-export function parseAnetSignature(header: unknown): Uint8Array | null {
+export function parseAnetSignature(header: unknown): Uint8Array<ArrayBuffer> | null {
   if (typeof header !== "string" || !SIGNATURE_HEADER.test(header)) return null;
   const bytes = new Uint8Array(64);
   for (let index = 0; index < 64; index++) bytes[index] = Number.parseInt(header.slice(7 + index * 2, 9 + index * 2), 16);
@@ -127,7 +127,7 @@ export async function verifyAnetSignature(rawBody: Uint8Array, header: unknown, 
   const signature = parseAnetSignature(header);
   if (!signature) return false;
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(signatureKey), { name: "HMAC", hash: "SHA-512" }, false, ["verify"]);
-  return crypto.subtle.verify("HMAC", key, signature, rawBody);
+  return crypto.subtle.verify("HMAC", key, signature, rawBody as Uint8Array<ArrayBuffer>);
 }
 
 /** Authorize.net's `eventDate`, UTC with up to seven fractional digits (for example `2017-03-29T20:48:02.0080187Z`). */

@@ -66,10 +66,11 @@ The plugin is adapter-ready rather than permanently Stripe-only. Future
 processors may be added as isolated modules behind the same Commerce-owned
 payment-provider contract. They do not require a second checkout model.
 
-Payment settings also takes the store's own Stripe key. The plugin then talks to
-Stripe itself, without the hosted service, through private routes the store's own
-code calls ([Direct Stripe](docs/direct-stripe.md)). It has been tested only
-against a stand-in for Stripe, and no released store calls those routes yet.
+Payment settings also takes the store's own Stripe or Authorize.net keys. The
+plugin then talks to that provider itself, without the hosted service, through
+private routes the store's own code calls ([Direct Stripe](docs/direct-stripe.md),
+[Direct Authorize.net](docs/direct-authorize-net.md)). Both have been tested only
+against stand-ins, and no released store calls those routes yet.
 
 ## Install type
 

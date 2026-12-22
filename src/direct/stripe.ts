@@ -232,14 +232,14 @@ const OWNER_TAG = "dinkus-payments";
 /** Keeps the cleanup after a save inside the request's call limit. */
 const MAX_REMOVALS = 8;
 
-/** Null when Stripe could not deliver to this site: no HTTPS, an IP address, or a name that is only local. */
-export function publicWebhookUrl(siteUrl: string): string | null {
+/** Null when a provider could not deliver to this site: no HTTPS, an IP address, or a name that is only local. */
+export function publicWebhookUrl(siteUrl: string, path: string = STRIPE_WEBHOOK_PATH): string | null {
   let url: URL;
   try { url = new URL(siteUrl); } catch { return null; }
   const host = url.hostname.toLowerCase();
   if (url.protocol !== "https:" || !host.includes(".") || host.startsWith("[") || /^[\d.]+$/.test(host) ||
       /\.(?:localhost|local|internal|test|invalid)\.?$/.test(host)) return null;
-  return `${url.origin}${STRIPE_WEBHOOK_PATH}`;
+  return `${url.origin}${path}`;
 }
 
 export interface SavedWebhook {

@@ -1,11 +1,17 @@
 import type { PluginContext } from "emdash/plugin";
+import { AuthorizeNetError, authorizeNetMode } from "../authorize-net/checkout.js";
+import { checkAuthorizeNetAccount } from "../authorize-net/config.js";
+import { anetCode, ANET_WEBHOOK_PATH, createAnetClient, ensureAnetWebhook } from "./anet.js";
 import { HOST_PROOF_KEY_SETTING, parseHostProofKeyRing } from "./evidence.js";
-import { keyBinding, PROVIDER_KEYS_SETTING, readProviderKeys, type SavedKeys, type StripeKeys } from "./keys.js";
+import {
+  anetBinding, keyBinding, PROVIDER_KEYS_SETTING, readProviderKeys, type AnetKeys, type SavedKeys, type StripeKeys,
+} from "./keys.js";
 import { directStorage } from "./ledger.js";
 import {
   createStripeClient, ensureStripeWebhook, isWebhookSecret, publicWebhookUrl, StripeError, stripeKeyMode,
-  type SavedWebhook, type StripeAccount,
+  STRIPE_WEBHOOK_PATH, type SavedWebhook, type StripeAccount,
 } from "./stripe.js";
+import type { DirectProvider } from "./types.js";
 
 type Context = Pick<PluginContext, "settings" | "storage" | "http" | "site">;
 type Block = { type: string; [field: string]: unknown };
@@ -13,12 +19,25 @@ type Screen = { blocks: Block[] };
 export type Notice = { title: string; description: string; variant: "default" | "alert" | "error" };
 
 const DASHBOARD_URL = "https://dashboard.stripe.com/";
+const NAMES: Record<DirectProvider, string> = { stripe: "Stripe", authorize_net: "Authorize.net" };
 const ACTIONS = {
   save: "save_stripe_key",
   check: "check_stripe",
   disconnect: "disconnect_stripe",
   disconnectAnyway: "disconnect_stripe_anyway",
+  saveAnet: "save_authorize_net",
+  checkAnet: "check_authorize_net",
+  disconnectAnet: "disconnect_authorize_net",
+  disconnectAnetAnyway: "disconnect_authorize_net_anyway",
 } as const;
+
+/** The first press warns about unfinished payments; the second goes ahead. */
+const DISCONNECT: Record<DirectProvider, readonly [string, string]> = {
+  stripe: [ACTIONS.disconnect, ACTIONS.disconnectAnyway],
+  authorize_net: [ACTIONS.disconnectAnet, ACTIONS.disconnectAnetAnyway],
+};
+type Present = Exclude<SavedKeys, { state: "none" }>;
+const providerOf = (saved: Present): DirectProvider => (saved.state === "saved" ? saved.keys.provider : saved.provider);
 
 const problem = (title: string, description: string): Notice => ({ title, description, variant: "error" });
 const NOT_SAVED = "Nothing was saved.";
@@ -47,6 +66,25 @@ function keyForm(label: string, replacing = false): Block {
   };
 }
 
+/** Leaving a saved secret empty keeps it. Only the Merchant ID, which is not a secret, is filled in. */
+function anetForm(label: string, saved?: AnetKeys): Block {
+  const secret = (action_id: string, name: string) => ({ type: "secret_input", action_id, has_value: Boolean(saved), label: `${saved ? "Replace the " : ""}${name}` });
+  return {
+    type: "form",
+    block_id: "authorize-net-keys",
+    fields: [
+      { type: "select", action_id: "mode", label: "Mode", initial_value: saved?.mode ?? "test",
+        options: [{ label: "Test (sandbox account)", value: "test" }, { label: "Live (real cards)", value: "live" }] },
+      { type: "text_input", action_id: "merchantId", initial_value: saved?.merchantId ?? "",
+        label: "Merchant ID (optional: your Payment Gateway ID)" },
+      secret("apiLoginId", "API Login ID"),
+      secret("transactionKey", "Transaction Key"),
+      secret("signatureKey", "Signature Key"),
+    ],
+    submit: { label, action_id: ACTIONS.saveAnet },
+  };
+}
+
 /** Added below the Connect page while no key is saved. */
 export function withKeyForm(screen: { blocks: unknown[] }, notice?: Notice): Screen {
   return {
@@ -56,9 +94,14 @@ export function withKeyForm(screen: { blocks: unknown[] }, notice?: Notice): Scr
       { type: "divider" },
       { type: "section", text: "Use your own Stripe key instead: your store then talks to Stripe directly, without DinkusKit.com. Paste one key. Payments reads your account and sets up payment updates for you." },
       keyForm("Save Stripe key"),
+      { type: "section", text: "Or use your own Authorize.net account. Its three keys are in the Merchant Interface under Account > API Credentials & Keys." },
+      anetForm("Save Authorize.net keys"),
     ],
   };
 }
+
+const POLLED = "Payment updates: checked every minute, if your store is set up for direct payments.";
+const LOCAL = "updates to a public HTTPS address, and this store doesn't have one.";
 
 function updatesText(webhook: SavedWebhook | null, siteUrl: string): string {
   const url = publicWebhookUrl(siteUrl);
@@ -66,8 +109,18 @@ function updatesText(webhook: SavedWebhook | null, siteUrl: string): string {
   // One made for an address this store no longer has reaches nobody here.
   if (webhook && webhook.url === url) return "Payment updates: Stripe sends them to your store as they happen.";
   return url
-    ? "Payment updates: checked every minute, if your store is set up for direct payments. Payments couldn't set up a webhook in Stripe. To get updates at once, select Check Stripe to try again. If that doesn't help, give the key write access to Webhook Endpoints first."
-    : "Payment updates: checked every minute, if your store is set up for direct payments. Stripe can only send updates to a public HTTPS address, and this store doesn't have one.";
+    ? `${POLLED} Payments couldn't set up a webhook in Stripe. To get updates at once, select Check Stripe to try again. If that doesn't help, give the key write access to Webhook Endpoints first.`
+    : `${POLLED} Stripe can only send ${LOCAL}`;
+}
+
+function anetUpdatesText(webhook: AnetKeys["webhook"], siteUrl: string): string {
+  const url = publicWebhookUrl(siteUrl, ANET_WEBHOOK_PATH);
+  if (webhook && webhook.url === url) {
+    return "Payment updates: Authorize.net sends them to your store. It stops after 10 failed deliveries, so select Check Authorize.net if they stop.";
+  }
+  return url
+    ? `${POLLED} Payments couldn't set up a webhook in Authorize.net. Select Check Authorize.net to try again, or add one under Account > Webhooks for ${url}`
+    : `${POLLED} Authorize.net can only send ${LOCAL}`;
 }
 
 async function hasProofKey(ctx: Context): Promise<boolean> {
@@ -77,54 +130,69 @@ async function hasProofKey(ctx: Context): Promise<boolean> {
   } catch { return false; }
 }
 
-async function render(ctx: Context, saved: SavedKeys, notice?: Notice, unfinished = false): Promise<Screen> {
+async function render(ctx: Context, saved: Present, notice?: Notice, unfinished = false): Promise<Screen> {
   const notices = notice ? [{ type: "banner", ...notice }] : [];
   const header = { type: "header", text: "Payment setup" };
+  const provider = providerOf(saved);
+  const name = NAMES[provider];
+  const [now, anyway] = DISCONNECT[provider];
   const disconnect = {
-    type: "button", label: unfinished ? "Disconnect anyway" : "Disconnect Stripe", style: "danger",
-    action_id: unfinished ? ACTIONS.disconnectAnyway : ACTIONS.disconnect,
+    type: "button", label: unfinished ? "Disconnect anyway" : `Disconnect ${name}`, style: "danger",
+    action_id: unfinished ? anyway : now,
     confirm: {
-      title: "Disconnect Stripe?", confirm: "Disconnect", deny: "Keep it", style: "danger",
-      text: "Payments removes the saved key. Shoppers can't pay until you save one again, and refunds and disputes on earlier payments won't be recorded until then. Your Stripe account isn't changed.",
+      title: `Disconnect ${name}?`, confirm: "Disconnect", deny: "Keep it", style: "danger",
+      text: `Payments removes the saved key. Shoppers can't pay until you save one again, and refunds and disputes on earlier payments won't be recorded until then. Your ${name} account isn't changed.`,
     },
   };
   if (saved.state !== "saved") {
     return { blocks: [
       header, ...notices,
-      { type: "banner", variant: "error", title: "The saved Stripe key can't be used", description: "It was changed outside this page, so Payments won't use it. Paste your key again." },
-      keyForm("Save Stripe key"),
+      { type: "banner", variant: "error", title: `The saved ${name} key can't be used`, description: "It was changed outside this page, so Payments won't use it. Paste your key again." },
+      provider === "stripe" ? keyForm("Save Stripe key") : anetForm("Save Authorize.net keys"),
       { type: "actions", elements: [disconnect] },
     ] };
   }
 
-  const { mode, accountId, ready, webhook } = saved.keys;
+  const { keys } = saved;
+  const { mode, ready } = keys;
   const live = mode === "live";
   const proofKey = await hasProofKey(ctx);
-  const banner = !ready && live
-    ? { variant: "alert", title: "Finish your Stripe account", description: "Stripe needs more from you before this account can take payments and pay them out. Open your Stripe Dashboard, finish what it lists, then select Check Stripe. Checkout stays closed until then." }
-    : !proofKey
-      ? { variant: "alert", title: "Stripe is connected, but checkout is closed", description: "Your store hasn't given Payments its proof key yet. The store sets it by itself, and checkout can't start without it." }
-      : { variant: "default", title: `Stripe connected: ${mode} mode`, description: live ? "Shoppers pay with real cards." : "Only Stripe's test cards work. When you're ready to sell, disconnect it and save a live key." };
+  const isAnet = keys.provider === "authorize_net";
+  const banner = isAnet && !ready
+    ? { variant: "alert", title: "Your Authorize.net account is in Test Mode", description: "It only pretends to take payments. Turn it off in the Merchant Interface under Account > Test Mode, then select Check Authorize.net. Checkout stays closed until then." }
+    : !ready && live
+      ? { variant: "alert", title: "Finish your Stripe account", description: "Stripe needs more from you before this account can take payments and pay them out. Open your Stripe Dashboard, finish what it lists, then select Check Stripe. Checkout stays closed until then." }
+      : !proofKey
+        ? { variant: "alert", title: `${name} is connected, but checkout is closed`, description: "Your store hasn't given Payments its proof key yet. The store sets it by itself, and checkout can't start without it." }
+        : { variant: "default", title: `${name} connected: ${mode} mode`, description: live ? "Shoppers pay with real cards." : `Only ${name}'s test cards work. When you're ready to sell, disconnect it and save a live key.` };
   return { blocks: [
     header, ...notices,
     { type: "banner", ...banner },
     { type: "fields", fields: [
-      { label: "Stripe account", value: accountId },
+      isAnet ? { label: "Merchant ID", value: keys.merchantId } : { label: "Stripe account", value: keys.accountId },
       { label: "Mode", value: live ? "Live" : "Test" },
       { label: "Key", value: "Saved and encrypted. It is never shown again." },
     ] },
-    ...(!ready && !live ? [{ type: "section", text: "Test payments work now. Before you go live, finish setting up this account in your Stripe Dashboard." }] : []),
-    { type: "section", text: updatesText(webhook, ctx.site.url) },
-    keyForm("Save changes", true),
+    ...(!isAnet && !ready && !live ? [{ type: "section", text: "Test payments work now. Before you go live, finish setting up this account in your Stripe Dashboard." }] : []),
+    { type: "section", text: isAnet ? anetUpdatesText(keys.webhook, ctx.site.url) : updatesText(keys.webhook, ctx.site.url) },
+    isAnet ? anetForm("Save changes", keys) : keyForm("Save changes", true),
     { type: "actions", elements: [
-      { type: "button", label: "Check Stripe", action_id: ACTIONS.check },
-      { type: "link", label: "Open Stripe Dashboard", target: { kind: "external", url: DASHBOARD_URL } },
+      { type: "button", label: `Check ${name}`, action_id: isAnet ? ACTIONS.checkAnet : ACTIONS.check },
+      isAnet
+        ? { type: "link", label: "Open Merchant Interface", target: { kind: "external", url: live ? "https://account.authorize.net/" : "https://sandbox.authorize.net/" } }
+        : { type: "link", label: "Open Stripe Dashboard", target: { kind: "external", url: DASHBOARD_URL } },
       disconnect,
     ] },
   ] };
 }
 
-const saveKeys = (ctx: Context, revision: string | null, keys: StripeKeys) =>
+const SWITCH = (name: string) => `The saved key still works. To change accounts, or to go from test to live, let open checkouts finish, select Disconnect ${name}, then save the new key.`;
+const CHANGED = problem("Someone else changed this page", `Look at the current settings, then try again. ${NOT_SAVED}`);
+const otherProvider = (saved: SavedKeys, wanted: DirectProvider): Notice | null => {
+  const provider = saved.state === "none" ? wanted : providerOf(saved);
+  return provider === wanted ? null : problem(`Disconnect ${NAMES[provider]} first`, `A store takes payments through one provider at a time. ${NOT_SAVED}`);
+};
+const saveKeys = (ctx: Context, revision: string | null, keys: StripeKeys | AnetKeys) =>
   ctx.settings.compareAndSet(PROVIDER_KEYS_SETTING, revision, JSON.stringify(keys));
 
 /** Read the key's account, set up its webhook, then save both in one write. */
@@ -136,9 +204,11 @@ async function connect(ctx: Context, saved: SavedKeys, key: string, pastedSecret
   if (pastedSecret && !isWebhookSecret(pastedSecret)) {
     return problem("That isn't a webhook signing secret", `Copy it from the webhook in your Stripe Dashboard, or from stripe listen. ${NOT_SAVED}`);
   }
-  const current = saved.state === "saved" ? saved.keys : null;
+  const other = otherProvider(saved, "stripe");
+  if (other) return other;
+  const current = saved.state === "saved" && saved.keys.provider === "stripe" ? saved.keys : null;
   const otherAccount = problem("This key is for a different Stripe account or mode",
-    "The saved key still works. To change accounts, or to go from test to live, let open checkouts finish, select Disconnect Stripe, then save the new key.");
+    SWITCH("Stripe"));
   if (current && current.mode !== mode) return otherAccount;
 
   const stripe = createStripeClient((url, init) => ctx.http!.fetch(url, init), key);
@@ -181,7 +251,7 @@ async function connect(ctx: Context, saved: SavedKeys, key: string, pastedSecret
   const remove = (id: string) => stripe.deleteWebhook(id).catch(() => null);
   if (!(await saveKeys(ctx, saved.revision, keys)).applied) {
     if (made) await remove(made);
-    return problem("Someone else changed this page", `Look at the current settings, then try again. ${NOT_SAVED}`);
+    return CHANGED;
   }
   // Only now is the new secret safe, so only now can the old endpoints go.
   for (const id of stale) await remove(id);
@@ -190,6 +260,79 @@ async function connect(ctx: Context, saved: SavedKeys, key: string, pastedSecret
       description: "The webhook Payments made was turned off, changed or deleted in Stripe, and a new one couldn't be made. Your key is saved and still works. Select Check Stripe to try again." };
   }
   return { variant: "default", title: "Stripe key saved", description: `Payments checked it with Stripe: account ${account.id}, ${mode} mode.` };
+}
+
+function describeAnetFailure(error: unknown): Notice {
+  const code = anetCode(error);
+  if (code === "E00007") {
+    return problem("Authorize.net didn't accept these keys", `Copy the API Login ID and Transaction Key again. A sandbox account's keys work only in test mode. ${NOT_SAVED}`);
+  }
+  if (code === "E00011") {
+    return problem("Turn on the Transaction Details API", `Payments needs it to see whether a shopper paid. In the Authorize.net Merchant Interface, open Account > Transaction Details API and enable it, then save again. (E00011) ${NOT_SAVED}`);
+  }
+  return problem("Authorize.net couldn't be reached", `Try again in a minute. (${code}) ${NOT_SAVED}`);
+}
+
+/** Read the keys' own account, prove its payments can be looked up, set up its webhook, then save it all in one write. */
+async function connectAnet(ctx: Context, saved: SavedKeys, values: Record<string, unknown>): Promise<Notice> {
+  const other = otherProvider(saved, "authorize_net");
+  if (other) return other;
+  const current = saved.state === "saved" && saved.keys.provider === "authorize_net" ? saved.keys : null;
+  const mode = authorizeNetMode(values.mode);
+  const apiLoginId = text(values.apiLoginId) || (current?.apiLoginId ?? "");
+  const transactionKey = text(values.transactionKey) || (current?.transactionKey ?? "");
+  const signatureKey = text(values.signatureKey) || (current?.signatureKey ?? "");
+  const otherAccount = problem("These keys are for a different Authorize.net account or mode",
+    SWITCH("Authorize.net"));
+  if (current && current.mode !== mode) return otherAccount;
+  if (!apiLoginId || !transactionKey || !signatureKey) {
+    return problem("Paste all three keys", NOT_SAVED);
+  }
+  if (!/^[0-9A-Fa-f]{128}$/.test(signatureKey)) {
+    return problem("That isn't a Signature Key", `It has 128 characters, only digits and A to F. ${NOT_SAVED}`);
+  }
+
+  const anet = createAnetClient((url, init) => ctx.http!.fetch(url, init), { mode, apiLoginId, transactionKey });
+  let ready: boolean, gatewayId: string, currencies: unknown;
+  try {
+    const merchant = await anet.merchant();
+    ({ currencies } = merchant);
+    gatewayId = String(merchant.gatewayId);
+    ready = merchant.isTestMode !== true && merchant.isTestMode !== "true";
+    // It is part of every payment record, so an unreadable one is an error and never a placeholder.
+    if (!/^\d{1,20}$/.test(gatewayId)) throw new AuthorizeNetError("account_unreadable");
+    await anet.transactions({}, 1, 1);
+  } catch (error) {
+    return describeAnetFailure(error);
+  }
+  const merchantId = text(values.merchantId) || gatewayId;
+  if (merchantId !== gatewayId) return problem("That Merchant ID doesn't match", `Authorize.net says these keys belong to account ${gatewayId}. Enter that number, or leave the field empty. ${NOT_SAVED}`);
+  if (!Array.isArray(currencies) || !currencies.includes("USD")) return problem("This account doesn't take US dollars", `Checkout is in US dollars only. ${NOT_SAVED}`);
+  if (current && current.merchantId !== merchantId) return otherAccount;
+  const facts = { provider: "authorize_net" as const, mode, merchantId, apiLoginId, transactionKey, signatureKey };
+  try { checkAuthorizeNetAccount(facts); } catch { return problem("Those keys don't fit together", `Copy each one into its own field again. ${NOT_SAVED}`); }
+
+  const url = publicWebhookUrl(ctx.site.url, ANET_WEBHOOK_PATH);
+  let webhook = current?.webhook?.url === url ? current.webhook : null;
+  let lost = false;
+  if (url) {
+    try {
+      const working = await ensureAnetWebhook(anet, url);
+      lost = webhook !== null && working === null;
+      webhook = working;
+    } catch (error) {
+      // The list can't be read, which says nothing against a saved webhook, so it stays.
+      anetCode(error);
+    }
+  }
+  const keys: AnetKeys = { ...facts, binding: await anetBinding(facts), ready, webhook };
+  // A webhook made just now stays: it is found by its address, and whoever saved meanwhile uses the same one.
+  if (!(await saveKeys(ctx, saved.revision, keys)).applied) return CHANGED;
+  if (lost) {
+    return { variant: "alert", title: "Authorize.net stopped sending payment updates",
+      description: "Its webhook was turned off, changed or deleted, and couldn't be repaired. Your keys are saved and still work. Select Check Authorize.net to try again." };
+  }
+  return { variant: "default", title: "Authorize.net keys saved", description: `Account ${merchantId}, ${mode} mode.` };
 }
 
 /** Is a checkout, refund or payment record still waiting for something? */
@@ -202,26 +345,33 @@ async function unfinishedWork(ctx: Context): Promise<boolean> {
   return false;
 }
 
-async function disconnect(ctx: Context, saved: SavedKeys): Promise<Notice> {
-  if (saved.revision !== null && !(await ctx.settings.compareAndDelete(PROVIDER_KEYS_SETTING, saved.revision)).applied) {
+async function disconnect(ctx: Context, saved: Present): Promise<Notice> {
+  if (!(await ctx.settings.compareAndDelete(PROVIDER_KEYS_SETTING, saved.revision)).applied) {
     return problem("Someone else changed this page", "Look at the current settings, then try again. Nothing was disconnected.");
   }
-  const done: Notice = { variant: "default", title: "Stripe disconnected", description: "The saved key was removed from this store." };
-  const webhook = saved.state === "saved" ? saved.keys.webhook : null;
+  const keys = saved.state === "saved" ? saved.keys : null;
+  const name = NAMES[providerOf(saved)];
+  const done: Notice = { variant: "default", title: `${name} disconnected`, description: "The saved key was removed from this store." };
   // A copy of this store's database must not remove the original store's webhook.
-  if (saved.state !== "saved" || !webhook?.endpointId || webhook.url !== publicWebhookUrl(ctx.site.url)) return done;
+  const ours = (path: string) => keys?.webhook?.url && keys.webhook.url === publicWebhookUrl(ctx.site.url, path);
+  const fetch = (url: string, init?: RequestInit) => ctx.http!.fetch(url, init);
   try {
-    await createStripeClient((url, init) => ctx.http!.fetch(url, init), saved.keys.key).deleteWebhook(webhook.endpointId);
+    if (keys?.provider === "stripe" && keys.webhook?.endpointId && ours(STRIPE_WEBHOOK_PATH)) {
+      await createStripeClient(fetch, keys.key).deleteWebhook(keys.webhook.endpointId);
+    } else if (keys?.provider === "authorize_net" && keys.webhook && ours(ANET_WEBHOOK_PATH)) {
+      await createAnetClient(fetch, keys).webhooks("DELETE", keys.webhook.webhookId);
+    }
     return done;
   } catch {
-    return { ...done, variant: "alert", description: `${done.description} Its webhook is still in your Stripe Dashboard; delete it under Developers > Webhooks.` };
+    const where = name === "Stripe" ? "in your Stripe Dashboard; delete it under Developers > Webhooks" : "in the Merchant Interface; delete it under Account > Webhooks";
+    return { ...done, variant: "alert", description: `${done.description} Its webhook is still ${where}.` };
   }
 }
 
 const text = (value: unknown) => (typeof value === "string" ? value.trim() : "");
 
 /**
- * Handle one request to the settings page. `screen` is set once a Stripe key is
+ * Handle one request to the settings page. `screen` is set once a provider's key is
  * saved, and the caller must then not touch the DinkusKit.com connection.
  * Otherwise show Connect, with `notice` if there is one.
  */
@@ -236,13 +386,18 @@ export async function directScreen(ctx: Context, input: Record<string, unknown>)
   if (action === ACTIONS.save) {
     // With a key saved, the form can add just the signing secret.
     const secret = text(values.webhookSecret);
-    const key = text(values.stripeKey) || (secret && saved.state === "saved" ? saved.keys.key : "");
+    const key = text(values.stripeKey) || (secret && saved.state === "saved" && saved.keys.provider === "stripe" ? saved.keys.key : "");
     notice = await connect(ctx, saved, key, secret);
-  } else if (action === ACTIONS.check && saved.state === "saved") {
+  } else if (action === ACTIONS.saveAnet) {
+    notice = await connectAnet(ctx, saved, values);
+  } else if (action === ACTIONS.check && saved.state === "saved" && saved.keys.provider === "stripe") {
     notice = await connect(ctx, saved, saved.keys.key, "");
     if (notice.variant === "default") notice = { ...notice, title: "Stripe checked" };
-  } else if ((action === ACTIONS.disconnect || action === ACTIONS.disconnectAnyway) && saved.state !== "none") {
-    unfinished = action === ACTIONS.disconnect && await unfinishedWork(ctx);
+  } else if (action === ACTIONS.checkAnet && saved.state === "saved" && saved.keys.provider === "authorize_net") {
+    notice = await connectAnet(ctx, saved, { mode: saved.keys.mode });
+    if (notice.variant === "default") notice = { ...notice, title: "Authorize.net checked" };
+  } else if (saved.state !== "none" && typeof action === "string" && DISCONNECT[providerOf(saved)].includes(action)) {
+    unfinished = action === DISCONNECT[providerOf(saved)][0] && await unfinishedWork(ctx);
     notice = unfinished
       ? { variant: "alert", title: "Some payments aren't finished", description: "A checkout, refund or payment record is still open. If you disconnect now, Payments can't finish it until you save this account's key again. Wait for it, or select Disconnect anyway." }
       : await disconnect(ctx, saved);

@@ -89,13 +89,15 @@ export interface DirectAttemptRecord extends SettlementIdentity, LeasedRecord {
   requestExpiresAt: number;
   /** ISO 8601 time `request` was first sent, saved before sending it. */
   sentAt: string | null;
-  /** The provider's payment page, once known. Times are Unix seconds, as Commerce takes them. */
+  /** The provider's payment page, once known. For Authorize.net, its form token and how long that works. Times are Unix seconds. */
   sessionId: string | null;
   sessionUrl: string | null;
   sessionCreatedAt: number | null;
   sessionExpiresAt: number | null;
   /** The provider's payment ID, once known. */
   paymentId: string | null;
+  /** Epoch ms from which settled Authorize.net batches are still to be read for another payment. Missing until one call could not read them all. */
+  scannedTo?: number;
   status: DirectAttemptStatus;
   /** Why the attempt is unclear, was not created, or needs review. */
   reason: string | null;
@@ -119,13 +121,15 @@ export type ReversalOperationStatus = (typeof REVERSAL_OPERATION_STATUSES)[numbe
 
 export interface ReversalOperationRecord extends SettlementIdentity, LeasedRecord {
   id: string;
+  /** The payment attempt the command was first sent for. */
+  attemptId: string;
   operationType: ReversalOperationType;
   /** The provider payment being refunded or voided. */
   paymentId: string;
   /** Unique per reversal. A lost Authorize.net refund is found again by it. */
   refundRef: string;
   status: ReversalOperationStatus;
-  /** The provider's ID for the refund or void, once known. */
+  /** The provider's ID for the refund, once known. An Authorize.net void has none of its own, so it is `paymentId` again. */
   providerOpId: string | null;
   /** ISO 8601 time the provider call was started. */
   sentAt: string | null;

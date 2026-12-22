@@ -4,6 +4,9 @@ A store can pay through its own Stripe key instead of the hosted Payments
 service. The plugin then calls `api.stripe.com` itself, and neither the settings
 page nor checkout needs DinkusKit.com.
 
+[Direct Authorize.net](direct-authorize-net.md) uses the same routes with its own
+rules. A store has one provider at a time.
+
 **Status:** built and tested against a stand-in for Stripe. It has not been run
 against a real Stripe account, on a deployed Worker, or on production D1. Until a
 store's own server code calls the routes below, a saved key does nothing at

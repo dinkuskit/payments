@@ -9,7 +9,7 @@ version_scope: "Payments {{version}}"
 
 ## What Payments owns
 
-Payments connects a store to its server-selected processor, through DinkusKit Connect or with the store's own Stripe key. It owns provider transport, verified webhooks, connection status, and normalized payment results. [Commerce](/docs/reference/commerce) owns prices, carts, checkout attempts, receipts, and orders. Payment status and a saved Commerce order are distinct pieces of evidence.
+Payments connects a store to its server-selected processor, through DinkusKit Connect or with the store's own Stripe or Authorize.net keys. It owns provider transport, verified webhooks, connection status, and normalized payment results. [Commerce](/docs/reference/commerce) owns prices, carts, checkout attempts, receipts, and orders. Payment status and a saved Commerce order are distinct pieces of evidence.
 
 One provider is active per store. A shopper cannot select a processor in checkout input, and an unknown provider does not trigger fallback to another one. The inspected code includes Stripe and Authorize.net adapters, with USD integer minor units and no currency conversion. An adapter's presence does not qualify its owner setup or release.
 
@@ -39,7 +39,7 @@ A verified Stripe test connection shows **Connected: Stripe test mode**. Shopper
 
 If a DinkusKit connection attempt fails or cannot reach the connection service, the page says so and offers **Connect again** to start a fresh connection. If a pending first connection expires before approval, the page asks for a fresh sign-in through **Sign in again**. If DinkusKit.com no longer knows the plugin's key, for example after Disconnect on DinkusKit.com, or the key belongs to another store, the page asks you to Connect again. Changing your Stripe setup needs a fresh DinkusKit sign-in on the page, through **Sign in again**; checkout does not use that sign-in.
 
-One provider is active per store. Authorize.net connection checks are not supported in this release, so an Authorize.net connection cannot be verified on this page. Use the Stripe TEST path for the first test order.
+One provider is active per store. Connect can't check an Authorize.net connection on this page; with your own Authorize.net keys, Payments checks them itself.
 
 ## Use your own Stripe key
 
@@ -63,9 +63,34 @@ The key and signing secret are encrypted, and the page never shows them again. P
 
 Developers: the [Direct Stripe contract](https://github.com/dinkuskit/payments/blob/v{{version}}/docs/direct-stripe.md) describes the private routes a store calls.
 
+## Use your own Authorize.net keys
+
+This works like your own Stripe key, on a store whose own code supports direct payments.
+
+1. In the Authorize.net Merchant Interface, open **Account > Transaction Details API** and enable it. Payments needs it to see whether a shopper paid.
+2. Under **Account > API Credentials & Keys**, make an **API Login ID**, **Transaction Key** and **Signature Key**.
+3. On **Store > Payment settings**, choose **Test** for a sandbox account or **Live** for a real one, paste all three and press **Save Authorize.net keys**. You can leave **Merchant ID** empty; Payments reads it.
+
+Payments sets up the webhook for you on a public HTTPS store. Authorize.net turns a webhook off by itself after 10 failed deliveries, so press **Check Authorize.net** if updates stop. Shoppers pay on Authorize.net's own page. It shows its own receipt, then a link back to your store.
+
+A payment Authorize.net holds for review isn't paid until you approve it there. When an order is refunded in full before the payment settles, usually within a day, Payments cancels the payment instead. A partial refund waits until it settles. Payments never repeats a refund it isn't sure about: it marks it for review, and you check the Merchant Interface.
+
+| The page says | What to do |
+| --- | --- |
+| **Turn on the Transaction Details API** (E00011) | Enable it as in step 1, then save again. Nothing was saved |
+| **Authorize.net didn't accept these keys** | Copy them again. A sandbox account's keys work only in test mode |
+| **Your Authorize.net account is in Test Mode** | Turn it off under **Account > Test Mode**, then press **Check Authorize.net**. Checkout stays closed until then |
+| **Authorize.net stopped sending payment updates** | Press **Check Authorize.net** to try again |
+
+To change accounts, go from test to live, or switch to Stripe, let open checkouts finish and press **Disconnect Authorize.net** first.
+
+Developers: the [Direct Authorize.net contract](https://github.com/dinkuskit/payments/blob/v{{version}}/docs/direct-authorize-net.md) covers the pay page your store renders.
+
 ## When an Authorize.net checkout is paid twice
 
-If Authorize.net takes payment more than once for one checkout, for example from two browser tabs, Payments keeps every payment on record and counts the first as the checkout's payment, so Commerce makes one order. The Payments page then shows **This checkout was paid twice** with the amount, every transaction number and which one Payments counts. If Authorize.net is briefly unavailable, Payments checks again over the next few days, so a second payment still shows up. Refund the extra payment yourself in the Authorize.net merchant interface; Payments never refunds on its own. The notice stays on the page for 90 days, inside Authorize.net's 120-day refund limit. A refund, a void, or a capture for less than the checkout is not another payment, and repeating that notice does not add it again. Stripe checkouts can't be paid twice.
+With your own keys, Payments records both payments for Commerce but shows no notice on this page yet. The rest of this section is about Connect.
+
+If Authorize.net takes payment more than once for one checkout, for example from two browser tabs, Payments keeps every payment on record and counts the first as the checkout's payment, so Commerce makes one order. The Payments page then shows **This checkout was paid twice** with the amount, every transaction number and which one Payments counts. If Authorize.net is briefly unavailable, Payments checks again over the next few days, so a second payment still shows up. Refund the extra payment yourself in the Authorize.net merchant interface; Payments never refunds on its own. The notice stays on the page for 90 days, inside Authorize.net's 180-day refund limit. A refund, a void, or a capture for less than the checkout is not another payment, and repeating that notice does not add it again. Stripe checkouts can't be paid twice.
 
 ## When a test order counts
 

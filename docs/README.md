@@ -11,6 +11,8 @@
   onboarding instead (`payments-existing-stripe-account-046`).
 - [Direct Stripe](direct-stripe.md): the store's own key, its automatic webhook,
   the private `settlement/*` routes for the store's code, and their limits.
+- [Direct Authorize.net](direct-authorize-net.md): the store's own keys, the pay
+  page the store renders, voids and refunds, and what a sandbox run must check.
 - [Checkout sessions](checkout-sessions.md): Commerce port fixture, durable
   Stripe session mapping, webhook wake rules, and feasibility limits.
 - [Route authentication](route-auth.md): exact installed Registry and hosted paths,

@@ -170,6 +170,7 @@ export async function createAttempt(
 export interface NewReversalOperation extends SettlementIdentity {
   /** The command ID, so repeating a command finds the same reversal. */
   id: string;
+  attemptId: string;
   operationType: ReversalOperationType;
   paymentId: string;
   refundRef: string;
@@ -182,15 +183,15 @@ export async function createReversalOperation(
   facts: NewReversalOperation,
   now: number,
 ): Promise<CreateResult<ReversalOperationRecord>> {
-  const { id, operationType, paymentId, refundRef, dueAt } = facts;
+  const { id, attemptId, operationType, paymentId, refundRef, dueAt } = facts;
   requireRecord(
-    isId(id) && hasText(paymentId) && hasText(refundRef) && REVERSAL_OPERATION_TYPES.includes(operationType),
+    isId(id) && isId(attemptId) && hasText(paymentId) && hasText(refundRef) && REVERSAL_OPERATION_TYPES.includes(operationType),
   );
   const record: ReversalOperationRecord = {
-    ...chargeIdentity(facts), ...newLease(dueAt, now), id, operationType, paymentId, refundRef,
+    ...chargeIdentity(facts), ...newLease(dueAt, now), id, attemptId, operationType, paymentId, refundRef,
     status: "intent", providerOpId: null, sentAt: null, reason: null,
   };
-  return createOnce(operations, record, [...IDENTITY_FIELDS, "operationType", "paymentId"], "refundRef");
+  return createOnce(operations, record, [...IDENTITY_FIELDS, "attemptId", "operationType", "paymentId"], "refundRef");
 }
 
 export type LedgerFacts = FinancialEventEvidence & {
@@ -337,7 +338,7 @@ const unleased = (now: number): Partial<LeasedRecord> => {
 export type Progress<T> =
   T extends ReversalOperationRecord ? Partial<Pick<ReversalOperationRecord, "status" | "providerOpId" | "sentAt" | "reason">>
   : T extends DirectAttemptRecord ? Partial<Pick<DirectAttemptRecord,
-      "status" | "paymentId" | "sentAt" | "sessionId" | "sessionUrl" | "sessionCreatedAt" | "sessionExpiresAt" | "reason">>
+      "status" | "paymentId" | "sentAt" | "sessionId" | "sessionUrl" | "sessionCreatedAt" | "sessionExpiresAt" | "scannedTo" | "reason">>
   : Record<string, never>;
 
 type FieldChecks = Record<string, (value: unknown) => boolean>;
@@ -346,7 +347,7 @@ const isStatusIn = (statuses: readonly string[]) => (value: unknown) => hasText(
 const isCountOrNull = (value: unknown) => value === null || isCount(value);
 const ATTEMPT_PROGRESS: FieldChecks = {
   status: isStatusIn(DIRECT_ATTEMPT_STATUSES), paymentId: isTextOrNull, sentAt: isTextOrNull, sessionId: isTextOrNull,
-  sessionUrl: isTextOrNull, sessionCreatedAt: isCountOrNull, sessionExpiresAt: isCountOrNull, reason: isTextOrNull,
+  sessionUrl: isTextOrNull, sessionCreatedAt: isCountOrNull, sessionExpiresAt: isCountOrNull, scannedTo: isCount, reason: isTextOrNull,
 };
 const REVERSAL_PROGRESS: FieldChecks = {
   status: isStatusIn(REVERSAL_OPERATION_STATUSES), providerOpId: isTextOrNull, sentAt: isTextOrNull, reason: isTextOrNull,
