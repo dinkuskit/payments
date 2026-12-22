@@ -11,10 +11,11 @@ export interface CheckoutChargeLine {
 
 /**
  * v1: "Hat (quantity 2)" with "Original catalog quantity: 2", kept exactly for attempts claimed before v2,
- * since a same-key retry must resend the original parameters. v2: "Hat × 2" with the line's options.
+ * since a same-key retry must resend the original parameters. v2: "Hat × 2" with the line's options (omitted
+ * $0.00 merchandise lines). v3: keeps $0.00 merchandise lines so Stripe matches Commerce's order item-for-item.
  */
-export type ChargeLineMapping = "stripe-whole-line-v1" | "stripe-whole-line-v2";
-export const CURRENT_CHARGE_LINE_MAPPING: ChargeLineMapping = "stripe-whole-line-v2";
+export type ChargeLineMapping = "stripe-whole-line-v1" | "stripe-whole-line-v2" | "stripe-whole-line-v3";
+export const CURRENT_CHARGE_LINE_MAPPING: ChargeLineMapping = "stripe-whole-line-v3";
 
 export function createPricedChargeLines(lines: readonly CheckoutLine[], pricing: CheckoutPricingSnapshot, requestTotal: string,
   mapping: ChargeLineMapping = CURRENT_CHARGE_LINE_MAPPING): CheckoutChargeLine[] {
@@ -22,7 +23,7 @@ export function createPricedChargeLines(lines: readonly CheckoutLine[], pricing:
   let total = 0n;
   for (const [index, line] of pricing.lines.entries()) {
     const net = BigInt(line.netAmount.minor);
-    if (net === 0n) continue;
+    if (net === 0n && mapping !== "stripe-whole-line-v3") continue;
     if (net < 0n || net > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("invalid_pricing_mapping");
     const original = lines[index];
     // One charge per line at its net total, so the name carries the quantity: "Tee", or "Tee × 2".

@@ -99,6 +99,10 @@ export interface AuthorizeNetTransaction {
   readonly currency: string | null;
   readonly invoiceNumber: string | null;
   readonly refId: string | null;
+  /** Authorize.net `transactionType`, when the details response includes one. */
+  readonly transactionType?: string | null;
+  /** Original transaction a refund, void, or follow-on capture points at. */
+  readonly refTransId?: string | null;
 }
 
 export class AuthorizeNetError extends Error {
@@ -121,9 +125,10 @@ function minorToAmount(minor: string): string {
 function amountToMinor(value: unknown): number | null {
   if (typeof value !== "string" && typeof value !== "number") return null;
   const text = String(value);
-  if (!/^[0-9]+(?:\.[0-9]{1,2})?$/.test(text)) return null;
+  // Transaction details allow four decimal places; Commerce amounts must still be exact cents.
+  if (!/^[0-9]+(?:\.[0-9]{1,2}0{0,2})?$/.test(text)) return null;
   const [dollars, cents = ""] = text.split(".");
-  const minor = BigInt(dollars) * 100n + BigInt(cents.padEnd(2, "0"));
+  const minor = BigInt(dollars) * 100n + BigInt(cents.padEnd(2, "0").slice(0, 2));
   return minor <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(minor) : null;
 }
 
@@ -143,11 +148,24 @@ function responseBody(value: unknown): Record<string, unknown> {
   return body;
 }
 
+function digits(value: unknown): string | null {
+  if (typeof value === "string" && /^[0-9]+$/.test(value)) return value;
+  if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return String(value);
+  return null;
+}
+
+function transactionTypeOf(value: unknown): string | null {
+  return typeof value === "string" && /^[A-Za-z][A-Za-z0-9]{1,40}$/.test(value) ? value : null;
+}
+
 function transactionFrom(body: unknown, merchantCurrency: string): AuthorizeNetTransaction {
   const response = responseBody(body).transaction as Record<string, unknown> | undefined;
   if (!response || typeof response !== "object") throw new AuthorizeNetError("transaction_not_found");
   const authAmountMinor = amountToMinor(response.authAmount);
-  const settleAmountMinor = response.settleAmount === undefined ? null : amountToMinor(response.settleAmount);
+  const settleAmountMinor = amountToMinor(response.settleAmount);
+  if (response.settleAmount !== undefined && settleAmountMinor === null) {
+    throw new AuthorizeNetError("invalid_provider_response");
+  }
   const order = response.order as { invoiceNumber?: unknown } | undefined;
   const responseCode = response.responseCode;
   return {
@@ -162,32 +180,65 @@ function transactionFrom(body: unknown, merchantCurrency: string): AuthorizeNetT
     currency: merchantCurrency,
     invoiceNumber: typeof order?.invoiceNumber === "string" ? order.invoiceNumber : null,
     refId: null,
+    transactionType: transactionTypeOf(response.transactionType),
+    refTransId: digits(response.refTransId),
   };
 }
 
 /**
  * Authorize.net invoiceNumber / refId format (max 20 characters).
  *
- *   {storeTag}.{attemptId}
+ *   {storeTag}.{shortRef}
  *
  * Length budget (20 total, fail closed — never truncate into ambiguity):
  *   storeTag:  8 lowercase hex chars = first 4 bytes of SHA-256(UTF-8 siteId)
  *   separator: 1 char "."
- *   attemptId: 1..11 chars matching [A-Za-z0-9._-]
+ *   shortRef:  1..11 chars matching [A-Za-z0-9._-]
+ *
+ * Commerce generates 36-character UUIDs for attemptId (and Payments accepts
+ * attempt IDs up to 200 characters, matching Stripe). The adapter keeps a
+ * durable 1-to-1 mapping between full attemptId and its <= 20-char store-bound
+ * invoiceReference, while remaining backwards compatible with pre-upgrade
+ * legacy records whose <= 11-char attemptId served directly as shortRef.
  *
  * Characters are limited to Authorize.net-safe [A-Za-z0-9._-]. The store tag
- * binds the signed notification to a site so colliding Commerce attempt IDs
- * across stores cannot be applied to the wrong Durable Object.
+ * binds the signed notification to a site so colliding references across stores
+ * cannot be applied to the wrong Durable Object.
  */
 export const AUTHORIZE_NET_INVOICE_MAX_LENGTH = 20;
 export const AUTHORIZE_NET_STORE_TAG_LENGTH = 8;
 export const AUTHORIZE_NET_INVOICE_SEPARATOR = ".";
-export const AUTHORIZE_NET_ATTEMPT_ID_MAX_LENGTH =
+export const AUTHORIZE_NET_SHORT_REF_MAX_LENGTH =
   AUTHORIZE_NET_INVOICE_MAX_LENGTH - AUTHORIZE_NET_STORE_TAG_LENGTH - AUTHORIZE_NET_INVOICE_SEPARATOR.length;
+export const AUTHORIZE_NET_ATTEMPT_ID_MAX_LENGTH = 200;
 
-const ATTEMPT_ID_PATTERN = new RegExp(`^[A-Za-z0-9._-]{1,${AUTHORIZE_NET_ATTEMPT_ID_MAX_LENGTH}}$`);
+const SHORT_REF_PATTERN = new RegExp(`^[A-Za-z0-9._-]{1,${AUTHORIZE_NET_SHORT_REF_MAX_LENGTH}}$`);
+const ATTEMPT_ID_PATTERN = new RegExp(`^(?!\\.{1,2}$)[A-Za-z0-9._-]{1,${AUTHORIZE_NET_ATTEMPT_ID_MAX_LENGTH}}$`);
 const STORE_TAG_PATTERN = new RegExp(`^[0-9a-f]{${AUTHORIZE_NET_STORE_TAG_LENGTH}}$`);
 const INVOICE_REFERENCE_PATTERN = /^[A-Za-z0-9._-]{1,20}$/;
+const SHORT_REF_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+const SHORT_REF_COLLISION_RETRIES = 8;
+
+function assertValidAttemptId(attemptId: string): void {
+  if (typeof attemptId !== "string" || !ATTEMPT_ID_PATTERN.test(attemptId)) {
+    throw new AuthorizeNetError("invalid_attempt_id");
+  }
+}
+
+export function generateAuthorizeNetShortRef(): string {
+  // Rejection sampling avoids modulo bias over the 62-character alphabet (62 * 4 = 248).
+  const limit = 248;
+  let result = "";
+  while (result.length < AUTHORIZE_NET_SHORT_REF_MAX_LENGTH) {
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    for (const byte of bytes) {
+      if (byte >= limit) continue;
+      result += SHORT_REF_ALPHABET[byte % SHORT_REF_ALPHABET.length];
+      if (result.length === AUTHORIZE_NET_SHORT_REF_MAX_LENGTH) break;
+    }
+  }
+  return result;
+}
 
 function hexDigest(bytes: ArrayBuffer): string {
   return [...new Uint8Array(bytes)].map(value => value.toString(16).padStart(2, "0")).join("");
@@ -201,10 +252,10 @@ export async function authorizeNetStoreTag(siteId: string): Promise<string> {
   return hexDigest(digest).slice(0, AUTHORIZE_NET_STORE_TAG_LENGTH);
 }
 
-export async function buildAuthorizeNetInvoiceReference(siteId: string, attemptId: string): Promise<string> {
-  if (!ATTEMPT_ID_PATTERN.test(attemptId)) throw new AuthorizeNetError("invalid_attempt_id");
+export async function buildAuthorizeNetInvoiceReference(siteId: string, shortRef: string): Promise<string> {
+  if (!SHORT_REF_PATTERN.test(shortRef)) throw new AuthorizeNetError("invalid_invoice_reference");
   const storeTag = await authorizeNetStoreTag(siteId);
-  const reference = `${storeTag}${AUTHORIZE_NET_INVOICE_SEPARATOR}${attemptId}`;
+  const reference = `${storeTag}${AUTHORIZE_NET_INVOICE_SEPARATOR}${shortRef}`;
   // Overflow must fail closed. Truncation would make two attempts share a ref.
   if (reference.length > AUTHORIZE_NET_INVOICE_MAX_LENGTH) {
     throw new AuthorizeNetError("invoice_reference_too_long");
@@ -213,21 +264,26 @@ export async function buildAuthorizeNetInvoiceReference(siteId: string, attemptI
   return reference;
 }
 
-export function parseAuthorizeNetInvoiceReference(reference: string): { storeTag: string; attemptId: string } | null {
+export function parseAuthorizeNetInvoiceReference(reference: string): { storeTag: string; shortRef: string } | null {
   if (typeof reference !== "string" || !INVOICE_REFERENCE_PATTERN.test(reference)) return null;
   const separatorAt = reference.indexOf(AUTHORIZE_NET_INVOICE_SEPARATOR);
   if (separatorAt !== AUTHORIZE_NET_STORE_TAG_LENGTH) return null;
   const storeTag = reference.slice(0, separatorAt);
-  const attemptId = reference.slice(separatorAt + AUTHORIZE_NET_INVOICE_SEPARATOR.length);
-  if (!STORE_TAG_PATTERN.test(storeTag) || !ATTEMPT_ID_PATTERN.test(attemptId)) return null;
-  if (storeTag.length + AUTHORIZE_NET_INVOICE_SEPARATOR.length + attemptId.length > AUTHORIZE_NET_INVOICE_MAX_LENGTH) {
+  const shortRef = reference.slice(separatorAt + AUTHORIZE_NET_INVOICE_SEPARATOR.length);
+  if (!STORE_TAG_PATTERN.test(storeTag) || !SHORT_REF_PATTERN.test(shortRef)) return null;
+  if (storeTag.length + AUTHORIZE_NET_INVOICE_SEPARATOR.length + shortRef.length > AUTHORIZE_NET_INVOICE_MAX_LENGTH) {
     return null;
   }
-  return { storeTag, attemptId };
+  return { storeTag, shortRef };
 }
 
-async function identityFor(siteId: string, attemptId: string): Promise<string> {
-  return buildAuthorizeNetInvoiceReference(siteId, attemptId);
+async function recordInvoiceReference(
+  siteId: string,
+  attemptId: string,
+  record: Pick<AuthorizeNetAttemptRecord, "shortRef">,
+): Promise<string> {
+  // Pre-upgrade legacy records stored no shortRef and used {storeTag}.{attemptId} directly.
+  return buildAuthorizeNetInvoiceReference(siteId, record.shortRef ?? attemptId);
 }
 
 function assertUsd(request: Pick<PaymentRequest, "total" | "paymentMethods">): string {
@@ -248,6 +304,8 @@ export function createAuthorizeNetGateway(options: {
   createHostedPayment(input: {
     attemptId: string;
     siteId: string;
+    /** Pre-allocated 1..11-char adapter invoice code used as {storeTag}.{shortRef}. */
+    shortRef?: string;
     total: { currency: "USD"; minor: string };
     /** The sales tax inside the total, in cents, sent as the transaction's tax so it shows on the receipt and in reports. */
     tax?: string;
@@ -263,7 +321,7 @@ export function createAuthorizeNetGateway(options: {
   const authentication = { name: options.apiLoginId, transactionKey: options.transactionKey };
   return {
     async createHostedPayment(input) {
-      const identity = await identityFor(input.siteId, input.attemptId);
+      const identity = await buildAuthorizeNetInvoiceReference(input.siteId, input.shortRef ?? input.attemptId);
       const amount = minorToAmount(input.total.minor);
       for (const value of [input.returnUrl, input.cancelUrl]) {
         const url = new URL(value);
@@ -320,14 +378,57 @@ export function createAuthorizeNetGateway(options: {
   };
 }
 
-export function transactionOutcome(transaction: AuthorizeNetTransaction, expected: { minor: string; currency: "USD" }): "paid" | "unpaid" | "unknown" {
-  const expectedMinor = Number(expected.minor);
-  if (transaction.authAmountMinor === null || transaction.authAmountMinor !== expectedMinor ||
-      (transaction.settleAmountMinor !== null && transaction.settleAmountMinor !== expectedMinor) ||
-      transaction.currency !== expected.currency) throw new AuthorizeNetError("amount_or_currency_mismatch");
-  if (transaction.responseCode === 1 &&
-      ["capturedPendingSettlement", "settledSuccessfully"].includes(transaction.status ?? "")) return "paid";
-  if (["declined", "failed", "voided", "errored", "error", "settlementError"].includes(transaction.status ?? "")) return "unpaid";
+const REFUND_TRANSACTION_TYPES = new Set(["refundTransaction"]);
+const VOID_TRANSACTION_TYPES = new Set(["voidTransaction"]);
+const REFUND_TRANSACTION_STATUSES = new Set(["refundPendingSettlement", "refundSettledSuccessfully"]);
+const PAID_TRANSACTION_STATUSES = new Set(["capturedPendingSettlement", "settledSuccessfully"]);
+const UNPAID_TRANSACTION_STATUSES = new Set(["declined", "failed", "voided", "errored", "error", "settlementError"]);
+const MAX_SAFE_MINOR = BigInt(Number.MAX_SAFE_INTEGER);
+
+/**
+ * A checkout amount is exact positive integer cents. Floating-point conversion is not used: `Number`
+ * would collapse out-of-range minors onto a nearby value and could confirm the wrong amount.
+ */
+function exactExpectedMinor(minor: string): bigint {
+  if (!/^(0|[1-9][0-9]*)$/.test(minor)) throw new AuthorizeNetError("amount_or_currency_mismatch");
+  const value = BigInt(minor);
+  if (value <= 0n || value > MAX_SAFE_MINOR) throw new AuthorizeNetError("amount_or_currency_mismatch");
+  return value;
+}
+
+function positiveMinor(value: number | null | undefined): bigint | null {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) return null;
+  return BigInt(value);
+}
+
+function isRefundOrVoid(transaction: AuthorizeNetTransaction): boolean {
+  const type = transaction.transactionType ?? "";
+  const status = transaction.status ?? "";
+  return REFUND_TRANSACTION_TYPES.has(type) || VOID_TRANSACTION_TYPES.has(type) || REFUND_TRANSACTION_STATUSES.has(status);
+}
+
+/**
+ * `paid` and `unpaid` are decisions about a capture. `partial` is a capture settled for less than the
+ * checkout. `nonpayment` is a refund or void: it is not a payment, even when the amount matches.
+ * Neither `partial` nor `nonpayment` confirms the checkout, and neither is a second payment.
+ */
+export function transactionOutcome(transaction: AuthorizeNetTransaction, expected: { minor: string; currency: "USD" }): "paid" | "unpaid" | "unknown" | "partial" | "nonpayment" {
+  if (expected.currency !== "USD" || transaction.currency !== "USD") throw new AuthorizeNetError("amount_or_currency_mismatch");
+  const expectedMinor = exactExpectedMinor(expected.minor);
+  const auth = positiveMinor(transaction.authAmountMinor);
+  if (auth === null) throw new AuthorizeNetError("amount_or_currency_mismatch");
+  const settle = positiveMinor(transaction.settleAmountMinor);
+  if (transaction.settleAmountMinor != null && settle === null) throw new AuthorizeNetError("amount_or_currency_mismatch");
+  if (settle !== null && settle > auth) throw new AuthorizeNetError("amount_or_currency_mismatch");
+  if (isRefundOrVoid(transaction)) {
+    if (auth > expectedMinor || (settle !== null && settle > expectedMinor)) throw new AuthorizeNetError("amount_or_currency_mismatch");
+    return "nonpayment";
+  }
+  if (auth !== expectedMinor) throw new AuthorizeNetError("amount_or_currency_mismatch");
+  if (settle !== null && settle !== expectedMinor) return "partial";
+  const status = transaction.status ?? "";
+  if (transaction.responseCode === 1 && PAID_TRANSACTION_STATUSES.has(status)) return "paid";
+  if (UNPAID_TRANSACTION_STATUSES.has(status)) return "unpaid";
   return "unknown";
 }
 
@@ -353,6 +454,8 @@ export interface AuthorizeNetAttemptRecord {
   expiresAt: number;
   bindingRef?: string;
   siteId?: string;
+  /** Adapter-owned 1..11-char invoice code sent as {storeTag}.{shortRef}; absent on pre-upgrade legacy records. */
+  shortRef?: string;
   amountMinor?: string;
   currency?: string;
   /** The sales tax inside the amount, in cents; absent on an untaxed checkout. */
@@ -372,9 +475,12 @@ export type AuthorizeNetPayPage =
   | { action: "redirect"; url: string }
   | { action: "not_found" };
 
-const PAY_SESSION_PATTERN = /^[0-9a-f]{32}\.[A-Za-z0-9._-]{1,11}$/;
+const PAY_SESSION_PATTERN = new RegExp(
+  `^[0-9a-f]{32}\\.(?!\\.{1,2}$)[A-Za-z0-9._-]{1,${AUTHORIZE_NET_ATTEMPT_ID_MAX_LENGTH}}$`,
+);
 
 function newPaySessionId(attemptId: string): string {
+  assertValidAttemptId(attemptId);
   const secret = [...crypto.getRandomValues(new Uint8Array(16))].map(value => value.toString(16).padStart(2, "0")).join("");
   return `${secret}.${attemptId}`;
 }
@@ -432,6 +538,9 @@ export function createAuthorizeNetPaymentPort(options: {
     transaction<T>(fn: (state: {
       read(attemptId: string): AuthorizeNetAttemptRecord | null;
       write(attemptId: string, value: AuthorizeNetAttemptRecord): void;
+      readByShortRef?(shortRef: string): string | null;
+      readShortRef?(attemptId: string): string | null;
+      bindShortRef?(shortRef: string, attemptId: string): void;
     }) => T): T;
   };
   /**
@@ -440,6 +549,7 @@ export function createAuthorizeNetPaymentPort(options: {
    */
   paidTwice?: (attemptId: string, record: AuthorizeNetAttemptRecord) => void;
   now?: () => number;
+  newShortRef?: () => string;
 }): CheckoutPaymentPort & {
   recordTransaction(attemptId: string, transactionId: string): void;
   /** Reads a try notified after the checkout was already paid, so a second payment is never missed. */
@@ -452,6 +562,7 @@ export function createAuthorizeNetPaymentPort(options: {
 } {
   if (!options.siteId) throw new AuthorizeNetError("missing_site_id");
   const now = options.now ?? (() => Date.now());
+  const newShortRef = options.newShortRef ?? generateAuthorizeNetShortRef;
   const seconds = () => Math.floor(now() / 1000);
   const read = (attemptId: string) => options.store.transaction(tx => tx.read(attemptId));
   // Commerce refuses a session that changes, so a pay page session is stored once and returned as is.
@@ -480,13 +591,14 @@ export function createAuthorizeNetPaymentPort(options: {
    * Any paid try makes the checkout paid; unpaid needs every try read and unpaid. Every try is read, so a second
    * paid one is found too. A try that names another checkout or another amount (a refund made by hand, say) is
    * not this checkout's payment: it never hides a paid try, and refuses the checkout only when nothing else decides.
+   * A same-amount refund or void, and a capture settled for less than the checkout, are not payments either.
    */
   async function tries(attemptId: string, record: AuthorizeNetAttemptRecord, total: { minor: string; currency: "USD" }):
     Promise<{ paid: string[]; read: string[] } | { pending: true } | { unpaid: number }> {
     const ids = transactionsOf(record);
-    const identity = await identityFor(options.siteId, attemptId);
+    const identity = await recordInvoiceReference(options.siteId, attemptId, record);
     // A shopper can be declined and pay on a second try, and Authorize.net's notices can arrive in any order.
-    let pending = false, refused: string | undefined;
+    let pending = false, held = false, refused: string | undefined;
     const paid: string[] = [], undecided: string[] = [];
     for (const id of ids) {
       let transaction;
@@ -504,11 +616,13 @@ export function createAuthorizeNetPaymentPort(options: {
         continue;
       }
       if (outcome === "paid") paid.push(transaction.id);
-      if (outcome === "unknown") { pending = true; undecided.push(id); }
+      else if (outcome === "partial" || outcome === "nonpayment") held = true;
+      else if (outcome === "unknown") { pending = true; undecided.push(id); }
     }
     // A try not yet decided stays open, to be read again even once another try made the checkout paid.
+    // A refund, void, or partial capture is decided: it is kept in `read` so a repeat is not a second payment.
     if (paid.length) return { paid, read: ids.filter(id => !undecided.includes(id)) };
-    if (pending) return { pending: true };
+    if (pending || held) return { pending: true };
     if (refused) throw new AuthorizeNetError(refused);
     return { unpaid: ids.length };
   }
@@ -544,16 +658,20 @@ export function createAuthorizeNetPaymentPort(options: {
 
   async function checkLateTry(attemptId: string, transactionId: string): Promise<void> {
     const record = read(attemptId);
-    if (!record?.paidId || record.paidId === transactionId || record.alsoPaid?.includes(transactionId) || !record.amountMinor) return;
+    // Already counted, or already decided not to be a further payment. A repeat refund, void, or partial
+    // capture must not read Authorize.net again or be recorded as another payment.
+    if (!record?.paidId || record.paidId === transactionId || record.alsoPaid?.includes(transactionId) ||
+        record.settled?.includes(transactionId) || !record.amountMinor) return;
     // A provider error is left to throw, so Authorize.net delivers the notice again later.
     const transaction = await options.gateway.getTransaction(transactionId);
-    const identity = await identityFor(options.siteId, attemptId);
+    const identity = await recordInvoiceReference(options.siteId, attemptId, record);
     // Not this checkout's payment, or not a payment: read, so it is not read again.
     if (transaction.invoiceNumber !== identity && transaction.refId !== identity) return void remember(attemptId, [], [transactionId]);
     let outcome;
     try { outcome = transactionOutcome(transaction, savedTotal(record)); }
     catch { return void remember(attemptId, [], [transactionId]); }
     if (outcome === "paid") remember(attemptId, [transaction.id], []);
+    // A refund, void, or partial capture is recorded once, so the same notice is not a second payment.
     // Still undecided at Authorize.net (held for review, say): left open, to be read again.
     else if (outcome !== "unknown") remember(attemptId, [], [transactionId]);
   }
@@ -577,6 +695,7 @@ export function createAuthorizeNetPaymentPort(options: {
 
   async function lookup(request: PaymentRequest): Promise<PaymentOutcome> {
     assertUsd(request);
+    assertValidAttemptId(request.attemptId);
     const existing = read(request.attemptId);
     if (!existing) return { outcome: "unknown" };
     refuseChanged(existing, request);
@@ -627,6 +746,7 @@ export function createAuthorizeNetPaymentPort(options: {
   return {
     async ensureSession(request) {
       assertUsd(request);
+      assertValidAttemptId(request.attemptId);
       const existing = read(request.attemptId);
       if (existing) {
         refuseChanged(existing, request);
@@ -635,10 +755,54 @@ export function createAuthorizeNetPaymentPort(options: {
       if (!options.returnUrl || !options.cancelUrl) throw new AuthorizeNetError("invalid_return_url");
       if (!options.payPageUrl) throw new AuthorizeNetError("invalid_pay_page_url");
       const fingerprint = requestFingerprint(request);
+      const allocation = options.store.transaction<{ existing: AuthorizeNetAttemptRecord } | { shortRef: string }>(tx => {
+        const current = tx.read(request.attemptId);
+        if (current) {
+          refuseChanged(current, request);
+          return { existing: current };
+        }
+        const reserved = tx.readShortRef?.(request.attemptId) ?? null;
+        if (reserved !== null) {
+          if (!SHORT_REF_PATTERN.test(reserved)) {
+            throw new AuthorizeNetError("invalid_invoice_reference");
+          }
+          const owner = tx.readByShortRef?.(reserved);
+          if (owner !== null && owner !== undefined && owner !== request.attemptId) {
+            throw new AuthorizeNetError("invoice_reference_collision");
+          }
+          return { shortRef: reserved };
+        }
+        const isOccupied = (candidate: string): boolean => {
+          const owner = tx.readByShortRef?.(candidate);
+          if (owner !== null && owner !== undefined && owner !== request.attemptId) return true;
+          if (candidate !== request.attemptId) {
+            const legacy = tx.read(candidate);
+            if (legacy && (legacy.shortRef === undefined || legacy.shortRef === candidate)) {
+              return true;
+            }
+          }
+          return false;
+        };
+        let allocated: string | null = null;
+        if (SHORT_REF_PATTERN.test(request.attemptId) && !isOccupied(request.attemptId)) {
+          allocated = request.attemptId;
+        }
+        for (let attempt = 0; allocated === null && attempt < SHORT_REF_COLLISION_RETRIES; attempt++) {
+          const candidate = newShortRef();
+          if (!SHORT_REF_PATTERN.test(candidate)) throw new AuthorizeNetError("invalid_invoice_reference");
+          if (!isOccupied(candidate)) allocated = candidate;
+        }
+        if (!allocated) throw new AuthorizeNetError("invoice_reference_collision");
+        tx.bindShortRef?.(allocated, request.attemptId);
+        return { shortRef: allocated };
+      });
+      if ("existing" in allocation) return resolveExisting(request, allocation.existing);
+      const shortRef = allocation.shortRef;
       try {
         const created = await options.gateway.createHostedPayment({
           attemptId: request.attemptId,
           siteId: options.siteId,
+          shortRef,
           total: request.total,
           ...(request.pricing?.tax ? { tax: request.pricing.tax.minor } : {}),
           returnUrl: options.returnUrl,
@@ -656,9 +820,16 @@ export function createAuthorizeNetPaymentPort(options: {
             existed = true;
             return current;
           }
+          const owner = tx.readByShortRef?.(shortRef);
+          if (owner !== null && owner !== undefined && owner !== request.attemptId) {
+            throw new AuthorizeNetError("invoice_reference_collision");
+          }
+          if (owner === null) {
+            tx.bindShortRef?.(shortRef, request.attemptId);
+          }
           const record: AuthorizeNetAttemptRecord = {
             token: created.token, requestFingerprint: fingerprint, transactionId: null, createdAt, expiresAt,
-            bindingRef: request.bindingRef, siteId: options.siteId,
+            bindingRef: request.bindingRef, siteId: options.siteId, shortRef,
             amountMinor: request.total.minor, currency: request.total.currency,
             ...(request.pricing?.tax ? { taxMinor: request.pricing.tax.minor } : {}),
             sessionId, redirectUrl: `${options.payPageUrl}/${sessionId}`, tokenAt: createdAt,
@@ -679,7 +850,9 @@ export function createAuthorizeNetPaymentPort(options: {
             (error.message === "attempt_mismatch" ||
              error.message === "request_mutation" ||
              error.message === "amount_or_currency_mismatch" ||
-             error.message === "identity_mismatch")) {
+             error.message === "identity_mismatch" ||
+             error.message === "invoice_reference_collision" ||
+             error.message === "invalid_invoice_reference")) {
           throw error;
         }
         return { outcome: "unknown" };
@@ -727,7 +900,7 @@ export function createAuthorizeNetPaymentPort(options: {
       let created;
       try {
         created = await options.gateway.createHostedPayment({
-          attemptId, siteId: options.siteId, total, ...(latest.taxMinor ? { tax: latest.taxMinor } : {}),
+          attemptId, siteId: options.siteId, shortRef: latest.shortRef, total, ...(latest.taxMinor ? { tax: latest.taxMinor } : {}),
           returnUrl: latest.returnUrl ?? record.returnUrl, cancelUrl: latest.cancelUrl ?? record.cancelUrl,
         });
       } catch {
@@ -757,6 +930,7 @@ export function createAuthorizeNetPaymentPort(options: {
       return openTries(attemptId).length === 0;
     },
     recordTransaction(attemptId, transactionId) {
+      assertValidAttemptId(attemptId);
       if (!/^[0-9]+$/.test(transactionId)) throw new AuthorizeNetError("invalid_transaction_id");
       options.store.transaction(tx => {
         const current = tx.read(attemptId);

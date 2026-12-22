@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { storeReturnPages, type ReturnPages } from "../checkout/return-pages.js";
-import { CheckoutError, createCheckoutSessionService, type AttemptRecord } from "../checkout/sessions.js";
+import { CheckoutError, assertStripeLineItemLimit, createCheckoutSessionService, type AttemptRecord } from "../checkout/sessions.js";
 import { createStripeWebhookVerifier, createWebhookHandler, WebhookError } from "../checkout/webhook.js";
 import { assertCommercePaymentWake, assertWakeContext, consumeWakeBatch, decodeWakeListCursor, encodeWakeListCursor, WakeError, type CommercePaymentWake, type ReconciliationResult, type WakeContext, type WakeEventStore, type WakeListPage } from "../checkout/wakes.js";
 import { ConnectionError, createConnectionService, type CheckoutBinding, type Connection, type Principal, type Status, type TestOrderEvidence } from "../hosted/connection.js";
@@ -57,6 +57,7 @@ export class PaymentConnection extends DurableObject<Env> {
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS connection_state (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS checkout_attempts (attempt_id TEXT PRIMARY KEY, value TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS authorize_net_attempts (attempt_id TEXT PRIMARY KEY, value TEXT NOT NULL)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS authorize_net_invoice_refs (short_ref TEXT PRIMARY KEY, attempt_id TEXT NOT NULL UNIQUE)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS authorize_net_webhook_events (event_id TEXT PRIMARY KEY)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS checkout_wakes (attempt_id TEXT PRIMARY KEY, woke_at INTEGER NOT NULL)");
     const sql = ctx.storage.sql;
@@ -162,6 +163,7 @@ export class PaymentConnection extends DurableObject<Env> {
     this.assertPlaygroundObject(principal);
     const checkout = this.checkout(storeReturnPages(principal, "stripe"), true);
     if (!checkout.readAttempt(request.attemptId)) {
+      assertStripeLineItemLimit(request);
       const ipKey = await playgroundIpKey(clientIp);
       const sql = this.ctx.storage.sql;
       this.ctx.storage.transactionSync(() => takePlaygroundSessionSlot({
@@ -276,6 +278,27 @@ export class PaymentConnection extends DurableObject<Env> {
           },
           write: (attemptId, value) => {
             sql.exec("INSERT INTO authorize_net_attempts (attempt_id,value) VALUES (?,?) ON CONFLICT(attempt_id) DO UPDATE SET value=excluded.value", attemptId, JSON.stringify(value));
+          },
+          readByShortRef: shortRef => {
+            const row = sql.exec<{ attemptId: string }>(
+              "SELECT attempt_id AS attemptId FROM authorize_net_invoice_refs WHERE short_ref=?",
+              shortRef,
+            ).toArray()[0];
+            return row ? row.attemptId : null;
+          },
+          readShortRef: attemptId => {
+            const row = sql.exec<{ shortRef: string }>(
+              "SELECT short_ref AS shortRef FROM authorize_net_invoice_refs WHERE attempt_id=?",
+              attemptId,
+            ).toArray()[0];
+            return row ? row.shortRef : null;
+          },
+          bindShortRef: (shortRef, attemptId) => {
+            sql.exec(
+              "INSERT INTO authorize_net_invoice_refs (short_ref,attempt_id) VALUES (?,?)",
+              shortRef,
+              attemptId,
+            );
           },
         })),
       },
@@ -629,55 +652,77 @@ export class PaymentConnection extends DurableObject<Env> {
     try { return page = await port.payPage(sessionId); }
     finally { if (attemptId && page && page.action !== "not_found") await this.noteOpenTries(siteId, attemptId, port); }
   }
-  async receiveAuthorizeNetWebhook(payload: Uint8Array, signature: string, eventId: string, siteId: string) {
+  async receiveAuthorizeNetWebhook(payload: Uint8Array, signature: string, eventId: string, siteId: string): Promise<{ ignored?: boolean }> {
     const sql = this.ctx.storage.sql;
     const seen = new Set(sql.exec<{ eventId: string }>("SELECT event_id AS eventId FROM authorize_net_webhook_events").toArray().map(row => row.eventId));
+    let ignored = false;
     await createAuthorizeNetWebhookHandler({
       signatureKey: this.env.AUTHORIZE_NET_SIGNATURE_KEY,
       seenEventIds: seen,
       wake: async event => {
-        // After signature verification: parse the store-bound invoice reference
-        // and reject before any transactionId storage, wake insertion, or paid
-        // lookup. A signed webhook never marks paid by itself.
+        // After signature verification: parse the store-bound invoice reference.
+        // Authorize.net webhooks are account-wide, so a shared merchant account
+        // (for example, an existing storefront or virtual terminal alongside
+        // DinkusKit) delivers validly signed notices with a non-transaction
+        // entity or a missing/non-DinkusKit merchantReferenceId. Ignore those
+        // with zero durable writes or provider lookups so Authorize.net does not
+        // deactivate the webhook endpoint. A signed webhook never marks paid by
+        // itself.
         const parsed = event.invoiceReference
           ? parseAuthorizeNetInvoiceReference(event.invoiceReference)
           : null;
-        if (!parsed) throw new AuthorizeNetWebhookError("invalid_invoice_reference");
+        if (!parsed) {
+          ignored = true;
+          return;
+        }
         const expectedTag = await authorizeNetStoreTag(siteId);
         if (parsed.storeTag !== expectedTag) {
           throw new AuthorizeNetWebhookError("site_mismatch");
         }
-        const record = sql.exec<{ value: string }>("SELECT value FROM authorize_net_attempts WHERE attempt_id=?", parsed.attemptId).toArray()[0];
-        let stored: { bindingRef?: string; siteId?: string } | null = null;
-        try { stored = record ? JSON.parse(record.value) as { bindingRef?: string; siteId?: string } : null; }
+        const mapped = sql.exec<{ attemptId: string }>(
+          "SELECT attempt_id AS attemptId FROM authorize_net_invoice_refs WHERE short_ref=?",
+          parsed.shortRef,
+        ).toArray()[0];
+        const attemptId = mapped ? mapped.attemptId : parsed.shortRef;
+        const record = sql.exec<{ value: string }>("SELECT value FROM authorize_net_attempts WHERE attempt_id=?", attemptId).toArray()[0];
+        let stored: { bindingRef?: string; siteId?: string; shortRef?: string } | null = null;
+        try { stored = record ? JSON.parse(record.value) as { bindingRef?: string; siteId?: string; shortRef?: string } : null; }
         catch { stored = null; }
         if (!stored?.bindingRef || stored.siteId !== siteId) {
+          throw new AuthorizeNetWebhookError("site_mismatch");
+        }
+        if (stored.shortRef !== undefined && stored.shortRef !== parsed.shortRef) {
+          throw new AuthorizeNetWebhookError("site_mismatch");
+        }
+        if (stored.shortRef === undefined && mapped) {
           throw new AuthorizeNetWebhookError("site_mismatch");
         }
         if ((await authorizeNetStoreTag(stored.siteId)) !== parsed.storeTag) {
           throw new AuthorizeNetWebhookError("site_mismatch");
         }
         const port = this.authorizeNetCheckout(siteId);
-        if (event.transactionId) port.recordTransaction(parsed.attemptId, event.transactionId);
+        if (event.transactionId) port.recordTransaction(attemptId, event.transactionId);
         // Authorize.net notifications are only reconciliation hints. The
         // authoritative lookup remains the checkout port's getTransaction.
         const receivedAt = Date.now();
-        sql.exec("INSERT OR IGNORE INTO checkout_wakes (attempt_id,woke_at) VALUES (?,?)", parsed.attemptId, receivedAt);
+        sql.exec("INSERT OR IGNORE INTO checkout_wakes (attempt_id,woke_at) VALUES (?,?)", attemptId, receivedAt);
         const merchantId = (this.env.AUTHORIZE_NET_MERCHANT_ID as string) || this.env.AUTHORIZE_NET_API_LOGIN_ID;
         const wakeEventId = await authorizeNetWakeEventId(event.id);
         sql.exec(
-          "INSERT OR IGNORE INTO checkout_wake_events (event_id,attempt_id,site_id,binding_ref,stripe_account_id,authorize_net_merchant_id,mode,received_at,acknowledged_at,delivery_generation) VALUES (?,?,?,?,?,?,?, ?,NULL,1)",
-          wakeEventId, parsed.attemptId, stored.siteId, stored.bindingRef, "", merchantId, "test", receivedAt,
+          "INSERT OR IGNORE INTO checkout_wake_events (event_id,attempt_id,site_id,binding_ref,stripe_account_id,authorize_net_merchant_id,mode,received_at,acknowledged_at,delivery_generation) VALUES (?,?,?,?,?,?,?,?,NULL,1)",
+          wakeEventId, attemptId, stored.siteId, stored.bindingRef, "", merchantId, "test", receivedAt,
         );
         // A try notified after the checkout was paid is read now, so a second payment reaches the owner: only while
         // the connection the checkout was opened under stands, so a replaced connection's account never sees it.
-        if (event.transactionId && this.checkoutOwner(parsed.attemptId)) {
-          try { await port.checkLateTry(parsed.attemptId, event.transactionId); }
-          finally { await this.noteOpenTries(siteId, parsed.attemptId, port); }
+        if (event.transactionId && this.checkoutOwner(attemptId)) {
+          try { await port.checkLateTry(attemptId, event.transactionId); }
+          finally { await this.noteOpenTries(siteId, attemptId, port); }
         }
       },
     })(payload, signature, eventId);
+    if (ignored) return { ignored: true };
     sql.exec("INSERT OR IGNORE INTO authorize_net_webhook_events (event_id) VALUES (?)", eventId);
+    return {};
   }
 }
 
@@ -721,7 +766,7 @@ const STRIPE_WEBHOOK_REFUSALS = new Set([
 /** A checkout request that does not match the checkout it names; errors lose their class over RPC. */
 const CHECKOUT_REFUSALS = new Set([
   "attempt_mismatch", "request_mutation", "binding_mismatch", "binding_provider_mismatch", "session_mismatch",
-  "amount_or_currency_mismatch", "identity_mismatch",
+  "amount_or_currency_mismatch", "identity_mismatch", "invalid_attempt_id",
 ]);
 async function checkoutRefusal(call: PromiseLike<unknown>): Promise<PaymentOutcome> {
   try { return await call as PaymentOutcome; }
@@ -830,7 +875,7 @@ export default {
         authorizeNetWebhook: async (payload, signature, eventId, siteId) => {
           if ((env.PAYMENT_PROVIDER as string) !== "authorize_net" || env.AUTHORIZE_NET_MODE !== "test") throw new Error("webhook_unconfigured");
           try {
-            await stubFor(env, siteId).receiveAuthorizeNetWebhook(payload, signature, eventId, siteId);
+            return await stubFor(env, siteId).receiveAuthorizeNetWebhook(payload, signature, eventId, siteId);
           } catch (error) {
             const message = error instanceof Error ? error.message : "";
             if (

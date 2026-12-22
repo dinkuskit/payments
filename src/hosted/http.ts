@@ -182,12 +182,13 @@ function checkoutErrorStatus(error: unknown): number {
   if (error.message === "connection_owner_mismatch") return 403;
   if (error.message === "invalid_wake_cursor") return 400;
   // Thrown inside the store's Durable Object; only the message survives RPC.
-  if (error.message === "store_origin_missing") return 409;
+  if (error.message === "store_origin_missing" || error.message === "stripe_line_item_limit") return 409;
   if (error instanceof WakeError && error.message === "invalid_wake") return 400;
   if (error instanceof WakeError && error.message === "invalid_batch_limit") return 400;
   if (error instanceof WakeError) return 409;
   if (error instanceof CheckoutError &&
-      (error.message === "invalid_request" || error.message === "invalid_amount" || error.message === "request_too_large")) return 400;
+      (error.message === "invalid_request" || error.message === "invalid_amount" ||
+       error.message === "invalid_attempt_id" || error.message === "request_too_large")) return 400;
   if (error instanceof CheckoutError) return 409;
   return 503;
 }
@@ -198,7 +199,7 @@ export function createHostedHandler(options: {
   checkout?(principal: Principal, context: CheckoutContext): CheckoutApi;
   wakes?(principal: Principal): WakeApi;
   webhook?(payload: Uint8Array, signature: string, stripeAccount: string | null): Promise<void>;
-  authorizeNetWebhook?(payload: Uint8Array, signature: string, eventId: string, siteId: string): Promise<void>;
+  authorizeNetWebhook?(payload: Uint8Array, signature: string, eventId: string, siteId: string): Promise<{ readonly ignored?: boolean } | void>;
   authorizeNetPayPage?(siteId: string, sessionId: string): Promise<AuthorizeNetPayPage>;
 }) {
   const respond = (body: unknown, status = 200) => Response.json(body, { status, headers: { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } });
@@ -228,8 +229,8 @@ export function createHostedHandler(options: {
       const eventId = request.headers.get("x-anet-notification-id");
       if (!signature || !eventId) return respond({ error: "missing_signature" }, 400);
       try {
-        await options.authorizeNetWebhook(new Uint8Array(await request.arrayBuffer()), signature, eventId, authorizeNetSite);
-        return respond({ received: true });
+        const result = await options.authorizeNetWebhook(new Uint8Array(await request.arrayBuffer()), signature, eventId, authorizeNetSite);
+        return respond(result?.ignored ? { received: true, ignored: true } : { received: true });
       } catch (error) {
         if (error instanceof AuthorizeNetWebhookError || error instanceof WebhookError ||
             (error instanceof Error && (error.message === "site_mismatch" || error.message === "invalid_invoice_reference"))) {

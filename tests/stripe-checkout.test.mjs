@@ -272,10 +272,10 @@ test("each size shows under its own name, and one of an item carries no quantity
   assert.doesNotMatch(calls[0], /Original(\+|%20)catalog/);
 });
 
-test("shipping-only priced carts work and 100 merchandise plus shipping rejects before contact", async () => {
-  let calls = 0;
-  const httpClient = Stripe.createFetchHttpClient(async () => {
-    calls++;
+test("shipping-only priced carts include the zero-dollar item and 100 merchandise plus shipping rejects before contact", async () => {
+  const bodies = [];
+  const httpClient = Stripe.createFetchHttpClient(async (url, init) => {
+    bodies.push(String(init.body ?? ""));
     return new Response(JSON.stringify({
       object: "checkout.session", id: "cs_shipping", url: "https://checkout.stripe.com/c/pay/cs_shipping",
       status: "open", payment_status: "unpaid", amount_total: 500, currency: "usd",
@@ -297,12 +297,91 @@ test("shipping-only priced carts work and 100 merchandise plus shipping rejects 
     finalTotal: { currency: "USD", minor: total }, lines,
   });
   await provider.createSession({ ...base, pricing: pricing([{ catalogItemId: "sku", quantity: 1, unitPrice: { currency: "USD", minor: "0" }, lineSubtotal: { currency: "USD", minor: "0" }, discount: { currency: "USD", minor: "0" }, netAmount: { currency: "USD", minor: "0" } }]) });
-  assert.equal(calls, 1);
+  assert.equal(bodies.length, 1);
+  const shippingOnly = new URLSearchParams(bodies[0]);
+  assert.deepEqual([0, 1].map(i => [shippingOnly.get(`line_items[${i}][price_data][product_data][name]`), shippingOnly.get(`line_items[${i}][price_data][unit_amount]`)]),
+    [["Free", "0"], ["Shipping", "500"]]);
+  assert.equal(shippingOnly.has("line_items[2][quantity]"), false);
   const many = Array.from({ length: 100 }, (_, i) => ({ catalogItemId: `sku-${i}`, quantity: 1, name: "Item", unitPrice: { currency: "USD", minor: "1" } }));
-  const manyPricing = pricing(many.map(line => ({ catalogItemId: line.catalogItemId, quantity: 1, unitPrice: line.unitPrice, lineSubtotal: { currency: "USD", minor: "1" }, discount: { currency: "USD", minor: "0" }, netAmount: { currency: "USD", minor: "1" } })), "500");
-  manyPricing.finalTotal = { currency: "USD", minor: "600" };
-  await assert.rejects(provider.createSession({ ...base, attemptId: "too-many", lines: many, total: { currency: "USD", minor: "600" }, pricing: manyPricing }), /stripe_line_item_limit/);
-  assert.equal(calls, 1);
+  const manyPricing = pricing(many.map((line, i) => ({
+    catalogItemId: line.catalogItemId, quantity: 1, unitPrice: line.unitPrice,
+    lineSubtotal: { currency: "USD", minor: "1" },
+    discount: { currency: "USD", minor: i === 0 ? "1" : "0" },
+    netAmount: { currency: "USD", minor: i === 0 ? "0" : "1" },
+  })), "500");
+  manyPricing.merchandiseSubtotal = { currency: "USD", minor: "100" };
+  manyPricing.couponDiscount = { currency: "USD", minor: "1" };
+  manyPricing.netMerchandise = { currency: "USD", minor: "99" };
+  manyPricing.finalTotal = { currency: "USD", minor: "599" };
+  await assert.rejects(provider.createSession({ ...base, attemptId: "too-many", lines: many, total: { currency: "USD", minor: "599" }, pricing: manyPricing }), /stripe_line_item_limit/);
+  assert.equal(bodies.length, 1);
+});
+
+test("fully discounted merchandise items appear at unit_amount 0 alongside paid items and shipping while v2 retries stay unchanged", async () => {
+  const bodies = [];
+  const httpClient = Stripe.createFetchHttpClient(async (url, init) => {
+    bodies.push(String(init.body ?? ""));
+    return new Response(JSON.stringify({
+      object: "checkout.session", id: "cs_promo", url: "https://checkout.stripe.com/c/pay/cs_promo",
+      status: "open", payment_status: "unpaid", amount_total: 2500, currency: "usd",
+      created: 1800000000, expires_at: 1800001860, livemode: false, payment_intent: null,
+      metadata: { dinkus_attempt: "promo", dinkus_binding: "bind", dinkus_site: "site" }, payment_method_types: ["card"],
+    }), { headers: { "content-type": "application/json" } });
+  });
+  const provider = createStripeCheckout({ apiKey: "sk_test_promo", mode: "test", httpClient });
+  const usd = minor => ({ currency: "USD", minor });
+  const input = {
+    attemptId: "promo", bindingRef: "bind", siteId: "site", stripeAccountId: "acct", expiresAtSeconds: 1800001860,
+    successUrl: "https://store.example/return", cancelUrl: "https://store.example/cancel", idempotencyKey: "dinkus-checkout:promo",
+    lines: [
+      { catalogItemId: "shirt", quantity: 1, name: "Shirt", unitPrice: usd("2000") },
+      { catalogItemId: "stickers", quantity: 2, name: "Sticker Pack", unitPrice: usd("500"), options: "Finish: Matte" },
+    ],
+    total: usd("2500"),
+    pricing: {
+      schema: "dinkuskit.commerce.checkout-pricing/v1",
+      merchandiseSubtotal: usd("3000"), couponDiscount: usd("1000"), netMerchandise: usd("2000"),
+      shipping: { configurationId: "ship", revision: 1, mode: "flat", charge: usd("500") },
+      finalTotal: usd("2500"),
+      lines: [
+        { catalogItemId: "shirt", quantity: 1, unitPrice: usd("2000"), lineSubtotal: usd("2000"), discount: usd("0"), netAmount: usd("2000") },
+        { catalogItemId: "stickers", quantity: 2, unitPrice: usd("500"), lineSubtotal: usd("1000"), discount: usd("1000"), netAmount: usd("0") },
+      ],
+    },
+  };
+  await provider.createSession(input);
+  const v3 = new URLSearchParams(bodies[0]);
+  assert.deepEqual([0, 1, 2].map(i => [v3.get(`line_items[${i}][price_data][product_data][name]`), v3.get(`line_items[${i}][price_data][unit_amount]`), v3.get(`line_items[${i}][quantity]`)]),
+    [["Shirt", "2000", "1"], ["Sticker Pack × 2", "0", "1"], ["Shipping", "500", "1"]]);
+  assert.equal(v3.get("line_items[1][price_data][product_data][description]"), "Finish: Matte");
+  assert.equal(v3.has("line_items[3][quantity]"), false);
+
+  // Free shipping and zero tax remain omitted even when a $0 merchandise line is included.
+  const freeShip = structuredClone(input);
+  freeShip.total = usd("2000");
+  freeShip.pricing.shipping = { configurationId: "ship", revision: 1, mode: "free", charge: usd("0") };
+  freeShip.pricing.tax = usd("0");
+  freeShip.pricing.lines[0].tax = usd("0");
+  freeShip.pricing.lines[1].tax = usd("0");
+  freeShip.pricing.finalTotal = usd("2000");
+  await provider.createSession(freeShip);
+  const noExtra = new URLSearchParams(bodies[1]);
+  assert.deepEqual([0, 1].map(i => [noExtra.get(`line_items[${i}][price_data][product_data][name]`), noExtra.get(`line_items[${i}][price_data][unit_amount]`)]),
+    [["Shirt", "2000"], ["Sticker Pack × 2", "0"]]);
+  assert.equal(noExtra.has("line_items[2][quantity]"), false);
+
+  // Pre-upgrade v2 retries keep omitting the $0 merchandise line so Stripe's idempotency parameters match.
+  const v2ChargeLines = [
+    { quantity: 1, amountMinor: "2000", name: "Shirt" },
+    { quantity: 1, amountMinor: "500", name: "Shipping", description: "Flat shipping" },
+  ];
+  await provider.createSession({ ...input, chargeLines: v2ChargeLines, mappingVersion: "stripe-whole-line-v2" });
+  const v2 = new URLSearchParams(bodies[2]);
+  assert.deepEqual([0, 1].map(i => [v2.get(`line_items[${i}][price_data][product_data][name]`), v2.get(`line_items[${i}][price_data][unit_amount]`)]),
+    [["Shirt", "2000"], ["Shipping", "500"]]);
+  assert.equal(v2.has("line_items[2][quantity]"), false);
+  await assert.rejects(provider.createSession({ ...input, chargeLines: v2ChargeLines }), /invalid_pricing_mapping/);
+  assert.equal(bodies.length, 3);
 });
 
 test("stored 1799-second remaining expiry is replayed on the official Stripe wire and never omitted or increased", async (t) => {
