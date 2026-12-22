@@ -15,6 +15,16 @@ stable (`dinkus-payments`, `r_3brsc2on3bu673rn`) and beta (`dinkus-payments-beta
 | `dinkus-payments-beta` | POST | `/_emdash/api/plugins/r_sffx6l4z6mpqliki/admin` | Keep protected | `public: false`, `plugins:manage` |
 | `dinkus-payments-beta` | GET | `/_emdash/api/plugins/r_sffx6l4z6mpqliki/store-proof` | Exact public exception for ownership proof | `public: true`, redacted short-lived receipt |
 
+Both packages also have five private POST routes for the store's own server code:
+`settlement/start`, `settlement/verify`, `settlement/webhook`,
+`settlement/reverse` and `settlement/ack` (`public: false`, `plugins:manage`).
+EmDash turns away anonymous callers, other roles and narrower API tokens. The
+first line of each route then refuses every signed-in person as well, an
+Administrator or their API token included, so only an in-process call gets
+through. Never list them as public: Stripe calls the store's own
+`/webhooks/payments/stripe` page, which passes the raw bytes on
+([Direct Stripe](direct-stripe.md)).
+
 `src/registry/manifest.ts` exports `registryRouteManifest` (for stable
 `r_3brsc2on3bu673rn`) and `betaRegistryRouteManifest` (for beta
 `r_sffx6l4z6mpqliki`), derived from the same route object as `src/plugin.ts`.
@@ -25,7 +35,7 @@ route may bypass it for website ownership verification. Keep the admin route and
 callbacks `/_emdash/admin/plugins/r_3brsc2on3bu673rn/status` and
 `/_emdash/admin/plugins/r_sffx6l4z6mpqliki/status` protected. Never add a
 plugin-wide or `/_emdash/api/plugins/*` bypass. Checkout does not change this
-boundary; there is no Registry shopper or webhook route in this slice.
+boundary; there is no public Registry shopper or webhook route.
 
 The publisher DID in `emdash-plugin.jsonc` (`did:plc:ekk4pjmkh3k3ql2kfoex3qt4`)
 and slugs `dinkus-payments` (stable) and `dinkus-payments-beta` (beta) derive the

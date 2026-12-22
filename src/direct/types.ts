@@ -81,9 +81,24 @@ export interface DirectAttemptRecord extends SettlementIdentity, LeasedRecord {
   id: string;
   /** Unique per attempt. Authorize.net payments are found again by it. */
   invoiceRef: string;
+  /** Hash of the whole payment request, so a repeat with other lines or prices is refused. */
+  fingerprint: string;
+  /** The exact provider request. A repeat sends these bytes again, never a rebuilt request. */
+  request: string;
+  /** Unix seconds after which nothing can be paid through `request`. */
+  requestExpiresAt: number;
+  /** ISO 8601 time `request` was first sent, saved before sending it. */
+  sentAt: string | null;
+  /** The provider's payment page, once known. Times are Unix seconds, as Commerce takes them. */
+  sessionId: string | null;
+  sessionUrl: string | null;
+  sessionCreatedAt: number | null;
+  sessionExpiresAt: number | null;
   /** The provider's payment ID, once known. */
   paymentId: string | null;
   status: DirectAttemptStatus;
+  /** Why the attempt is unclear, was not created, or needs review. */
+  reason: string | null;
 }
 
 export interface SettlementLedgerRecord extends FinancialEventEvidence, LeasedRecord {

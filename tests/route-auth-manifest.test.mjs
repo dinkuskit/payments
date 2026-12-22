@@ -22,12 +22,17 @@ import {
 } from "../src/registry/manifest.ts";
 import { hostedHttpRoutes, hostedPublicRouteManifest } from "../src/hosted/manifest.ts";
 
+const SETTLEMENT = ["start", "verify", "webhook", "reverse", "ack"].map(name => `settlement/${name}`);
+
 test("Registry manifest is derived from explicit private route declarations", () => {
   assert.doesNotThrow(() => assertExplicitRegistryRouteAuth(plugin.routes));
   assert.deepEqual(registryRouteManifest.publicRoutes, [`/_emdash/api/plugins/${registryInstallationIdentity.installedPluginId}/store-proof`]);
   assert.deepEqual(registryRouteManifest.routes, [
     { name: "admin", path: `/_emdash/api/plugins/${registryInstallationIdentity.installedPluginId}/admin`, public: false, permission: "plugins:manage", methods: ["POST"] },
     { name: "store-proof", path: `/_emdash/api/plugins/${registryInstallationIdentity.installedPluginId}/store-proof`, public: true, methods: ["GET"] },
+    ...SETTLEMENT.map(name => ({
+      name, path: `/_emdash/api/plugins/${registryInstallationIdentity.installedPluginId}/${name}`, public: false, permission: "plugins:manage", methods: ["POST"],
+    })),
   ]);
   assert.equal(registryRouteManifest.installedPluginId, registryInstallationIdentity.installedPluginId);
 
@@ -35,6 +40,9 @@ test("Registry manifest is derived from explicit private route declarations", ()
   assert.deepEqual(betaRegistryRouteManifest.routes, [
     { name: "admin", path: `/_emdash/api/plugins/${betaRegistryInstallationIdentity.installedPluginId}/admin`, public: false, permission: "plugins:manage", methods: ["POST"] },
     { name: "store-proof", path: `/_emdash/api/plugins/${betaRegistryInstallationIdentity.installedPluginId}/store-proof`, public: true, methods: ["GET"] },
+    ...SETTLEMENT.map(name => ({
+      name, path: `/_emdash/api/plugins/${betaRegistryInstallationIdentity.installedPluginId}/${name}`, public: false, permission: "plugins:manage", methods: ["POST"],
+    })),
   ]);
   assert.equal(betaRegistryRouteManifest.installedPluginId, betaRegistryInstallationIdentity.installedPluginId);
 });

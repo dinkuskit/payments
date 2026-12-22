@@ -21,8 +21,19 @@ const ledgerFixtureCode = {
   },
 };
 
+/** What Astro's build puts behind these names for a store that uses EmDash's own sign-in. */
+const astroModules: Record<string, string> = {
+  "astro:middleware": "export const defineMiddleware = handler => handler;",
+  "virtual:emdash/auth": "export const authenticate = undefined;",
+};
+const astroBuild = {
+  name: "astro-build-modules",
+  resolveId: (id: string) => Object.hasOwn(astroModules, id) ? `\0${id}` : null,
+  load: (id: string) => id.startsWith("\0") ? astroModules[id.slice(1)] ?? null : null,
+};
+
 const project = (name: string, include: string, dir?: string) => ({
-  plugins: [ledgerFixtureCode, emdashPluginTest({ dir })],
+  plugins: [astroBuild, ledgerFixtureCode, emdashPluginTest({ dir })],
   test: { name, include: [include], maxWorkers: 1, minWorkers: 1, testTimeout: 30_000 },
 });
 
@@ -31,7 +42,8 @@ export default defineConfig({
     projects: [
       project("registry", "tests/registry-runtime.test.ts"),
       project("upgrade", "tests/upgrade-runtime.test.ts"),
-      // No shipped route uses src/direct yet, so a test-only plugin runs it in the sandbox.
+      project("direct-stripe", "tests/direct-stripe-runtime.test.ts"),
+      // A test-only plugin that reaches ledger steps no shipped route exposes on its own.
       project("direct-ledger", "tests/direct-ledger-runtime.test.ts", LEDGER_FIXTURE),
     ],
   },

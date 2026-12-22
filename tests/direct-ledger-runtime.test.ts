@@ -49,7 +49,10 @@ const identity = {
 const event = (changes: Partial<LedgerFacts> = {}): LedgerFacts =>
   ({ ...identity, operationType: "capture", providerOpId: "pi_demo_001", observedAt: NOW, ...changes });
 const attempt = (changes: Partial<NewAttempt> = {}): NewAttempt =>
-  ({ ...identity, id: "attempt-1", invoiceRef: "invoice-1", dueAt: NOW, ...changes });
+  ({
+    ...identity, id: "attempt-1", invoiceRef: "invoice-1", fingerprint: "synthetic-fingerprint", request: "mode=payment",
+    requestExpiresAt: 1_800_001_845, dueAt: NOW, ...changes,
+  });
 const reversal = (changes: Partial<NewReversalOperation> = {}): NewReversalOperation =>
   ({ ...identity, id: "command-1", operationType: "full_refund", paymentId: "pi_demo_001", refundRef: "refund-1", dueAt: NOW, ...changes });
 const EVENT_ID = "stripe:acct_demo_001:test:capture:pi_demo_001";

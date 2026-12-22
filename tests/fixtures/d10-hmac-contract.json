@@ -1,0 +1,51 @@
+{
+  "version": "d10-v1",
+  "settingName": "host_proof_key",
+  "settingShape": {
+    "activeKid": "v1",
+    "keys": {
+      "v1": "<64-char lowercase hex 32-byte key>"
+    }
+  },
+  "proofShape": {
+    "kid": "v1",
+    "signature": "<64-char lowercase hex HMAC-SHA256>"
+  },
+  "hkdf": {
+    "hash": "SHA-256",
+    "salt": "dinkuskit/host-proof",
+    "info": "v1",
+    "lengthBits": 256
+  },
+  "operationTypes": [
+    "authorization",
+    "capture",
+    "partial_refund",
+    "full_refund",
+    "void",
+    "dispute_opened",
+    "dispute_won",
+    "dispute_lost"
+  ],
+  "purpose": "dinkuskit.financial_event.v1",
+  "testVector": {
+    "syntheticRootFillByteHex": "42",
+    "syntheticRootLengthBytes": 32,
+    "derivedKeyHex": "a32ec8a77da49a86ff859c87e03caeed85972b74ee04fdd2fd816a7388f63b3e",
+    "fields": {
+      "amountMinor": 2500,
+      "currency": "USD",
+      "lockVersion": 1,
+      "merchantAccountId": "acct_demo_001",
+      "mode": "test",
+      "operationType": "capture",
+      "orderId": "ord_demo_1001",
+      "provider": "stripe",
+      "providerOpId": "pi_demo_001",
+      "storeId": "store_demo_001"
+    },
+    "canonicalJson": "{\"amountMinor\":2500,\"currency\":\"USD\",\"lockVersion\":1,\"merchantAccountId\":\"acct_demo_001\",\"mode\":\"test\",\"operationType\":\"capture\",\"orderId\":\"ord_demo_1001\",\"provider\":\"stripe\",\"providerOpId\":\"pi_demo_001\",\"storeId\":\"store_demo_001\"}",
+    "signingInput": "dinkuskit.financial_event.v1\n{\"amountMinor\":2500,\"currency\":\"USD\",\"lockVersion\":1,\"merchantAccountId\":\"acct_demo_001\",\"mode\":\"test\",\"operationType\":\"capture\",\"orderId\":\"ord_demo_1001\",\"provider\":\"stripe\",\"providerOpId\":\"pi_demo_001\",\"storeId\":\"store_demo_001\"}",
+    "signatureHex": "4c7b9324ee6755d9a950a0e8160b4a521a85150f7ae4cbc66b8874b785135690"
+  }
+}

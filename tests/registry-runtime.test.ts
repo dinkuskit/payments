@@ -9,8 +9,11 @@ import { CONNECT, CONTROL, JWKS, PASSES, SITE, STATUS, STORE_KEY, body, control,
 // pass for the connected-to line (connect-shows-siblings-133). These tests queue no
 // answer for that last one, so the line is left off and nothing else changes.
 const STATUS_READ = [PASSES, STATUS, PASSES];
+// The page first reads whether the store has its own Stripe key; Connect then takes at most
+// ten calls. EmDash 1.5 to 1.7.1 allow 30.
+const CONNECT_CALLS = 11;
 
-test("compiled setup retains its verified link and diagnostics within ten bridge calls", async () => {
+test("compiled setup retains its verified link and diagnostics within its bridge calls", async () => {
   const f = await fixture({ installedId: "r_3brsc2on3bu673rn" }); const { host } = f;
   const calls: string[] = [];
   try {
@@ -21,7 +24,7 @@ test("compiled setup retains its verified link and diagnostics within ten bridge
       vi.spyOn(PluginBridge.prototype, name).mockImplementation(async function(...args: unknown[]) {
         if (!name.startsWith("kv") || args[0] === CONTROL) {
           calls.push(name);
-          if (calls.length > 10) throw new Error("synthetic_subrequest_limit");
+          if (calls.length > CONNECT_CALLS) throw new Error("synthetic_subrequest_limit");
         }
         return (original as (...args: unknown[]) => Promise<unknown>).apply(this, args);
       } as never);
@@ -34,15 +37,15 @@ test("compiled setup retains its verified link and diagnostics within ten bridge
     assert.match(page, /Continue setup at Stripe/);
     assert.ok(page.includes(link));
     assert.doesNotMatch(page, /status_recheck_control|No processor setup was attempted/);
-    assert.deepEqual(calls, ["kvGetVersioned", "settingsGetVersioned", "httpFetch", "kvGetVersioned", "httpFetch", "kvGetVersioned", "httpFetch", "httpFetch", "kvGetVersioned", "kvGetVersioned"]);
+    assert.deepEqual(calls, ["settingsGetVersioned", "kvGetVersioned", "settingsGetVersioned", "httpFetch", "kvGetVersioned", "httpFetch", "kvGetVersioned", "httpFetch", "httpFetch", "kvGetVersioned", "kvGetVersioned"]);
     assert.equal(host.http.requests().filter(r => r.url === JWKS).length, 1);
     assert.equal(host.http.requests().filter(r => r.url.endsWith("/v1/connect")).length, 1);
     assert.deepEqual(await snapshot(host), saved);
     calls.length = 0; host.http.clear();
     await f.prepareDiagnostics("connecting", { state: "connecting", mode: "test", processorAccountPresent: false, evidence: "unobserved" });
     assert.match(JSON.stringify(await f.action("check")), /Your DinkusKit authorization is connected/);
-    // Check: control read twice, the store-key pass, status, this admin's session, diagnostics, control recheck.
-    assert.deepEqual(calls, ["kvGetVersioned", "kvGetVersioned", "httpFetch", "httpFetch", "settingsGetVersioned", "httpFetch", "kvGetVersioned"]);
+    // Check: the store's own Stripe key, control read twice, the store-key pass, status, this admin's session, diagnostics, control recheck.
+    assert.deepEqual(calls, ["settingsGetVersioned", "kvGetVersioned", "kvGetVersioned", "httpFetch", "httpFetch", "settingsGetVersioned", "httpFetch", "kvGetVersioned"]);
     const detail = host.http.requests().find(r => r.url.endsWith("/v1/connect/diagnostics"))!;
     assert.equal(JSON.parse(atob(detail.headers.authorization!.split(".")[1]!.replaceAll("-", "+").replaceAll("_", "/"))).scope, "payments:admin");
     assert.equal(host.http.requests().some(r => r.method !== "GET" && r.url !== PASSES), false);
@@ -113,12 +116,12 @@ test("compiled installed instance preserves encrypted session identity through r
   } finally { await host.dispose(); }
 });
 
-test("compiled Continue saves authorization and reads status within ten bridge calls", async () => {
+test("compiled Continue saves authorization and reads status within its bridge calls", async () => {
   const f = await fixture({ installedId: "r_3brsc2on3bu673rn" }); const { host } = f;
   const calls: string[] = [];
   const count = (name: string) => {
     calls.push(name);
-    if (calls.length > 10) throw new Error("synthetic_subrequest_limit");
+    if (calls.length > CONNECT_CALLS) throw new Error("synthetic_subrequest_limit");
   };
   try {
     await f.prepareStart("budgeted-renewal"); await f.action("connect"); await f.pollDue();
@@ -135,16 +138,16 @@ test("compiled Continue saves authorization and reads status within ten bridge c
     const page = JSON.stringify(await f.action("continue"));
     assert.match(page, /Connected: Stripe test mode\. Test card payments work at checkout/);
     assert.doesNotMatch(page, /status_read_session|check failed|"action_id":"setup_processor"/);
-    assert.deepEqual(calls, ["kvGetVersioned", "kvCompareAndSet", "kvGetVersioned", "settingsGetVersioned", "httpFetch", "httpFetch", "httpFetch", "kvGetVersioned", "settingsCompareAndSet", "kvCompareAndSet"]);
+    assert.deepEqual(calls, ["settingsGetVersioned", "kvGetVersioned", "kvCompareAndSet", "kvGetVersioned", "settingsGetVersioned", "httpFetch", "httpFetch", "httpFetch", "kvGetVersioned", "settingsCompareAndSet", "kvCompareAndSet"]);
     assert.deepEqual(host.http.requests().filter(r => r.url === STATUS || r.url === JWKS).map(r => r.url), [JWKS, STATUS]);
     assert.equal(host.http.requests().some(r => r.url.endsWith("/v1/connect") || r.url.endsWith("/diagnostics")), false);
     const saved = await snapshot(host);
     assert.equal(saved.control.phase, "complete");
     calls.length = 0; host.http.clear(); await f.prepareStatus();
     assert.match(JSON.stringify(await f.action("check")), /Connected: Stripe test mode\. Test card payments work at checkout/);
-    // Check: control read twice, the store key, its pass, status, then the remembered status.
+    // Check: the store's own Stripe key, control read twice, the store key, its pass, status, then the remembered status.
     // The last call asks for the connected-to line's pass (none is queued here).
-    assert.deepEqual(calls, ["kvGetVersioned", "kvGetVersioned", "settingsGet", "httpFetch", "httpFetch", "kvSet", "httpFetch"]);
+    assert.deepEqual(calls, ["settingsGetVersioned", "kvGetVersioned", "kvGetVersioned", "settingsGet", "httpFetch", "httpFetch", "kvSet", "httpFetch"]);
     assert.deepEqual(host.http.requests().map(r => r.url), STATUS_READ);
     assert.deepEqual(await snapshot(host), saved);
   } finally { vi.restoreAllMocks(); await host.dispose(); }
@@ -253,7 +256,7 @@ test("loads the built registry plugin and validates its private status page", as
   try {
     assert.equal(host.manifest.id, "dinkus-payments");
     assert.deepEqual(host.manifest.capabilities, ["network:request"]);
-    assert.deepEqual(host.manifest.allowedHosts, ["dinkuskit.com", "payments.dinkuskit.com"]);
+    assert.deepEqual(host.manifest.allowedHosts, ["dinkuskit.com", "payments.dinkuskit.com", "api.stripe.com"]);
     assert.equal(host.manifest.admin.pages[0].path, "/status");
 
     const page = await host.admin.loadPage("/status");
@@ -456,7 +459,7 @@ test("real host allowed-host denial blocks status before synthetic transport and
     // Runtime-host entries share the parsed manifest arrays. Narrow this test
     // host's policy and restart its production runner; the built code and
     // repository manifest stay unchanged. DinkusKit.com remains permitted, status does not.
-    assert.deepEqual(host.manifest.allowedHosts, ["dinkuskit.com", "payments.dinkuskit.com"]);
+    assert.deepEqual(host.manifest.allowedHosts, ["dinkuskit.com", "payments.dinkuskit.com", "api.stripe.com"]);
     host.manifest.allowedHosts!.splice(1, 1);
     await host.restart();
     host.http.clear();
@@ -635,7 +638,7 @@ test("compiled provider identity is explicit, bounded and preserves stored state
     assert.doesNotMatch(page, /Check provider identity|check_provider_identity/);
     assert.equal(host.http.requests().filter(r=>r.url.endsWith("/provider-identity")).length,1);
     assert.ok(host.http.requests().every(r=>r.method==="GET"));
-    assert.deepEqual(calls,["kvGetVersioned","settingsGetVersioned","httpFetch","kvGetVersioned","httpFetch","kvGetVersioned"]);
+    assert.deepEqual(calls,["settingsGetVersioned","kvGetVersioned","settingsGetVersioned","httpFetch","kvGetVersioned","httpFetch","kvGetVersioned"]);
     assert.deepEqual(await snapshot(host),saved);
   } finally { vi.restoreAllMocks(); await host.dispose(); }
 });
@@ -725,7 +728,7 @@ test("compiled page load after DinkusKit's Approve finishes sign-in immediately 
   } finally { await host.dispose(); }
 });
 
-test("compiled Continue pressed inside the poll interval waits it out within ten bridge calls", async () => {
+test("compiled Continue pressed inside the poll interval waits it out within its bridge calls", async () => {
   const f = await fixture(); const { host } = f;
   const calls: string[] = [];
   try {
@@ -739,14 +742,14 @@ test("compiled Continue pressed inside the poll interval waits it out within ten
       vi.spyOn(PluginBridge.prototype, name).mockImplementation(async function(...args: unknown[]) {
         if (!name.startsWith("kv") || !String(args[0]).startsWith("settings:")) {
           calls.push(name);
-          if (calls.length > 10) throw new Error("synthetic_subrequest_limit");
+          if (calls.length > CONNECT_CALLS) throw new Error("synthetic_subrequest_limit");
         }
         return (original as (...args: unknown[]) => Promise<unknown>).apply(this, args);
       } as never);
     }
     const page = JSON.stringify(await f.action("continue"));
     assert.match(page, /Connected: Stripe test mode\. Test card payments work at checkout/);
-    assert.equal(calls.length, 10);
+    assert.equal(calls.length, CONNECT_CALLS);
     assert.equal(host.http.requests().filter(r => r.url.endsWith("/token")).length, 2);
   } finally { vi.restoreAllMocks(); await host.dispose(); }
 });
@@ -811,7 +814,7 @@ test("a store set up with released 0.3.0 asks for Connect again, then reads stat
     host.http.clear();
     const page = await f.page();
     assert.match(JSON.stringify(page), /"label":"Connect again","action_id":"connect"/);
-    assert.doesNotMatch(JSON.stringify(page), /Paste|Sign in again/);
+    assert.doesNotMatch(JSON.stringify(page), /Paste (?!one key)|Sign in again/);
     assert.deepEqual(host.http.requests(), [], "the old pasted key is never sent anywhere");
     // Connect again: DinkusKit.com hands over this plugin's own key, and status reads with it.
     const fresh = `dk_store_${"F".repeat(43)}`;
@@ -880,7 +883,7 @@ test("compiled business-country form sends the owner's choice with Set up Stripe
   } finally { await host.dispose(); }
 });
 
-test("compiled Finish setup joins the store without a second Approve and goes straight on to Stripe within ten bridge calls", async () => {
+test("compiled Finish setup joins the store without a second Approve and goes straight on to Stripe within its bridge calls", async () => {
   const f = await fixture(); const { host } = f;
   const LOOKUP = `${CONNECT}/lookup`;
   const calls: string[] = [];
@@ -905,13 +908,13 @@ test("compiled Finish setup joins the store without a second Approve and goes st
       vi.spyOn(PluginBridge.prototype, name).mockImplementation(async function(...args: unknown[]) {
         if (!name.startsWith("kv") || !String(args[0]).startsWith("settings:")) {
           calls.push(name);
-          if (calls.length > 10) throw new Error("synthetic_subrequest_limit");
+          if (calls.length > CONNECT_CALLS) throw new Error("synthetic_subrequest_limit");
         }
         return (original as (...args: unknown[]) => Promise<unknown>).apply(this, args);
       } as never);
     }
     const page = JSON.stringify(await f.action("finish_setup"));
-    assert.ok(calls.length <= 10, `bridge calls: ${calls.length}`);
+    assert.ok(calls.length <= CONNECT_CALLS, `bridge calls: ${calls.length}`);
     // connect-payments-straight-to-stripe-132: the business country and Set up Stripe, here.
     assert.match(page, /Business country/);
     assert.match(page, /"label":"Set up Stripe","action_id":"setup_processor"/);

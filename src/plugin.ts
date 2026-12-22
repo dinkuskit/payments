@@ -1,5 +1,7 @@
 import type { SandboxedPlugin } from "emdash/plugin";
 import { businessCountry } from "./business-country.js";
+import { settlementRoutes } from "./direct/routes.js";
+import { directScreen, withKeyForm, type Notice } from "./direct/screen.js";
 import { createRegistryConnection, type RegistryConfig, safeResponse } from "./registry/connection.js";
 import { renderSetupScreen } from "./registry/setup.js";
 
@@ -40,9 +42,23 @@ export function createPaymentsPlugin(config: PaymentsPluginConfig = DEFAULT_CONF
       methods: ["POST"],
       handler: async (routeCtx, ctx) => {
         if (!routeCtx.user) return renderSetupScreen({ state: "failed", message: "connection_unavailable" });
-        const connection = buildConnection(ctx, config);
         const input = routeCtx.input && typeof routeCtx.input === "object" ? routeCtx.input as Record<string, unknown> : {};
         const user = routeCtx.user;
+        // A store with its own Stripe key never asks DinkusKit.com anything from this page.
+        let notice: Notice | undefined;
+        try {
+          const direct = await directScreen(ctx, input);
+          if (direct.screen) return direct.screen;
+          notice = direct.notice;
+          if (direct.handled) input.type = "page_load";
+        } catch {
+          return { blocks: [
+            { type: "header", text: "Payment setup" },
+            { type: "banner", variant: "error", title: "Payment settings couldn't be read", description: "Reload this page to see what is saved before trying again." },
+          ] };
+        }
+        const connection = buildConnection(ctx, config);
+        const show = (...args: Parameters<typeof renderSetupScreen>) => withKeyForm(renderSetupScreen(...args), notice);
         const type = input.type;
         const actionId = input.action_id;
         try {
@@ -51,23 +67,23 @@ export function createPaymentsPlugin(config: PaymentsPluginConfig = DEFAULT_CONF
             const values = input.values && typeof input.values === "object" ? input.values as Record<string, unknown> : {};
             // Refresh the current state for an invalid form, without starting Stripe setup.
             if (!businessCountry(values.businessCountry)) {
-              return renderSetupScreen(await connection.status(user), { invalidCountry: true });
+              return show(await connection.status(user), { invalidCountry: true });
             }
-            return renderSetupScreen(await connection.setupProcessor(user, values.businessCountry));
+            return show(await connection.setupProcessor(user, values.businessCountry));
           }
           if (type === "block_action" && typeof actionId === "string") {
-            if (actionId === "check_provider_identity") return renderSetupScreen(await connection.providerIdentity(routeCtx.user));
-            if (actionId === "setup_processor") return renderSetupScreen(await connection.setupProcessor(routeCtx.user));
-            if (actionId === "connect") return renderSetupScreen(await connection.start(routeCtx.user));
+            if (actionId === "check_provider_identity") return show(await connection.providerIdentity(routeCtx.user));
+            if (actionId === "setup_processor") return show(await connection.setupProcessor(routeCtx.user));
+            if (actionId === "connect") return show(await connection.start(routeCtx.user));
             // Approve once (store-connect-approve-once-125): join the store DinkusKit.com already knows.
-            if (actionId === "finish_setup") return renderSetupScreen(await connection.finishSetup(routeCtx.user));
-            if (actionId === "continue" || actionId === "check") return renderSetupScreen(authorizedOr(await connection.exchange(user)));
+            if (actionId === "finish_setup") return show(await connection.finishSetup(routeCtx.user));
+            if (actionId === "continue" || actionId === "check") return show(authorizedOr(await connection.exchange(user)));
           }
           // DinkusKit's Approve sends the owner back to this page, so a pending
           // sign-in is checked on load; anything else is the usual status read.
-          return renderSetupScreen(authorizedOr(await connection.exchange(user, { wait: false })));
+          return show(authorizedOr(await connection.exchange(user, { wait: false })));
         } catch {
-          return renderSetupScreen({ state: "failed", message: "connection_unavailable" });
+          return show({ state: "failed", message: "connection_unavailable" });
         }
       },
     },
@@ -87,6 +103,7 @@ export function createPaymentsPlugin(config: PaymentsPluginConfig = DEFAULT_CONF
         }
       },
     },
+    ...settlementRoutes,
   },
   };
 }

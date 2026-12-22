@@ -7,7 +7,8 @@
   ],
   "allowedHosts": [
     "dinkuskit.com",
-    "payments.dinkuskit.com"
+    "payments.dinkuskit.com",
+    "api.stripe.com"
   ],
   "storage": {
     "attempts": { "indexes": ["dueAt", "paymentId"], "uniqueIndexes": ["invoiceRef"] },
@@ -33,6 +34,11 @@
       "host_proof_key": {
         "label": "Store proof key",
         "description": "Encrypted key that lets Payments and Commerce trust each other's payment records. Managed by your store; don't change it here.",
+        "type": "secret"
+      },
+      "provider_keys": {
+        "label": "Payment provider keys",
+        "description": "Encrypted Stripe key and webhook signing secret. Set them on the Payment settings page; don't change them here.",
         "type": "secret"
       }
     }
