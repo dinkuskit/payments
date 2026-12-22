@@ -24,6 +24,8 @@ export type LedgerCall =
   | { op: "progress"; held: ReversalOperationRecord; progress: ReversalProgress; now: number; leaseMs: number }
   | { op: "finish"; held: ReversalOperationRecord; progress: ReversalProgress; now: number }
   | { op: "sign"; id: string }
+  | { op: "put"; rows: string; id: string; value: unknown }
+  | { op: "find"; rows: string; where: Record<string, string> }
   | { op: "staleRevisionWrite"; id: string };
 
 async function run(call: LedgerCall, ctx: PluginContext): Promise<unknown> {
@@ -41,6 +43,8 @@ async function run(call: LedgerCall, ctx: PluginContext): Promise<unknown> {
     case "ack": return acknowledgeLedgerEvent(ledger, call.held, call.now);
     case "progress": return saveProgress(operations, call.held, call.progress, call);
     case "finish": return rescheduleDue(operations, call.held, null, call.now, call.progress);
+    case "put": return ctx.storage[call.rows].put(call.id, call.value);
+    case "find": return (await ctx.storage[call.rows].query({ where: call.where })).items.map(item => item.id);
     case "sign": {
       const row = await ledger.get(call.id);
       const ring = parseHostProofKeyRing(await ctx.settings.get<string>(HOST_PROOF_KEY_SETTING) ?? "");
