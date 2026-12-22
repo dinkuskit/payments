@@ -19,6 +19,7 @@
   ],
   "exclude": [
     "src/plugin.ts",
+    "src/direct",
     "src/registry"
   ]
 }

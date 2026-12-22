@@ -46,16 +46,28 @@ export function body(request: ReturnType<Host["http"]["requests"]>[number]) {
   return JSON.parse(new TextDecoder().decode(request.body));
 }
 
-export async function fixture(options: { installedId?: string; storeKey?: string | null } = {}) {
-  const bindings = env as unknown as { EMDASH_PLUGIN_MANIFEST: string };
-  const originalManifest = bindings.EMDASH_PLUGIN_MANIFEST;
-  let host: Host;
+type Boot = { manifest?: Record<string, unknown>; code?: string };
+/** Start EmDash on this worker's D1 with the built plugin, or with the parts given here. */
+async function boot({ manifest, code }: Boot) {
+  const bindings = env as unknown as { EMDASH_PLUGIN_MANIFEST: string; EMDASH_PLUGIN_CODE: string };
+  const { EMDASH_PLUGIN_MANIFEST, EMDASH_PLUGIN_CODE } = bindings;
   try {
-    if (options.installedId) {
-      bindings.EMDASH_PLUGIN_MANIFEST = JSON.stringify({ ...JSON.parse(originalManifest), id: options.installedId });
-    }
-    host = await createPluginRuntimeTestHost({ site: { url: SITE } });
-  } finally { bindings.EMDASH_PLUGIN_MANIFEST = originalManifest; }
+    bindings.EMDASH_PLUGIN_MANIFEST = JSON.stringify({ ...JSON.parse(EMDASH_PLUGIN_MANIFEST), ...manifest });
+    bindings.EMDASH_PLUGIN_CODE = code ?? EMDASH_PLUGIN_CODE;
+    return await createPluginRuntimeTestHost({ site: { url: SITE } });
+  } finally { Object.assign(bindings, { EMDASH_PLUGIN_MANIFEST, EMDASH_PLUGIN_CODE }); }
+}
+
+export async function fixture(options: { installedId?: string; storeKey?: string | null; manifest?: Boot["manifest"] } = {}) {
+  const installed = options.installedId ? { id: options.installedId } : {};
+  let host: Host = await boot({ manifest: { ...options.manifest, ...installed } });
+  // Replace the running plugin and keep the database. The helpers below then use
+  // the new host. Dispose the old one last: disposing any host empties D1.
+  const upgrade = async (next: Boot = {}) => {
+    host = await boot({ ...next, manifest: { ...next.manifest, ...installed } });
+    await host.restart(); // EmDash shares one sandbox runner per process; this drops the old host's.
+    return host;
+  };
   // DinkusKit.com hands the plugin its own store key at the end of Connect.
   let issuedKey: { store_key?: string } = options.storeKey === null ? {} : { store_key: options.storeKey ?? STORE_KEY };
   // From the next exchange on, DinkusKit.com hands over this key (null: none).
@@ -144,7 +156,7 @@ export async function fixture(options: { installedId?: string; storeKey?: string
     await host.http.respond(JWKS, Response.json({ keys: [jwk] }));
     await host.http.respond("https://payments.dinkuskit.com/v1/connect/provider-identity", Response.json(payload, { status }));
   }
-  return { issueKey, preparePass, prepareSession, prepareIdentity, host, admin, action, page, receipt, prepareStart, pollDue, prepareExchange, prepareStatus, prepareProcessorStatus, prepareDiagnostics, prepareStatusResponse, prepareSetupDiagnostics, prepareSetupStatusResponse };
+  return { upgrade, issueKey, preparePass, prepareSession, prepareIdentity, host, admin, action, page, receipt, prepareStart, pollDue, prepareExchange, prepareStatus, prepareProcessorStatus, prepareDiagnostics, prepareStatusResponse, prepareSetupDiagnostics, prepareSetupStatusResponse };
 }
 
 export async function snapshot(host: Host) {
