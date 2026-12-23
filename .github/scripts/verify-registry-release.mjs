@@ -1,11 +1,14 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import { gunzipSync } from "node:zlib";
 
 const DEFAULT_REGISTRY_URL = "https://emdash-registry.pages.dev";
 const RELEASE_COLLECTION = "com.emdashcms.experimental.package.release";
 const BASE32_ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
-const MULTIHASH_CHECKSUM_PATTERN = /^b[a-z2-7]{50,}$/;
+const MAX_COMPRESSED_BUNDLE_BYTES = 5 * 1024 * 1024;
+const MAX_UNCOMPRESSED_BUNDLE_BYTES = 10 * 1024 * 1024;
+const ARCHIVE_BYTE_DRIFT_REASONS = new Set(["package checksum differs", "package blob size differs"]);
 
 export function computePackageChecksum(bytes) {
   const digest = createHash("sha256").update(bytes).digest();
@@ -40,17 +43,8 @@ export function recordMatches(value, expected) {
   if (!artifact || typeof artifact !== "object") {
     reasons.push("artifacts.package is missing");
   } else {
-    if (expected.alreadyPublished) {
-      if (typeof artifact.checksum !== "string" || !MULTIHASH_CHECKSUM_PATTERN.test(artifact.checksum)) {
-        reasons.push("package checksum is invalid");
-      }
-      if (!Number.isInteger(artifact.blob?.size) || artifact.blob.size <= 0) {
-        reasons.push("package blob size is invalid");
-      }
-    } else {
-      if (artifact.checksum !== expected.checksum) reasons.push("package checksum differs");
-      if (artifact.blob?.size !== expected.size) reasons.push("package blob size differs");
-    }
+    if (artifact.checksum !== expected.checksum) reasons.push("package checksum differs");
+    if (artifact.blob?.size !== expected.size) reasons.push("package blob size differs");
     if (artifact.blob?.mimeType !== "application/gzip") reasons.push("package blob is not gzip");
   }
   if (expected.media) {
@@ -115,6 +109,227 @@ export async function fetchReleaseRecord(pds, publisherDid, slug, version, fetch
   const expectedUri = `at://${publisherDid}/${RELEASE_COLLECTION}/${slug}:${version}`;
   if (record?.uri !== expectedUri) throw new Error("getRecord returned an unexpected record URI");
   return record;
+}
+
+export async function fetchReleaseBlob(pds, publisherDid, cid, fetchImpl = fetch) {
+  const url = new URL(`${pds.replace(/\/$/, "")}/xrpc/com.atproto.sync.getBlob`);
+  url.searchParams.set("did", publisherDid);
+  url.searchParams.set("cid", cid);
+  const response = await fetchImpl(url);
+  if (!response.ok) throw new Error(`getBlob failed with HTTP ${response.status}`);
+  const bytes = Buffer.from(await response.arrayBuffer());
+  if (bytes.byteLength === 0 || bytes.byteLength > MAX_COMPRESSED_BUNDLE_BYTES) {
+    throw new Error(`getBlob returned invalid bundle size: ${bytes.byteLength}`);
+  }
+  return bytes;
+}
+
+function readTarString(block, start, length) {
+  const slice = block.subarray(start, start + length);
+  const nul = slice.indexOf(0);
+  return slice.subarray(0, nul === -1 ? length : nul).toString("utf8");
+}
+
+function readTarOctal(block, start, length) {
+  const raw = readTarString(block, start, length).trim();
+  if (!raw) return 0;
+  if (!/^[0-7]+$/.test(raw)) {
+    throw new Error(`Invalid tar octal field: ${JSON.stringify(raw)}`);
+  }
+  return Number.parseInt(raw, 8);
+}
+
+function parsePaxHeaders(payload) {
+  const headers = {};
+  let offset = 0;
+  while (offset < payload.length) {
+    const space = payload.indexOf(0x20, offset);
+    if (space === -1) throw new Error("Malformed PAX extended header");
+    const recordLength = Number.parseInt(payload.subarray(offset, space).toString("ascii"), 10);
+    if (!Number.isInteger(recordLength) || recordLength <= 0 || offset + recordLength > payload.length) {
+      throw new Error("Invalid PAX extended header length");
+    }
+    const line = payload.subarray(space + 1, offset + recordLength).toString("utf8").replace(/\n$/, "");
+    const eq = line.indexOf("=");
+    if (eq !== -1) {
+      headers[line.slice(0, eq)] = line.slice(eq + 1);
+    }
+    offset += recordLength;
+  }
+  return headers;
+}
+
+export function extractTarManifest(gzipBytes) {
+  const tar = gunzipSync(gzipBytes, { maxOutputLength: MAX_UNCOMPRESSED_BUNDLE_BYTES });
+  const entries = [];
+  const seenNames = new Set();
+  let pendingPax = null;
+  let offset = 0;
+
+  while (offset + 512 <= tar.length) {
+    const header = tar.subarray(offset, offset + 512);
+    if (header.every((byte) => byte === 0)) {
+      break;
+    }
+
+    const expectedChecksum = readTarOctal(header, 148, 8);
+    let actualChecksum = 0;
+    for (let i = 0; i < 512; i += 1) {
+      actualChecksum += i >= 148 && i < 156 ? 0x20 : header[i];
+    }
+    if (actualChecksum !== expectedChecksum) {
+      throw new Error(`Invalid tar header checksum at offset ${offset}`);
+    }
+
+    const rawType = header[156] === 0 ? "0" : String.fromCharCode(header[156]);
+    const headerSize = readTarOctal(header, 124, 12);
+    const entrySize = pendingPax?.size !== undefined ? Number.parseInt(pendingPax.size, 10) : headerSize;
+    if (!Number.isInteger(entrySize) || entrySize < 0) {
+      throw new Error(`Invalid tar entry size at offset ${offset}`);
+    }
+    const dataStart = offset + 512;
+    const dataEnd = dataStart + entrySize;
+    if (dataEnd > tar.length) {
+      throw new Error(`Truncated tar entry at offset ${offset}`);
+    }
+
+    const payload = tar.subarray(dataStart, dataEnd);
+    const paddedSize = Math.ceil(entrySize / 512) * 512;
+    offset = dataStart + paddedSize;
+
+    if (rawType === "x") {
+      pendingPax = parsePaxHeaders(payload);
+      continue;
+    }
+    if (rawType === "g") {
+      continue;
+    }
+
+    const namePart = readTarString(header, 0, 100);
+    const prefixPart = readTarString(header, 345, 155);
+    const name = pendingPax?.path ?? (prefixPart ? `${prefixPart}/${namePart}` : namePart);
+    pendingPax = null;
+
+    if (!name) {
+      throw new Error("Tar archive contains an unnamed entry");
+    }
+    if (seenNames.has(name)) {
+      throw new Error(`Tar archive contains duplicate entry "${name}"`);
+    }
+    seenNames.add(name);
+
+    const type = rawType === "0" ? "file" : rawType === "5" ? "directory" : rawType;
+    const sha256 = createHash("sha256").update(payload).digest("hex");
+    entries.push({ name, type, size: entrySize, sha256 });
+  }
+
+  if (entries.length === 0) {
+    throw new Error("Tar archive contains no entries");
+  }
+  entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return entries;
+}
+
+export function archivesHaveIdenticalContents(publishedGzipBytes, expectedGzipBytes) {
+  let publishedEntries;
+  let expectedEntries;
+  try {
+    publishedEntries = extractTarManifest(publishedGzipBytes);
+    expectedEntries = extractTarManifest(expectedGzipBytes);
+  } catch (error) {
+    return {
+      ok: false,
+      reasons: [`failed to compare archive contents: ${error instanceof Error ? error.message : String(error)}`],
+    };
+  }
+
+  const reasons = [];
+  const publishedByName = new Map(publishedEntries.map((entry) => [entry.name, entry]));
+  const expectedByName = new Map(expectedEntries.map((entry) => [entry.name, entry]));
+
+  for (const [name, expectedEntry] of expectedByName) {
+    const actualEntry = publishedByName.get(name);
+    if (!actualEntry) {
+      reasons.push(`published archive is missing ${name}`);
+      continue;
+    }
+    if (actualEntry.type !== expectedEntry.type) {
+      reasons.push(`published archive entry ${name} type differs (${actualEntry.type} vs ${expectedEntry.type})`);
+    }
+    if (actualEntry.size !== expectedEntry.size) {
+      reasons.push(`published archive entry ${name} size differs (${actualEntry.size} vs ${expectedEntry.size})`);
+    }
+    if (actualEntry.sha256 !== expectedEntry.sha256) {
+      reasons.push(`published archive entry ${name} content differs`);
+    }
+  }
+  for (const name of publishedByName.keys()) {
+    if (!expectedByName.has(name)) {
+      reasons.push(`published archive has unexpected entry ${name}`);
+    }
+  }
+
+  return { ok: reasons.length === 0, entryCount: expectedEntries.length, reasons };
+}
+
+export async function verifyPublishedRecordAgainstBundle({
+  pds,
+  publisherDid,
+  record,
+  expected,
+  bundleBytes,
+  alreadyPublished = false,
+  fetchImpl = fetch,
+}) {
+  const strictResult = recordMatches(record.value, expected);
+  if (strictResult.ok) {
+    return { ok: true, mode: "exact", checksum: expected.checksum, reasons: [] };
+  }
+  if (!alreadyPublished) {
+    return { ok: false, mode: "exact", reasons: strictResult.reasons };
+  }
+
+  const nonDriftReasons = strictResult.reasons.filter((reason) => !ARCHIVE_BYTE_DRIFT_REASONS.has(reason));
+  if (nonDriftReasons.length > 0) {
+    return { ok: false, mode: "already_published", reasons: strictResult.reasons };
+  }
+
+  const artifact = record.value.artifacts?.package;
+  const cid = artifact?.blob?.ref?.$link;
+  if (typeof cid !== "string" || !cid) {
+    return { ok: false, mode: "already_published", reasons: ["published package blob CID is missing"] };
+  }
+
+  let publishedBytes;
+  try {
+    publishedBytes = await fetchReleaseBlob(pds, publisherDid, cid, fetchImpl);
+  } catch (error) {
+    return {
+      ok: false,
+      mode: "already_published",
+      reasons: [`failed to fetch published package blob: ${error instanceof Error ? error.message : String(error)}`],
+    };
+  }
+
+  if (computePackageChecksum(publishedBytes) !== artifact.checksum) {
+    return { ok: false, mode: "already_published", reasons: ["fetched published blob checksum does not match PDS record"] };
+  }
+  if (publishedBytes.byteLength !== artifact.blob.size) {
+    return { ok: false, mode: "already_published", reasons: ["fetched published blob size does not match PDS record"] };
+  }
+
+  const contentCheck = archivesHaveIdenticalContents(publishedBytes, bundleBytes);
+  if (!contentCheck.ok) {
+    return { ok: false, mode: "already_published", reasons: contentCheck.reasons };
+  }
+
+  return {
+    ok: true,
+    mode: "already_published_content_verified",
+    checksum: artifact.checksum,
+    entryCount: contentCheck.entryCount,
+    reasons: [],
+  };
 }
 
 export function parseArgs(argv, env = process.env) {
@@ -260,7 +475,6 @@ async function verifyPdsRelease({
     version,
     checksum: computePackageChecksum(bytes),
     size: bytes.byteLength,
-    alreadyPublished,
     ...(mediaManifest ? { media: await expectedListingMedia(mediaManifest) } : {}),
   };
   const pds = await resolvePdsEndpoint(publisherDid, fetchImpl);
@@ -268,11 +482,22 @@ async function verifyPdsRelease({
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     const record = await fetchReleaseRecord(pds, publisherDid, slug, version, fetchImpl);
     if (record) {
-      const result = recordMatches(record.value, expected);
+      const result = await verifyPublishedRecordAgainstBundle({
+        pds,
+        publisherDid,
+        record,
+        expected,
+        bundleBytes: bytes,
+        alreadyPublished,
+        fetchImpl,
+      });
       if (result.ok) {
-        const verifiedChecksum = alreadyPublished ? record.value.artifacts.package.checksum : expected.checksum;
+        const suffix =
+          result.mode === "exact"
+            ? ""
+            : ` mode=${result.mode} verified_entries=${result.entryCount}`;
         console.log(
-          `registry_release_verified=${slug}@${version} uri=${record.uri} cid=${record.cid} checksum=${verifiedChecksum}${alreadyPublished ? " mode=already_published" : ""}`,
+          `registry_release_verified=${slug}@${version} uri=${record.uri} cid=${record.cid} checksum=${result.checksum}${suffix}`,
         );
         return;
       }

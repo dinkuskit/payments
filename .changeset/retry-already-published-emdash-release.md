@@ -2,4 +2,4 @@
 "@dinkuskit/payments": patch
 ---
 
-Allow EmDash Registry release verification retries to succeed when the version is already published and a fresh tarball pack has different archive timestamps, while continuing to verify the publisher PDS record, package slug, version, gzip multihash metadata, and listing media checksums.
+Preserve cryptographic package-content verification on EmDash Registry release retries: when a version is already published and a rebuilt tarball differs only in archive timestamps, fetch the published PDS blob, verify its PDS record checksum and size, and compare every unpacked archive entry bit-for-bit alongside listing media checksums.

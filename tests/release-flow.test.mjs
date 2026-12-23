@@ -19,11 +19,13 @@ import {
   runPkgPrNewPreview,
 } from "../.github/scripts/publish-pkg-pr-new.mjs";
 import {
+  archivesHaveIdenticalContents,
   computePackageChecksum,
   parseArgs as parseVerifyRegistryArgs,
   parseSelector,
   recordMatches,
   resolvePdsEndpoint,
+  verifyPublishedRecordAgainstBundle,
 } from "../.github/scripts/verify-registry-release.mjs";
 import {
   commitOnMain,
@@ -844,68 +846,181 @@ test("the Registry job verifies an already-listed version instead of skipping th
   assert.doesNotMatch(job, /^ {4}if:/m);
 });
 
-test("verify-registry-release allows archive mtime drift only when alreadyPublished is true while still checking record integrity and media", () => {
-  const expectedChecksum = computePackageChecksum(Buffer.from("fresh-pack-tarball"));
-  const publishedChecksum = computePackageChecksum(Buffer.from("earlier-published-tarball"));
+test("verify-registry-release verifies unpacked archive contents on already-published retries and rejects any payload drift", async () => {
+  const { gzipSync } = await import("node:zlib");
+  const buildTarGz = (entries, mtimeSeconds) => {
+    const blocks = [];
+    for (const { name, body } of entries) {
+      const content = Buffer.from(body, "utf8");
+      const header = Buffer.alloc(512, 0);
+      header.write(name, 0, Math.min(name.length, 100), "utf8");
+      header.write("0000644\0", 100, 8, "ascii");
+      header.write("0000000\0", 108, 8, "ascii");
+      header.write("0000000\0", 116, 8, "ascii");
+      header.write(`${content.length.toString(8).padStart(11, "0")}\0`, 124, 12, "ascii");
+      header.write(`${mtimeSeconds.toString(8).padStart(11, "0")}\0`, 136, 12, "ascii");
+      header.fill(0x20, 148, 156);
+      header.write("0", 156, 1, "ascii");
+      header.write("ustar\0", 257, 6, "ascii");
+      header.write("00", 263, 2, "ascii");
+      let sum = 0;
+      for (const byte of header) sum += byte;
+      header.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, 8, "ascii");
+      blocks.push(header, content);
+      const pad = (512 - (content.length % 512)) % 512;
+      if (pad > 0) blocks.push(Buffer.alloc(pad, 0));
+    }
+    blocks.push(Buffer.alloc(1024, 0));
+    return gzipSync(Buffer.concat(blocks));
+  };
+
+  const baseEntries = [
+    { name: "backend.js", body: "export default { ok: true };\n" },
+    { name: "manifest.json", body: '{"slug":"dinkus-payments-beta","version":"0.7.0-beta.1"}\n' },
+    { name: "README.md", body: "# Payments\n" },
+  ];
+  const earlierTarGz = buildTarGz(baseEntries, 1_798_046_000);
+  const freshTarGz = buildTarGz(baseEntries, 1_798_049_999);
+  const tamperedTarGz = buildTarGz(
+    [
+      { name: "backend.js", body: "export default { ok: false };\n" },
+      baseEntries[1],
+      baseEntries[2],
+    ],
+    1_798_046_000,
+  );
+  const extraFileTarGz = buildTarGz(
+    [...baseEntries, { name: "extra.js", body: "console.log(1);\n" }],
+    1_798_046_000,
+  );
+
+  assert.notEqual(computePackageChecksum(earlierTarGz), computePackageChecksum(freshTarGz));
+  assert.equal(archivesHaveIdenticalContents(earlierTarGz, freshTarGz).ok, true);
+  assert.equal(archivesHaveIdenticalContents(tamperedTarGz, freshTarGz).ok, false);
+  assert.equal(archivesHaveIdenticalContents(extraFileTarGz, freshTarGz).ok, false);
+
   const iconChecksum = computePackageChecksum(Buffer.from("icon-png-bytes"));
-  const record = {
-    $type: "com.emdashcms.experimental.package.release",
-    package: "dinkus-payments-beta",
-    version: "0.7.0-beta.1",
-    artifacts: {
-      package: {
-        checksum: publishedChecksum,
-        blob: { size: 42_000, mimeType: "application/gzip" },
-      },
-      icon: {
-        checksum: iconChecksum,
-        blob: { size: 14, mimeType: "image/png" },
-      },
-    },
-  };
-  const expected = {
-    slug: "dinkus-payments-beta",
-    version: "0.7.0-beta.1",
-    checksum: expectedChecksum,
-    size: 42_010,
-    media: {
-      icon: [{ checksum: iconChecksum, size: 14, contentType: "image/png" }],
-    },
-  };
-
-  // Fresh publish still enforces exact archive bytes.
-  const strictRes = recordMatches(record, expected);
-  assert.equal(strictRes.ok, false);
-  assert.deepEqual(strictRes.reasons, ["package checksum differs", "package blob size differs"]);
-
-  // Retry of an already-published version accepts archive byte drift when slug, version, gzip multihash, and media match.
-  const retryRes = recordMatches(record, { ...expected, alreadyPublished: true });
-  assert.deepEqual(retryRes, { ok: true, reasons: [] });
-
-  // Retry still rejects invalid checksum, non-positive size, wrong mimeType, wrong version, or media mismatch.
-  const badRes = recordMatches(
-    {
-      ...record,
-      version: "0.7.0-beta.2",
+  const makeRecord = (blobBytes, cid = "bafkreipublishedbundlecid") => ({
+    uri: "at://did:plc:ekk4pjmkh3k3ql2kfoex3qt4/com.emdashcms.experimental.package.release/dinkus-payments-beta:0.7.0-beta.1",
+    cid: "bafyreirecordcid",
+    value: {
+      $type: "com.emdashcms.experimental.package.release",
+      package: "dinkus-payments-beta",
+      version: "0.7.0-beta.1",
       artifacts: {
         package: {
-          checksum: "invalid",
-          blob: { size: 0, mimeType: "application/octet-stream" },
+          checksum: computePackageChecksum(blobBytes),
+          blob: {
+            ref: { $link: cid },
+            size: blobBytes.byteLength,
+            mimeType: "application/gzip",
+          },
         },
         icon: {
-          checksum: "wrong",
+          checksum: iconChecksum,
           blob: { size: 14, mimeType: "image/png" },
         },
       },
     },
-    { ...expected, alreadyPublished: true },
-  );
-  assert.equal(badRes.ok, false);
-  assert.ok(badRes.reasons.includes('version is "0.7.0-beta.2"'));
-  assert.ok(badRes.reasons.includes("package checksum is invalid"));
-  assert.ok(badRes.reasons.includes("package blob size is invalid"));
-  assert.ok(badRes.reasons.includes("package blob is not gzip"));
-  assert.ok(badRes.reasons.includes("icon[0] media differs"));
+  });
+  const expected = {
+    slug: "dinkus-payments-beta",
+    version: "0.7.0-beta.1",
+    checksum: computePackageChecksum(freshTarGz),
+    size: freshTarGz.byteLength,
+    media: {
+      icon: [{ checksum: iconChecksum, size: 14, contentType: "image/png" }],
+    },
+  };
+  const stubBlobFetch = (bytesByCid) => async (url) => {
+    const parsed = new URL(url);
+    assert.equal(parsed.pathname, "/xrpc/com.atproto.sync.getBlob");
+    const cid = parsed.searchParams.get("cid");
+    const blob = bytesByCid[cid];
+    if (!blob) return new Response("not found", { status: 404 });
+    return new Response(blob, { status: 200 });
+  };
+
+  // 1. Fresh publish (alreadyPublished=false) still rejects differing raw archive bytes.
+  const strictRes = await verifyPublishedRecordAgainstBundle({
+    pds: "https://pds.example",
+    publisherDid: "did:plc:ekk4pjmkh3k3ql2kfoex3qt4",
+    record: makeRecord(earlierTarGz),
+    expected,
+    bundleBytes: freshTarGz,
+    alreadyPublished: false,
+    fetchImpl: stubBlobFetch({ bafkreipublishedbundlecid: earlierTarGz }),
+  });
+  assert.equal(strictRes.ok, false);
+  assert.ok(strictRes.reasons.includes("package checksum differs"));
+
+  // 2. Retry (alreadyPublished=true) accepts timestamp-only drift after verifying fetched PDS blob + unpacked files.
+  const retryRes = await verifyPublishedRecordAgainstBundle({
+    pds: "https://pds.example",
+    publisherDid: "did:plc:ekk4pjmkh3k3ql2kfoex3qt4",
+    record: makeRecord(earlierTarGz),
+    expected,
+    bundleBytes: freshTarGz,
+    alreadyPublished: true,
+    fetchImpl: stubBlobFetch({ bafkreipublishedbundlecid: earlierTarGz }),
+  });
+  assert.equal(retryRes.ok, true);
+  assert.equal(retryRes.mode, "already_published_content_verified");
+  assert.equal(retryRes.entryCount, 3);
+
+  // 3. Retry REJECTS changed plugin payload even if slug, version, gzip metadata, and listing media match.
+  const tamperedRes = await verifyPublishedRecordAgainstBundle({
+    pds: "https://pds.example",
+    publisherDid: "did:plc:ekk4pjmkh3k3ql2kfoex3qt4",
+    record: makeRecord(tamperedTarGz, "bafkreitamperedcid"),
+    expected,
+    bundleBytes: freshTarGz,
+    alreadyPublished: true,
+    fetchImpl: stubBlobFetch({ bafkreitamperedcid: tamperedTarGz }),
+  });
+  assert.equal(tamperedRes.ok, false);
+  assert.ok(tamperedRes.reasons.includes("published archive entry backend.js content differs"));
+
+  // 4. Retry REJECTS extra/missing files inside the published archive.
+  const extraFileRes = await verifyPublishedRecordAgainstBundle({
+    pds: "https://pds.example",
+    publisherDid: "did:plc:ekk4pjmkh3k3ql2kfoex3qt4",
+    record: makeRecord(extraFileTarGz, "bafkreiextravid"),
+    expected,
+    bundleBytes: freshTarGz,
+    alreadyPublished: true,
+    fetchImpl: stubBlobFetch({ bafkreiextravid: extraFileTarGz }),
+  });
+  assert.equal(extraFileRes.ok, false);
+  assert.ok(extraFileRes.reasons.includes("published archive has unexpected entry extra.js"));
+
+  // 5. Retry REJECTS a PDS blob response whose bytes do not match the PDS record checksum.
+  const mismatchedBlobRes = await verifyPublishedRecordAgainstBundle({
+    pds: "https://pds.example",
+    publisherDid: "did:plc:ekk4pjmkh3k3ql2kfoex3qt4",
+    record: makeRecord(earlierTarGz, "bafkreimismatchedcid"),
+    expected,
+    bundleBytes: freshTarGz,
+    alreadyPublished: true,
+    fetchImpl: stubBlobFetch({ bafkreimismatchedcid: freshTarGz }),
+  });
+  assert.equal(mismatchedBlobRes.ok, false);
+  assert.ok(mismatchedBlobRes.reasons.includes("fetched published blob checksum does not match PDS record"));
+
+  // 6. Retry REJECTS listing media mismatch before even accepting the archive.
+  const badMediaRecord = makeRecord(earlierTarGz);
+  badMediaRecord.value.artifacts.icon.checksum = "wrong";
+  const badMediaRes = await verifyPublishedRecordAgainstBundle({
+    pds: "https://pds.example",
+    publisherDid: "did:plc:ekk4pjmkh3k3ql2kfoex3qt4",
+    record: badMediaRecord,
+    expected,
+    bundleBytes: freshTarGz,
+    alreadyPublished: true,
+    fetchImpl: stubBlobFetch({ bafkreipublishedbundlecid: earlierTarGz }),
+  });
+  assert.equal(badMediaRes.ok, false);
+  assert.ok(badMediaRes.reasons.includes("icon[0] media differs"));
 
   // parseArgs handles env and CLI flags cleanly.
   assert.equal(parseVerifyRegistryArgs([], {}).alreadyPublished, false);
