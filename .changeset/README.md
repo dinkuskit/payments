@@ -25,4 +25,4 @@ npx changeset
 npx changeset --empty
 ```
 
-See [RELEASING.md](../RELEASING.md) for the full release pipeline (changeset per PR -> beta publish -> demo-store E2E gate -> release PR -> merge = tag + GitHub Release + EmDash Registry publish).
+See [docs/RELEASING.md](../docs/RELEASING.md) for the full release pipeline (changeset per PR -> beta publish -> demo-store E2E gate -> release PR -> merge = tag + GitHub Release + EmDash Registry publish).

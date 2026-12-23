@@ -129,7 +129,7 @@ store. `action: add-fix` copies a merged fix onto that branch as the next beta,
 and `action: promote` turns a verified beta into a `ci: release vX.Y.Z` pull
 request to `main`. Human merge of the `ci: release` PR is the only stable
 publish path (`vX.Y.Z` tag on the release branch, GitHub Release, and delegated
-`dinkus-payments` Registry publish). See [RELEASING.md](RELEASING.md) for the
+`dinkus-payments` Registry publish). See [docs/RELEASING.md](docs/RELEASING.md) for the
 full release flow and required repository secrets/variables.
 
 ## Command-line client

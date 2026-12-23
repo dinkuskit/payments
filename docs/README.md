@@ -2,6 +2,10 @@
 
 - [Charter](CHARTER.md): ownership, provider topology, demo limits, and initial
   delivery boundary.
+- [Deployment](DEPLOY.md): non-secret Cloudflare Worker deployment settings and
+  Stripe webhook event destination setup.
+- [Releasing](RELEASING.md): beta and stable release flow, promotion gates, and
+  required secrets/variables.
 - [Feature map](../FEATURE_MAP.md): planned feature ownership and exclusions.
 - [Hosted connections](hosted-connections.md): the hosted service's API contract
   and tests. Plugins after v0.6.1 don't use it.
