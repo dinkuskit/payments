@@ -47,7 +47,7 @@ anything missing; read that report before running project scripts.
   including the Cloudflare account ID, custom domains/routes, auth
   issuer/audience/JWKS URL, return URLs, and `workers_dev`, `preview_urls`, or
   observability flags (for example in `wrangler.production.jsonc` or
-  `DEPLOY.md`). Secrets remain Cloudflare Worker secrets and must never be
+  `docs/DEPLOY.md`). Secrets remain Cloudflare Worker secrets and must never be
   committed.
 - The CLI-maintained `.grilltrack/ledger.json`, event log, and same-repository
   closed-track archives are public product-decision lineage. Keep them

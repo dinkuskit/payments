@@ -169,7 +169,7 @@ through Stripe's networked onboarding during hosted onboarding
 (`payments-existing-stripe-account-046`). Provider eligibility and live activation remain separate gates.
 
 The Worker is explicitly TEST-only and refuses a live API key. Non-secret
-production deployment settings are documented in `DEPLOY.md` and
+production deployment settings are documented in `docs/DEPLOY.md` and
 `wrangler.production.jsonc`; keys and webhook secrets remain host bindings,
 never repository content or Registry plugin input.
 
