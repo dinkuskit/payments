@@ -1,114 +1,30 @@
-# Agent Contract
+# AGENTS.md — DinkusKit Payments
 
-This public repository owns DinkusKit Payments, the open-source payment-provider
-plugin for EmDash commerce sites. Assume every committed byte is immediately
-public.
+Open-source payment-provider plugin (`@dinkuskit/payments`) for EmDash `1.7.1` (Node `24.22.0` per `.nvmrc`). Org guidelines, vision, and security live in [dinkuskit/.github](https://github.com/dinkuskit/.github) ([CONTRIBUTING](https://github.com/dinkuskit/.github/blob/main/CONTRIBUTING.md), [VISION](https://github.com/dinkuskit/.github/blob/main/VISION.md), [SECURITY](https://github.com/dinkuskit/.github/blob/main/SECURITY.md)); feature ownership lives in [FEATURE_MAP.md](FEATURE_MAP.md).
 
-## Direction and research
+## Boundary
 
-Read the organization [vision](https://github.com/dinkuskit/.github/blob/main/VISION.md)
-and [scope and planning](https://github.com/dinkuskit/.github/blob/main/ROADMAP.md)
-with this repository's charter and current decisions. They describe direction
-and the store baseline; they do not reopen local locks or establish implemented
-capabilities.
+- **Direct self-hosted only:** Stripe and Authorize.net using merchant-owned keys over plain `fetch` (`allowedHosts`: `api.stripe.com`, `api.authorize.net`, `apitest.authorize.net` only); **zero `dinkuskit.com`** calls in the plugin (hosted Connect is retired).
+- **Single active provider:** exactly one server-selected provider per store (`stripe` or `authorize_net`), USD integer minor units only; unknown providers and non-USD requests fail closed with zero silent fallback.
+- **Proof, webhooks & reconciler:** signs payment evidence on demand with D10 `host_proof_key` HMAC; verifies `settlement/webhook` against raw request bytes using a strict signature-header allowlist (`stripe-signature` / `x-anet-signature`, `x-anet-notification-id`); runs bounded `settlement/reconcile` ticks (30-call / 30s cap).
+- **Sandbox cap:** prebundled `plugin.mjs` (`backend.js`) must stay `<= 122,880 B` (`scripts/build-plugin.mjs`).
+- **Non-goals:** does **not** own catalog prices, carts, checkout orchestration, orders, stock, shipping, or marking orders paid (Commerce is authoritative).
 
-Use the installed `emdash-commerce` skill for material product or architecture
-questions and relevant grills. Its selective REA guidance distinguishes
-research, accepted design, active work and verified behavior. Reuse the owning
-issue or proposal for unresolved questions; research alone does not authorize
-implementation or expand an active release.
+## Verify before pushing
 
-## Running GrillTrack
+- `bin/verify-payments quick` (`npm run verify:quick`) — `npm test`, `npm run typecheck`, `npm run audit:repo`.
+- `bin/verify-payments full` (`npm run verify:full`) — `quick`, `npm run test:runtime`, `npm run build` (worker dry-run + `plugin:build` budget check), `npm run plugin:validate`, `node scripts/registry-build-identity.mjs`, `npm run test:plugin-runtime`.
+- `npm run changeset:check` — verifies `.changeset/*.md` against the base branch.
 
-Run `./scripts/agent-skills` first; it installs the pinned SaariusSkills
-skills into ignored `.cursor/skills/`. Use
-`./scripts/grilltrack --project . validate` or `show` for ledger reads.
-The bundle keeps its existing pin; `emdash-commerce` has a separate exact
-revision in that script, including its reference files. The CLI-only ledger
-rule remains in force. SmokySkills is enabled only after
-maintainer access and an immutable commit pin are supplied.
+## Hard traps
 
-In Claude Code cloud sessions `.claude/hooks/session-start.sh` checks Node
-against `.nvmrc`, runs `npm ci` and `./scripts/agent-skills`, then reports
-anything missing; read that report before running project scripts.
+- **Changeset required:** every PR needs `.changeset/*.md` (`patch` for fixes, `minor` for everything else on `0.x`; empty `---\n\n---\n` for docs/tests/CI-only PRs; checked by `.github/scripts/check-changeset.mjs`; see [docs/RELEASING.md](docs/RELEASING.md)).
+- **Workflow & repo contract (`npm run audit:repo`):** every GitHub Actions `uses:` must pin a 40-char commit SHA; keep `package.json` `dinkuskit` contract fields intact; no `.env*`, `.key`, `.pem`, `.sqlite`, or `.sql` files.
+- **Webhook & reconciler invariants:** never parse/mutate webhook bodies before signature verification; never mark an order paid from a webhook directly; keep `settlement/reconcile` bounded and idempotent on every-minute ticks.
+- **Reference article & secrets:** update [docs/website/reference/payments.md](docs/website/reference/payments.md) in the same PR for visible behavior changes (keep `{{version}}` and `{{release_date}}` placeholders). Keep API keys and webhook secrets in encrypted plugin settings / Cloudflare Worker secrets only (see [docs/DEPLOY.md](docs/DEPLOY.md)); every committed byte is public.
 
-## Source priority
-
-1. This file.
-2. [docs/CHARTER.md](docs/CHARTER.md).
-3. `.grilltrack/ledger.json`, maintained only through the GrillTrack CLI.
-4. Current source, tests, and committed proof.
-
-## Public-safe boundary
-
-- Never commit credentials, environment files, API keys, webhook secrets, tokens,
-  customer or tenant data, payment details, or private operating rationale.
-- Non-secret production deploy settings may live in this public repository,
-  including the Cloudflare account ID, custom domains/routes, auth
-  issuer/audience/JWKS URL, return URLs, and `workers_dev`, `preview_urls`, or
-  observability flags (for example in `wrangler.production.jsonc` or
-  `DEPLOY.md`). Secrets remain Cloudflare Worker secrets and must never be
-  committed.
-- The CLI-maintained `.grilltrack/ledger.json`, event log, and same-repository
-  closed-track archives are public product-decision lineage. Keep them
-  public-safe and do not import another repository's ledger or history.
-- This repository has an independent Git root. Prior private code may inform
-  behavior research, but reuse is source-by-source clean-room work with fresh
-  tests and provenance.
-
-## Product boundary
-
-- DinkusKit Commerce owns authoritative price, sellability, cart and checkout
-  orchestration, payment-attempt state, orders, receipts, and the provider port.
-- DinkusKit Payments owns server-side processor selection, processor adapters,
-  provider transport, webhook verification, and normalized provider results.
-- Exactly one payment provider is active per store. Selection is server-owned;
-  checkout requests cannot select a provider. Unknown providers fail closed,
-  and there is no automatic fallback between processors.
-- Stripe remains the reference provider, and `authorize_net` is the second
-  approved isolated adapter (decision recorded 2026-10-07). The rationale is
-  support for restricted-category merchants whose underwriters use the
-  Authorize.net gateway. Each store still selects exactly one provider;
-  selection is server-owned and unknown providers fail closed.
-- Demo amounts are USD only, represented as integer minor units plus an
-  explicit currency code. Non-USD requests fail before provider contact. There
-  is no currency conversion.
-- This repository does not own catalog pricing, carts, orders, stock,
-  fulfillment, shipping, storefront UI, or secret storage.
-
-## Reference article
-
-`docs/website/reference/payments.md` is the Payments article on dinkuskit.com/docs
-(GrillTrack decision `website-docs-from-plugin-releases-086` in
-dinkuskit/dinkuskit). Change it in the same PR as any behavior, screen, route
-or setup step it describes. Keep `version_scope: "Payments {{version}}"` and the
-`{{version}}` and `{{release_date}}` placeholders: a stable release fills
-them in and publishes the article, so main may describe changes that are not
-released yet. Guides that span plugins live in dinkuskit/dinkuskit
-`docs/updates/`; link that PR under **Docs impact**.
-
-Reviewers, ClawSweeper included, record every PR's docs as one of:
-
-- **Docs: up to date**: the PR updates the article to match, or the article
-  already describes the change correctly.
-- **Docs: missing**: the PR changes something the article describes, or should
-  describe, without updating it. Report it as a P3 finding naming the section;
-  it does not block the merge.
-- **Docs: not applicable**: nothing an owner or developer sees changes (tests,
-  CI, internal refactors).
-
-## Working rules
+## Gates & links
 
 - **Narrow WHAT / Unconstrained HOW:** Default NO to added UI, API, CLI, or config surface; run unconstrained `HOW` behind frozen contracts and read-only oracles ([docs/CHARTER.md](docs/CHARTER.md#narrow-what--unconstrained-how)).
-- Product decisions flow through GrillTrack before implementation.
-- Changes use focused branches and pull requests with tests and proof after the
-  initial public scaffold.
-- ClawSweeper is review evidence, not merge authority. Findings are adjudicated
-  before changes are routed.
-- Package publishing, deployment, live payment traffic, production mutation,
-  secrets or permissions changes, and merges require explicit human approval.
-- `api-oracle` ([saari-co/api-oracle](https://github.com/saari-co/api-oracle)) runs
-  delegated background audits, CI triage, and architecture checkpoints on API
-  credits. Prefer `oracle ask <lane>` for work a brief can carry, and read and
-  rate the briefs it announces. It gates nothing and does not replace
-  ClawSweeper review.
+- **Human gates:** never publish, deploy, send live payment traffic, mutate production, change secrets/permissions, or merge a PR without explicit owner approval; exact-head **CI + Spark-2 OpenClaw + native ClawSweeper** proof is required before merge.
+- **Refs:** [FEATURE_MAP.md](FEATURE_MAP.md), [docs/CHARTER.md](docs/CHARTER.md), [docs/DEPLOY.md](docs/DEPLOY.md), [docs/RELEASING.md](docs/RELEASING.md), and [dinkuskit/.github](https://github.com/dinkuskit/.github).
