@@ -25,5 +25,6 @@ Open-source payment-provider plugin (`@dinkuskit/payments`) for EmDash `1.7.1` (
 
 ## Gates & links
 
+- **Narrow WHAT / Unconstrained HOW:** Default NO to added UI, API, CLI, or config surface; run unconstrained `HOW` behind frozen contracts and read-only oracles ([docs/CHARTER.md](docs/CHARTER.md#narrow-what--unconstrained-how)).
 - **Human gates:** never publish, deploy, send live payment traffic, mutate production, change secrets/permissions, or merge a PR without explicit owner approval; exact-head **CI + Spark-2 OpenClaw + native ClawSweeper** proof is required before merge.
 - **Refs:** [FEATURE_MAP.md](FEATURE_MAP.md), [docs/CHARTER.md](docs/CHARTER.md), [docs/DEPLOY.md](docs/DEPLOY.md), [docs/RELEASING.md](docs/RELEASING.md), and [dinkuskit/.github](https://github.com/dinkuskit/.github).
