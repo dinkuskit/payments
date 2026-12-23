@@ -5,16 +5,22 @@ planned work, not a feature of this listing.
 
 ## Does a successful test mean I can take live payments?
 
-No. **Connected: Stripe test mode** describes a test connection. Real customer
-payments require a qualified live connection and completed merchant setup.
-Verify the hosted service's availability and the store's current readiness;
-the plugin's installation alone proves neither.
+No. **Stripe connected: test mode** and **Authorize.net connected: test mode** mean
+that only test cards work. To sell, disconnect and save a live key of an account the
+provider has fully approved.
 
 ## Can I connect Authorize.net here?
 
-On a store built for direct payments, you can paste your own Authorize.net keys
-on the Payment settings page. That path has not been run against a real
-Authorize.net account yet. Connect with DinkusKit sets up Stripe only.
+Yes. Paste your API Login ID, Transaction Key and Signature Key on the Payment
+settings page. This has not been run against a real Authorize.net account yet, so
+start with a sandbox account.
+
+## What happened to Connect with DinkusKit?
+
+Versions up to 0.6.1 connected Stripe through your DinkusKit account. The plugin now
+takes your own keys instead and contacts no DinkusKit server. If you used Connect,
+read
+[what to do before you update](https://dinkuskit.com/docs/reference/payments#if-you-used-dinkuskit-connect-before).
 
 ## Does Payments create my storefront or manage shipping?
 

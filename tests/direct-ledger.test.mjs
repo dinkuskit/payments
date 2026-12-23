@@ -23,18 +23,21 @@ const attempt = { ...identity, id: "attempt-1", invoiceRef: "invoice-1", fingerp
 const reversal = { ...identity, id: "command-1", attemptId: "attempt-1", operationType: "void", paymentId: "pi_demo_001", refundRef: "refund-1", dueAt: NOW };
 const claimOptions = { now: NOW, limit: 2, leaseMs: 45_000, leaseOwner: "worker" };
 
-test("the manifest declares the ledger storage and proof key, and adds only the two providers' API hosts", async () => {
+test("the manifest declares the ledger storage and proof key, and names no host but the two providers'", async () => {
   const read = async path => parse(await readFile(new URL(path, import.meta.url), "utf8"));
   const manifest = await read("../emdash-plugin.jsonc");
   assert.deepEqual(manifest.storage, {
-    attempts: { indexes: ["dueAt", "paymentId"], uniqueIndexes: ["invoiceRef"] },
+    attempts: { indexes: ["dueAt", "paymentId", "reason", "updatedAt"], uniqueIndexes: ["invoiceRef"] },
     ledger: { indexes: ["dueAt", "orderId"] },
     operations: { indexes: ["dueAt", "orderId"], uniqueIndexes: ["refundRef"] },
     cursors: { indexes: [] },
   });
   assert.equal(manifest.admin.settingsSchema.host_proof_key.type, "secret");
   assert.equal(manifest.admin.settingsSchema.provider_keys.type, "secret");
-  assert.deepEqual(manifest.allowedHosts, ["dinkuskit.com", "payments.dinkuskit.com", "api.stripe.com", "api.authorize.net", "apitest.authorize.net"]);
+  assert.deepEqual(manifest.allowedHosts, ["api.stripe.com", "api.authorize.net", "apitest.authorize.net"]);
+  assert.deepEqual(Object.keys(manifest.admin.settingsSchema), ["host_proof_key", "provider_keys"]);
+  // Owner rule: the plugin works with every DinkusKit host blocked.
+  assert.doesNotMatch(await readFile(new URL("../emdash-plugin.jsonc", import.meta.url), "utf8"), /dinkuskit\.com/i);
   // The runtime tests prove the fixture's storage, so it has to be the shipped one.
   const fixture = await read("fixtures/direct-ledger/emdash-plugin.jsonc");
   assert.deepEqual(fixture.storage, manifest.storage);

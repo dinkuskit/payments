@@ -379,7 +379,8 @@ test("a refund answered 54 waits an hour, reads the status again, and stops for 
   f.at.now += HOUR;
   f.anet.requests.length = 0;
   assert.equal((await f.service.reverse(refund())).outcome, "done");
-  assert.deepEqual(f.anet.calls(), ["getTransactionDetailsRequest", "createTransactionRequest"]);
+  // An hour is long enough for somebody to have refunded by hand, so that is looked for right before.
+  assert.deepEqual(f.anet.calls(), ["getTransactionDetailsRequest", "getUnsettledTransactionListRequest", "getSettledBatchListRequest", "getTransactionListRequest", "createTransactionRequest"]);
 
   const stuck = await settled();
   stuck.anet.before = refuse54;
@@ -903,7 +904,12 @@ test("statuses that say nothing never crowd out a payment, and a refund's notice
   f.anet.pay({ status: "chargeback" }); f.anet.pay({ status: "chargeback" }); f.anet.pay({ status: "underReview" });
   const payment = f.anet.pay();
   const answer = await f.service.verify(id);
-  assert.deepEqual([answer.outcome, answer.more, answer.events[0].evidence.providerOpId], ["paid", false, payment.transId]);
+  assert.deepEqual([answer.outcome, answer.events[0].evidence.providerOpId], ["paid", payment.transId]);
+  // The two disputed ones were taken as well, so each is recorded, in as many calls as that needs, and none is told twice.
+  let last = answer;
+  for (let calls = 0; last.more && calls < 6; calls += 1) last = await f.service.verify(id);
+  assert.deepEqual([last.outcome, last.reason, last.more, last.events[0].evidence.providerOpId], ["paid", null, false, payment.transId]);
+  assert.deepEqual(kinds(last).sort(), ["capture", "capture", "capture", "dispute_opened", "dispute_opened"]);
 
   const early = await store();
   await early.service.start(anetInput());

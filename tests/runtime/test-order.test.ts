@@ -3,8 +3,7 @@ import { env } from "cloudflare:workers";
 import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import Stripe from "stripe";
 import { afterEach, expect, test, vi } from "vitest";
-import { projectSetupScreen } from "../../src/registry/setup.js";
-import { decodeStatus } from "../../src/registry/status.js";
+import { decodeStatus } from "../helpers/released-status-reader.js";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -98,13 +97,9 @@ test("a paid TEST checkout shows in status, then counts once Commerce acknowledg
   const recorded = await stub.status(principal);
   expect(recorded.testOrder).toEqual({ provider: "stripe", total: { currency: "USD", minor: "1200" }, paidAt, state: "recorded" });
 
-  // The Registry setup page reads exactly what the service sends.
+  // Stores on v0.6.1 and older read exactly what the service sends.
   expect(decodeStatus(JSON.parse(JSON.stringify(recorded)))).toEqual(recorded);
-  const screen = projectSetupScreen({ availability: "available", status: recorded });
-  expect(screen.steps[1].status).toBe("complete");
-  // The service verified this Stripe TEST connection, so the page says so.
   expect(recorded.connectionEvidence).toMatchObject({ provider: "stripe", mode: "test", result: "verified" });
-  expect(screen.overall).toBe("Connected: Stripe test mode");
 });
 
 test("only the current connection's paid TEST checkouts count, and a saved one wins over a newer one", async () => {

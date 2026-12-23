@@ -20,7 +20,7 @@ export const OTHER_SIGNATURE_KEY = hexKey(0x66);
 export const ANET_WEBHOOK_URL = "https://shop.example/webhooks/payments/authorize-net";
 
 const HOSTS: Record<string, "test" | "live"> = { "https://apitest.authorize.net": "test", "https://api.authorize.net": "live" };
-/** The order Authorize.net's schema gives the fields used here. It refuses any other. */
+/** The order Authorize.net's schema gives the fields used here. It refuses every other order. */
 const ORDER = ["merchantAuthentication", "refId", "batchId", "includeStatistics", "firstSettlementDate", "lastSettlementDate", "transId", "status",
   "sorting", "paging", "transactionRequest", "hostedPaymentSettings"];
 const TRANSACTION_ORDER = ["transactionType", "amount", "payment", "refTransId", "order", "tax", "transactionSettings"];
@@ -106,6 +106,8 @@ export function fakeAnet(now: () => number = Date.now) {
       }
       return batchId;
     },
+    /** A refund can be taken back in the Merchant Interface until it settles. */
+    voidInInterface(transId: string) { anet.find(transId).status = "voided"; },
     refundInInterface: (transId: string, amount: number) =>
       anet.add({ type: "refundTransaction", status: "refundPendingSettlement", refTransId: transId, amount, invoice: undefined }),
     async fetch(input: string | URL | Request, init: RequestInit = {}): Promise<Response> {
@@ -137,6 +139,7 @@ export function fakeAnet(now: () => number = Date.now) {
     return account && account.transactionKey === key && account.mode === mode ? account : null;
   };
   const isTaken = (tx: Transaction) => !["declined", "voided", "expired"].includes(tx.status);
+  const isVoid = (tx: Transaction) => tx.status === "voided";
   const summary = (tx: Transaction): Item => ({
     transId: tx.transId, submitTimeUTC: utc(tx.submittedAt), transactionStatus: tx.status, ...(tx.invoice ? { invoiceNumber: tx.invoice } : {}),
     accountType: "Visa", accountNumber: tx.card, settleAmount: isTaken(tx) ? tx.amount / 100 : 0,
@@ -207,7 +210,7 @@ export function fakeAnet(now: () => number = Date.now) {
         const minor = Math.round(Number(amount) * 100);
         const { cardNumber, expirationDate } = (card as Item).creditCard as Item;
         if (original.status !== "settledSuccessfully" || `XXXX${String(cardNumber)}` !== original.card || expirationDate !== "XXXX") return refuse("54");
-        const before = anet.transactions.filter(tx => tx.refTransId === original.transId).reduce((sum, tx) => sum + tx.amount, 0);
+        const before = anet.transactions.filter(tx => tx.refTransId === original.transId && !isVoid(tx)).reduce((sum, tx) => sum + tx.amount, 0);
         if (before + minor > original.amount) return refuse("55");
         const refund = anet.add({ type: "refundTransaction", status: "refundPendingSettlement", refTransId: original.transId, amount: minor, invoice: String((order as Item).invoiceNumber) });
         return approve(refund.transId, original.transId);

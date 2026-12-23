@@ -4,11 +4,11 @@
   "current_focus": {
     "cadence": "sequential",
     "confirmed": true,
-    "confirmed_at": "2026-11-24T14:58:49+00:00",
-    "domain": "Discounts from the Coupons plugin",
-    "started_at": "2026-11-24T14:58:49+00:00",
+    "confirmed_at": "2026-12-22T23:26:42+00:00",
+    "domain": "Checkout return pages",
+    "started_at": "2026-12-22T23:25:17+00:00",
     "status": "confirmed",
-    "summary": "The owner settled the coupons rework one decision at a time on 24 Nov 2026 and said to build it."
+    "summary": "The owner approved the reopened choice on 22 Dec 2026: own provider keys are the default and only setup in the plugin, hosted Connect leaves it, and no *.dinkuskit.com host is allowed."
   },
   "decisions": [
     {
@@ -3144,7 +3144,7 @@
     {
       "baseline_ref": null,
       "candidate_refs": [],
-      "choice": "Yes. Payments works with or without Commerce. Two setup choices, in the same Payments plugin: (a) Connect, through the hosted payments.dinkuskit.com (Stripe Connect onboarding, store-account bindings, hosted checkout, verified webhooks); (b) the owner's own Stripe key (and Authorize.net keys), kept in the plugin's own secret settings, with the plugin talking straight to the provider and receiving the provider's signed webhook on its own public route, so no DinkusKit server is involved. On a Commerce store nothing changes: Commerce owns prices, checkout and the one order list, and payments.dinkuskit.com passes paid notices to Commerce because EmDash 1.2 Registry plugins cannot call each other; so choice (b) is offered only on sites without Commerce until a supported way for Commerce to hear 'paid' from a plugin exists. On a plain EmDash site Payments adds a Buy button that reads the price from the CMS on the server and keeps a small Sales list inside EmDash, with either choice; that Buy button and Sales list switch off when Commerce is connected. Payments may create the store's DinkusKit ID when Commerce is absent and Connect is used (dinkuskit store-connect-flow-081, store-connect-commerce-optional-085). Choice (b) adds provider hosts to the plugin's allowed hosts, which owners approve on upgrade; owners never paste a Stripe secret key into the hosted service. The charter line 'does not create a competing checkout or order model' is amended to allow that standalone Sales list only. Both choices are built together, after smokyclub.com is selling; checkout shape, cart, refunds display, snippet and docs are settled when the build is scoped.",
+      "choice": "Payments takes the store's own Stripe key or Authorize.net keys, with or without Commerce. That is the default and the only setup in the @dinkuskit/payments plugin. The plugin talks straight to the provider: its allowed hosts are api.stripe.com, api.authorize.net and apitest.authorize.net, and it needs no *.dinkuskit.com host. Hosted Connect (sign-in, status, store proof, Stripe onboarding) is removed from the plugin. On a Commerce store the store's own server code calls Payments' private settlement routes, runs settlement/reconcile every minute and passes signed evidence to Commerce, which keeps prices, checkout and the one order list; that is the supported way for Commerce to hear 'paid', so own keys are no longer limited to sites without Commerce. A store upgraded from v0.6.1 keeps its old encrypted registry_session row unread and unchanged, and its owner saves their own keys. The hosted service at payments.dinkuskit.com stays in this repository for stores that still use it; its future is a separate decision. Unchanged and not built: on an EmDash site without Commerce, a Buy button that reads the price from the CMS on the server and a small Sales list, both off whenever Commerce is connected.",
       "context_ref": "https://claude.ai/code/project/chan_01JLcLQeD34rfoMic23aaman?thread=cmsg_01JLcLQeD34rfoMic23aamanUS98RXsncP8L4LmH6fmPCH",
       "created_at": "2026-10-25T17:25:28+00:00",
       "deferred_reason": null,
@@ -3193,12 +3193,40 @@
           "review_source_identity": null,
           "to": "locked",
           "verification_ref": null
+        },
+        {
+          "at": "2026-12-22T23:25:17+00:00",
+          "choice": "Yes. Payments works with or without Commerce. Two setup choices, in the same Payments plugin: (a) Connect, through the hosted payments.dinkuskit.com (Stripe Connect onboarding, store-account bindings, hosted checkout, verified webhooks); (b) the owner's own Stripe key (and Authorize.net keys), kept in the plugin's own secret settings, with the plugin talking straight to the provider and receiving the provider's signed webhook on its own public route, so no DinkusKit server is involved. On a Commerce store nothing changes: Commerce owns prices, checkout and the one order list, and payments.dinkuskit.com passes paid notices to Commerce because EmDash 1.2 Registry plugins cannot call each other; so choice (b) is offered only on sites without Commerce until a supported way for Commerce to hear 'paid' from a plugin exists. On a plain EmDash site Payments adds a Buy button that reads the price from the CMS on the server and keeps a small Sales list inside EmDash, with either choice; that Buy button and Sales list switch off when Commerce is connected. Payments may create the store's DinkusKit ID when Commerce is absent and Connect is used (dinkuskit store-connect-flow-081, store-connect-commerce-optional-085). Choice (b) adds provider hosts to the plugin's allowed hosts, which owners approve on upgrade; owners never paste a Stripe secret key into the hosted service. The charter line 'does not create a competing checkout or order model' is amended to allow that standalone Sales list only. Both choices are built together, after smokyclub.com is selling; checkout shape, cart, refunds display, snippet and docs are settled when the build is scoped.",
+          "from": "locked",
+          "implementation_ref": null,
+          "note": "The owner approved reopening this on 22 Dec 2026: the store's own Stripe or Authorize.net keys become the default way to take payments, on Commerce stores as well, and hosted Connect leaves the plugin.",
+          "repair_required": false,
+          "review_classifications": [],
+          "review_ref": null,
+          "review_result": null,
+          "review_source_identity": null,
+          "to": "reopened",
+          "verification_ref": null
+        },
+        {
+          "at": "2026-12-22T23:25:18+00:00",
+          "choice": "Yes. Payments works with or without Commerce. Two setup choices, in the same Payments plugin: (a) Connect, through the hosted payments.dinkuskit.com (Stripe Connect onboarding, store-account bindings, hosted checkout, verified webhooks); (b) the owner's own Stripe key (and Authorize.net keys), kept in the plugin's own secret settings, with the plugin talking straight to the provider and receiving the provider's signed webhook on its own public route, so no DinkusKit server is involved. On a Commerce store nothing changes: Commerce owns prices, checkout and the one order list, and payments.dinkuskit.com passes paid notices to Commerce because EmDash 1.2 Registry plugins cannot call each other; so choice (b) is offered only on sites without Commerce until a supported way for Commerce to hear 'paid' from a plugin exists. On a plain EmDash site Payments adds a Buy button that reads the price from the CMS on the server and keeps a small Sales list inside EmDash, with either choice; that Buy button and Sales list switch off when Commerce is connected. Payments may create the store's DinkusKit ID when Commerce is absent and Connect is used (dinkuskit store-connect-flow-081, store-connect-commerce-optional-085). Choice (b) adds provider hosts to the plugin's allowed hosts, which owners approve on upgrade; owners never paste a Stripe secret key into the hosted service. The charter line 'does not create a competing checkout or order model' is amended to allow that standalone Sales list only. Both choices are built together, after smokyclub.com is selling; checkout shape, cart, refunds display, snippet and docs are settled when the build is scoped.",
+          "from": "reopened",
+          "implementation_ref": null,
+          "note": "user accepted the scoped decision",
+          "repair_required": false,
+          "review_classifications": [],
+          "review_ref": null,
+          "review_result": null,
+          "review_source_identity": null,
+          "to": "locked",
+          "verification_ref": null
         }
       ],
       "id": "payments-standalone-direction-042",
       "implementation_ref": null,
       "question": "Should DinkusKit Payments also work on an EmDash site without Commerce, and through which server?",
-      "rationale": "Ronald asked 16:52 UTC 25 Oct 2026 whether Payments should work without Commerce and agreed the direction at 17:24. At 18:13 he agreed to plan the own-key route (as ecommerceave/emdash-stripe-checkout v0.10.3 does) alongside Connect, so the open-source plugin offers both. The Stripe Connect platform-terms check stays deferred on his word.",
+      "rationale": "Owner-approved reopening, 22 Dec 2026. The October choice offered own keys only without Commerce because nothing could tell Commerce about a payment. Signed settlement evidence and private routes (pull requests 168, 169 and 170) now do. One setup that depends on no DinkusKit server leaves less to go wrong at checkout, and keeps the money path between the merchant and their provider.",
       "repair_required": false,
       "review_classifications": [],
       "review_history": [],
@@ -3207,7 +3235,7 @@
       "review_source_identity": null,
       "status": "locked",
       "superseded_by": null,
-      "updated_at": "2026-10-25T18:14:32+00:00",
+      "updated_at": "2026-12-22T23:25:18+00:00",
       "verification_ref": null
     },
     {
@@ -3914,7 +3942,7 @@
     }
   ],
   "last_activation": {
-    "at": "2026-11-23T17:45:26+00:00",
+    "at": "2026-12-22T23:25:17+00:00",
     "mechanism": "implicit"
   },
   "last_pause": null,
@@ -3933,5 +3961,5 @@
   "status": "active",
   "title": "Join Payments Registry consumer and merged CLI scaffold",
   "track_id": "gt-join-c940502e43043ae187f9f0bfc182a8e9",
-  "updated_at": "2026-11-24T14:58:49+00:00"
+  "updated_at": "2026-12-22T23:26:42+00:00"
 }

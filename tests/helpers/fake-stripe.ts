@@ -61,6 +61,13 @@ export function fakeStripe(now: () => number = Date.now) {
     disputes: [] as Item[],
     webhooks: [] as Item[],
     refundStatus: "succeeded",
+    /** Newest first, each with the object as it was at the time. */
+    events: [] as Item[],
+    /** False for a restricted key that may not read events. */
+    eventsAllowed: true,
+    emit(type: string, object: Item) {
+      stripe.events.unshift({ object: "event", id: id("evt"), type, created: seconds(), livemode: false, data: { object: structuredClone(object) } });
+    },
     /** Runs before a request is served. An answer replaces Stripe's own; a throw is a lost connection. */
     before: undefined as undefined | ((request: StripeRequest) => Response | undefined | Promise<Response | undefined>),
     /** Runs after a request took effect. A throw loses the answer. */
@@ -83,22 +90,44 @@ export function fakeStripe(now: () => number = Date.now) {
       };
       stripe.intents.set(String(intent.id), intent);
       Object.assign(session, { status: "complete", payment_status: "paid", url: null, payment_intent: intent.id });
+      stripe.emit("payment_intent.succeeded", { ...intent, latest_charge: (intent.latest_charge as Item).id });
+      stripe.emit("checkout.session.completed", session);
       return String(intent.id);
     },
-    expire(sessionId?: string) { Object.assign(stripe.session(sessionId), { status: "expired", url: null }); },
+    expire(sessionId?: string) {
+      const session = stripe.session(sessionId);
+      Object.assign(session, { status: "expired", url: null });
+      stripe.emit("checkout.session.expired", session);
+    },
     refundInDashboard(paymentId: string, amount: number, status = "succeeded", metadata: Item = {}) {
       const intent = stripe.intents.get(paymentId)!;
       const refund: Item = { object: "refund", id: id("re"), payment_intent: paymentId, amount, currency: "usd", status, metadata };
       stripe.refunds.unshift(refund);
       const charge = intent.latest_charge as Item;
       charge.amount_refunded = Number(charge.amount_refunded) + amount;
+      stripe.emit("refund.created", refund);
       return refund;
+    },
+    /** A bank can send a refund back days after Stripe said it succeeded. Stripe then counts it as never made. */
+    settleRefund(refund: Item, status: string) {
+      refund.status = status;
+      if (status === "failed") {
+        const charge = stripe.intents.get(String(refund.payment_intent))!.latest_charge as Item;
+        charge.amount_refunded = Number(charge.amount_refunded) - Number(refund.amount);
+        stripe.emit("refund.failed", refund);
+      }
+      stripe.emit("refund.updated", refund);
     },
     dispute(paymentId: string, status: string, amount = 2500) {
       (stripe.intents.get(paymentId)!.latest_charge as Item).disputed = true;
       const dispute: Item = { object: "dispute", id: id("dp"), payment_intent: paymentId, amount, currency: "usd", status };
       stripe.disputes.unshift(dispute);
+      stripe.emit("charge.dispute.created", dispute);
       return dispute;
+    },
+    closeDispute(dispute: Item, status: string) {
+      dispute.status = status;
+      stripe.emit("charge.dispute.closed", dispute);
     },
     async fetch(input: string | URL | Request, init: RequestInit = {}): Promise<Response> {
       const url = new URL(input instanceof Request ? input.url : String(input));
@@ -179,6 +208,19 @@ export function fakeStripe(now: () => number = Date.now) {
       }
       case "GET refunds": return list(stripe.refunds.filter(item => item.payment_intent === query.get("payment_intent")));
       case "GET disputes": return list(stripe.disputes.filter(item => item.payment_intent === query.get("payment_intent")));
+      case "GET events": {
+        if (!stripe.eventsAllowed) return refuse(403, { type: "invalid_request_error", code: "more_permissions_required" });
+        const types = [...query].filter(([name]) => name.startsWith("types[")).map(([, value]) => value);
+        if (types.length === 0 || types.length > 20) return refuse(400, { type: "invalid_request_error", param: "types" });
+        const all = stripe.events.filter(item => types.includes(String(item.type)) &&
+          Number(item.created) >= Number(query.get("created[gte]")) && Number(item.created) <= Number(query.get("created[lte]")));
+        const after = query.get("starting_after");
+        const start = after ? stripe.events.findIndex(item => item.id === after) : -1;
+        if (after && start < 0) return refuse(400, { type: "invalid_request_error", code: "resource_missing" });
+        const rest = after ? all.filter(item => stripe.events.indexOf(item) > start) : all;
+        const limit = Number(query.get("limit"));
+        return ok({ object: "list", data: rest.slice(0, limit), has_more: rest.length > limit });
+      }
       case "GET webhook_endpoints": return list(stripe.webhooks);
       case "POST webhook_endpoints": {
         const endpoint: Item = {

@@ -1,4 +1,4 @@
-import type { DirectMode } from "./types.js";
+import type { DirectMode, FinancialOperationType } from "./types.js";
 
 /*
  * Stripe over plain `fetch`, with the merchant's own key. The official SDK is
@@ -162,6 +162,7 @@ export function createStripeClient(fetch: StripeFetch, key: string) {
     refund: (id: string) => call("GET", byId("/v1/refunds", id)),
     refunds: (params: JsonRecord) => list("/v1/refunds", params),
     disputes: (params: JsonRecord) => list("/v1/disputes", params),
+    events: (params: JsonRecord) => list("/v1/events", params),
     webhooks: () => list("/v1/webhook_endpoints", {}),
     createWebhook: (form: string, idempotencyKey: string) => call("POST", "/v1/webhook_endpoints", form, idempotencyKey),
     deleteWebhook: (id: string) => call("DELETE", byId("/v1/webhook_endpoints", id)),
@@ -211,6 +212,12 @@ export function readCheckout(session: JsonRecord): CheckoutReading {
   return { state: session.status === "expired" && noChargeCanFollow ? "expired" : "unclear" };
 }
 
+/** What a dispute with this status did to the money. An inquiry (`warning_*`) or a prevented dispute takes none. */
+export const disputeKinds = (status: unknown): FinancialOperationType[] =>
+  status === "won" ? ["dispute_opened", "dispute_won"]
+    : status === "lost" ? ["dispute_opened", "dispute_lost"]
+    : status === "needs_response" || status === "under_review" ? ["dispute_opened"] : [];
+
 // ---------------------------------------------------------------------------
 // The store's webhook endpoint
 // ---------------------------------------------------------------------------
@@ -224,6 +231,7 @@ export const STRIPE_WEBHOOK_EVENTS = [
   "payment_intent.canceled",
   "charge.refunded",
   "refund.updated",
+  "refund.failed",
   "charge.dispute.created",
   "charge.dispute.updated",
   "charge.dispute.closed",

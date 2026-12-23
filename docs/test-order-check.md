@@ -1,5 +1,11 @@
 # Test order check
 
+> **Plugins up to v0.6.1 only.** The plugin no longer has hosted Connect: it takes
+> the store's own keys and calls no DinkusKit.com host
+> ([decision 042](CHARTER.md#product-boundary), [Direct Stripe](direct-stripe.md),
+> [Direct Authorize.net](direct-authorize-net.md)). This page stays for the hosted
+> service and for stores that have not updated.
+
 Approved 2026-10-11. Decision: `payments-test-order-check-034`. It refines how
 [one payment setup screen](payment-setup-decision.md) (029) and the setup
 screen (031) learn about Commerce's paid TEST order. The

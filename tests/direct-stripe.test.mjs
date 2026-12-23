@@ -596,11 +596,11 @@ function page(stripe, siteUrl = "https://shop.example") {
       return { applied: true };
     },
   };
-  const ctx = { settings, storage: {}, site: { url: siteUrl }, http: { fetch: (...args) => stripe.fetch(...args) } };
+  const ctx = { settings, storage: { attempts: fakeRows().rows }, site: { url: siteUrl }, http: { fetch: (...args) => stripe.fetch(...args) } };
   const save = (stripeKey, webhookSecret = "") =>
     directScreen(ctx, { type: "form_submit", action_id: "save_stripe_key", values: { stripeKey, webhookSecret } });
-  const check = async () => JSON.stringify((await directScreen(ctx, { type: "block_action", action_id: "check_stripe" })).screen);
-  const show = async () => JSON.stringify((await directScreen(ctx, { type: "page_load" })).screen);
+  const check = async () => JSON.stringify(await directScreen(ctx, { type: "block_action", action_id: "check_stripe" }));
+  const show = async () => JSON.stringify(await directScreen(ctx, { type: "page_load" }));
   return { save, check, show, ctx, settings, saved, keys: () => readProviderKeys(settings) };
 }
 
@@ -735,7 +735,7 @@ test("of two saves at once, the loser removes only the webhook it made", async (
     await new Promise(resolve => { waiting.push(resolve); if (waiting.length === 2) waiting.forEach(go => go()); });
   };
   const screens = await Promise.all([save(TEST_KEY), save(TEST_KEY)]);
-  const shown = screens.map(({ screen }) => JSON.stringify(screen));
+  const shown = screens.map(screen => JSON.stringify(screen));
   assert.equal(shown.filter(text => text.includes("Stripe key saved")).length, 1);
   assert.equal(shown.filter(text => text.includes("Someone else changed this page")).length, 1);
   assert.deepEqual(stripe.webhooks.map(item => item.id), [(await keys()).keys.webhook.endpointId]);

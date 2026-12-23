@@ -1,5 +1,11 @@
 # Scope: Attach an Existing Stripe Account Through Connect
 
+> **Plugins up to v0.6.1 only.** The plugin no longer has hosted Connect: it takes
+> the store's own keys and calls no DinkusKit.com host
+> ([decision 042](CHARTER.md#product-boundary), [Direct Stripe](direct-stripe.md),
+> [Direct Authorize.net](direct-authorize-net.md)). This page stays for the hosted
+> service and for stores that have not updated.
+
 Status: **Research only; not adopted.** `payments-existing-stripe-account-046` was locked on 29 Oct 2026 for Stripe's recommended path instead: no Connect OAuth and no Accounts v1. Owners who already have Stripe use **Set up or resume Stripe**, and Stripe's networked onboarding (on by default) lets them sign in and reuse their existing account's verified business details and bank. The store gets its own connected account under the same Stripe login. Stripe says OAuth "isn't recommended for new Connect platforms" and lists OAuth as Accounts v1 only. The OAuth design below is kept as the record of what was considered.
 Issue: [`dinkuskit/payments#89`](https://github.com/dinkuskit/payments/issues/89).
 

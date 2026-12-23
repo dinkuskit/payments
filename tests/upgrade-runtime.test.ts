@@ -3,11 +3,15 @@ import { env } from "cloudflare:test";
 import { isEncryptedPluginSetting } from "emdash";
 import { test } from "vitest";
 import ledgerFixtureCode from "virtual:ledger-fixture-code";
+import type { AttemptResult } from "../src/direct/service.js";
+import type { ReconcileResult } from "../src/direct/reconcile.js";
 import type { LedgerCall } from "./fixtures/direct-ledger/src/plugin.js";
 // The manifest `emdash-plugin build` writes at tag v0.6.1, unedited.
 import released from "./fixtures/payments-0.6.1/manifest.json";
-import { ACCOUNT, finishedAccount, joined, TEST_KEY } from "./helpers/fake-stripe.js";
-import { PASSES, SETTING, STORE_KEY, fixture, session, snapshot, type Host } from "./helpers/registry-runtime.js";
+import { dinkuskitCalls, directHost, proofRing } from "./helpers/direct-host.js";
+import { anetInput, LOGIN, SIGNATURE_KEY, TRANSACTION_KEY } from "./helpers/fake-anet.js";
+import { startInput, TEST_KEY } from "./helpers/fake-stripe.js";
+import { boot, CONTROL, legacyRows, savedSession, SETTING } from "./helpers/registry-runtime.js";
 
 const INSTALLED_ID = "r_3brsc2on3bu673rn";
 const NOW = 1_800_000_000_000;
@@ -21,75 +25,85 @@ async function indexes() {
   return results.map(row => `${row.collection}.${JSON.parse(row.fields).join("+")}${/^CREATE UNIQUE/i.test(row.sql) ? " unique" : ""}`).sort();
 }
 
-test("a v0.6.1 store keeps its encrypted Connect session and gains the ledger storage when upgraded", async () => {
-  const f = await fixture({ installedId: INSTALLED_ID, manifest: released });
-  const hosts: Host[] = [f.host];
+/** What v0.6.1 has at the end of hosted Connect (its src/registry/connection.ts). Every value is synthetic. */
+const STORE_KEY = `dk_store_${"R".repeat(43)}`;
+const SESSION = { kind: "session", flowId: "synthetic-flow", token: "synthetic-sign-in", storeKey: STORE_KEY };
+const CONNECTED = {
+  phase: "complete", flowId: "synthetic-flow", adminId: "synthetic-admin", origin: "https://shop.example", expiresAt: NOW, secretHash: "synthetic-hash",
+  binding: { siteId: "synthetic-site", origin: "https://shop.example", issuer: "https://dinkuskit.com/account", subject: "synthetic-organization" },
+};
+
+test("a v0.6.1 store that used Connect upgrades without an error, takes its own keys, and never calls DinkusKit.com", async () => {
+  const old = await boot({ manifest: { ...released, id: INSTALLED_ID } });
+  const hosts: Array<{ dispose(): Promise<void> }> = [old];
   try {
-    // v0.6.1: sign in through Connect, which saves the encrypted session.
-    const old = f.host;
     assert.deepEqual([old.manifest.version, old.manifest.storage, Object.keys(old.manifest.admin.settingsSchema!)], ["0.6.1", {}, [SETTING]]);
-    await f.prepareStart("saved-by-0-6-1"); await f.action("connect"); await f.pollDue();
-    await f.prepareExchange(); await f.action("continue");
-    const saved = await snapshot(old);
-    const savedSession = await session(old);
-    assert.equal(savedSession.storeKey, STORE_KEY);
+    await old.actions.plugin.updateSettings({ [SETTING]: JSON.stringify(SESSION) });
+    await old.fixtures.plugin.kv(CONTROL, CONNECTED);
+    const legacy = await legacyRows(old);
+    assert.deepEqual([await savedSession(old), legacy.control], [SESSION, CONNECTED]);
     assert.deepEqual(await indexes(), []);
 
     // Upgrade: the manifest and code this branch builds, on the same database.
-    const upgraded = await f.upgrade(); hosts.push(upgraded);
+    const upgraded = await directHost({ plugin: { manifest: { id: INSTALLED_ID } } }); hosts.push(upgraded);
     assert.deepEqual(Object.keys(upgraded.manifest.storage), ["attempts", "ledger", "operations", "cursors"]);
-    assert.deepEqual(await snapshot(upgraded), saved, "the upgrade rewrites nothing");
-    assert.deepEqual(await session(upgraded), savedSession, "the session still decrypts");
-    assert.equal(await upgraded.inspect.settings.raw("host_proof_key") ?? null, null);
+    assert.deepEqual(Object.keys(upgraded.manifest.admin.settingsSchema!), ["host_proof_key", "provider_keys"]);
+    const untouched = async () => {
+      assert.deepEqual(await legacyRows(upgraded), legacy, "the old rows are neither read for anything nor rewritten");
+      assert.deepEqual([dinkuskitCalls, upgraded.stripe.elsewhere, upgraded.anet.elsewhere], [[], [], []]);
+    };
 
-    // The upgraded plugin itself reads the old session: its store key for status, its sign-in for Stripe.
-    await f.prepareStatus();
-    assert.match(JSON.stringify(await f.action("check")), /Connected: Stripe test mode\. Test card payments work at checkout/);
-    const pass = upgraded.http.requests().find(request => request.url === PASSES);
-    assert.equal(pass?.headers.authorization, `Bearer ${STORE_KEY}`);
-    await f.prepareIdentity({ result: "match", validTestPrefix: true, httpStatus: 200, at: Date.now() });
-    assert.match(JSON.stringify(await f.action("check_provider_identity")), /platform identity matches/);
-    const identity = upgraded.http.requests().find(request => request.url.endsWith("/provider-identity"));
-    assert.equal(identity?.headers.authorization, `Bearer ${savedSession.token}`);
-    assert.deepEqual(await snapshot(upgraded), saved);
+    const press = async (action: string, values?: Record<string, string>) =>
+      JSON.stringify(values ? await upgraded.admin.submit("/status", action, values) : await upgraded.admin.act("/status", action));
+    const page = JSON.stringify(await upgraded.admin.loadPage("/status"));
+    assert.match(page, /Connect your payment account.*If this store used DinkusKit Connect before, save your own keys here instead/);
+    assert.doesNotMatch(page, /couldn't be read/);
+    // A page that was still open during the upgrade can send one of the old buttons.
+    for (const button of ["connect", "continue", "check", "setup_processor"]) assert.match(await press(button), /Connect your payment account/);
+    // EmDash's own settings page no longer lists the old setting, and works with its row there.
+    const admin = await upgraded.signIn("owner@example.test", 50);
+    const settings = await upgraded.http("GET", `/admin/plugins/${INSTALLED_ID}/settings`, undefined, admin);
+    assert.equal(settings.status, 200);
+    assert.equal(JSON.stringify(settings.body).includes(SETTING), false);
+    assert.deepEqual([upgraded.stripe.requests, upgraded.anet.requests], [[], []]);
 
+    // EmDash makes the storage indexes when it first runs the new version.
     assert.deepEqual(await indexes(), [
-      "attempts.dueAt", "attempts.invoiceRef", "attempts.invoiceRef unique", "attempts.paymentId",
+      "attempts.dueAt", "attempts.invoiceRef", "attempts.invoiceRef unique", "attempts.paymentId", "attempts.reason", "attempts.updatedAt",
       "ledger.dueAt", "ledger.orderId",
       "operations.dueAt", "operations.orderId", "operations.refundRef", "operations.refundRef unique",
     ]);
 
-    console.log("[9 upgrade] saved by 0.6.1, read by this version: encrypted Connect session unchanged and used for status and sign-in; 10 storage indexes added");
+    // The store sets its proof key by itself, and its schedule may run before a key is saved.
+    await upgraded.actions.plugin.updateSettings({ host_proof_key: JSON.stringify(await proofRing()) });
+    const idle = await upgraded.call<ReconcileResult>("settlement/reconcile", {});
+    assert.deepEqual([idle.status, idle.proofs, idle.more], ["not_connected", [], false]);
+    await untouched();
+    console.log(`[7 upgrade] v0.6.1 store with an encrypted registry_session: ${(await indexes()).length} indexes added, settings page opens on key setup, old buttons harmless, idle tick not_connected; legacy rows unchanged, dinkuskit.com calls=0`);
 
-    // The owner switches to their own Stripe key. The Connect session stays as v0.6.1 saved it,
-    // the page stops asking DinkusKit.com, and disconnecting the key brings Connect back.
-    const stripe = "https://api.stripe.com/v1";
-    const webhooks = `${stripe}/webhook_endpoints`;
-    await upgraded.http.respond(`${stripe}/account`, Response.json(finishedAccount(ACCOUNT)));
-    await upgraded.http.respond(`${webhooks}?limit=100`, Response.json({ object: "list", data: [], has_more: false }));
-    await upgraded.http.respond(webhooks, Response.json({ id: "we_demo1", secret: joined("whsec", "madefortheupgrade") }));
-    const connectCalls = () => upgraded.http.requests().filter(request => request.url.includes("dinkuskit.com")).length;
-    const before = connectCalls();
-    const keyed = JSON.stringify(await upgraded.admin.submit("/status", "save_stripe_key", { stripeKey: TEST_KEY }, { user: f.admin }));
-    assert.match(keyed, /Stripe key saved/);
-    assert.match(JSON.stringify(await f.page()), /Stripe is connected, but checkout is closed/);
-    await f.action("check");
-    assert.equal(connectCalls(), before, "with a key saved, DinkusKit.com is not asked");
-    assert.deepEqual(await snapshot(upgraded), saved);
-    assert.deepEqual(await session(upgraded), savedSession);
-    await upgraded.http.respond(`${webhooks}/we_demo1`, Response.json({ id: "we_demo1", deleted: true }));
-    await f.prepareStatus();
-    assert.match(JSON.stringify(await f.action("disconnect_stripe")), /Stripe disconnected.*Connected: Stripe test mode/);
-    assert.deepEqual([connectCalls() > before, await upgraded.inspect.settings.raw("provider_keys") ?? null], [true, null]);
-    assert.deepEqual(await session(upgraded), savedSession);
+    for (const [provider, action, values, input] of [
+      ["Stripe", "save_stripe_key", { stripeKey: TEST_KEY }, startInput()],
+      ["Authorize.net", "save_authorize_net", { mode: "test", apiLoginId: LOGIN, transactionKey: TRANSACTION_KEY, signatureKey: SIGNATURE_KEY },
+        anetInput({ orderId: "order:1002" }, { attemptId: "attempt-1002" })],
+    ] as const) {
+      assert.match(await press(action, values), new RegExp(`${provider} connected: test mode`));
+      assert.equal((await upgraded.call<AttemptResult>("settlement/start", input)).outcome, "open");
+      if (provider === "Stripe") upgraded.stripe.pay(); else upgraded.anet.pay();
+      const found = await upgraded.call<ReconcileResult>("settlement/reconcile", {});
+      assert.deepEqual(found.proofs.map(({ evidence }) => [evidence.operationType, evidence.amountMinor]), [["capture", 2500]]);
+      await upgraded.call("settlement/ack", { ledgerIds: found.proofs.map(({ ledgerId }) => ledgerId) });
+      const button = provider === "Stripe" ? "disconnect_stripe" : "disconnect_authorize_net";
+      assert.match(await press(button), new RegExp(`${provider} disconnected.*Connect your payment account`));
+      await untouched();
+      console.log(`[7 upgrade] ${provider}: keys saved, checkout opened, payment found by the schedule in ${found.summary.calls} calls, disconnected; legacy rows unchanged, dinkuskit.com calls=0`);
+    }
 
-    console.log("[9 upgrade] own Stripe key saved, then disconnected: Connect session unchanged throughout, DinkusKit.com calls while the key was saved=0, Connect works again after");
-
-    // Settlement routes are proven in direct-stripe-runtime.test.ts. Here the ledger fixture's code takes
-    // the plugin's place, with the same installed ID, storage and settings, to reach every index.
-    const ledger = await f.upgrade({
-      code: ledgerFixtureCode, manifest: { hooks: [], routes: [{ name: "ledger", public: true, methods: ["POST"] }] },
+    // Every index the storage needs is reached as well: the ledger fixture's code takes
+    // the plugin's place, with the same installed ID, storage and settings.
+    const ledger = await boot({
+      code: ledgerFixtureCode, manifest: { id: INSTALLED_ID, hooks: [], routes: [{ name: "ledger", public: true, methods: ["POST"] }] },
     }); hosts.push(ledger);
+    await ledger.restart(); // EmDash shares one sandbox runner per process; this drops the old host's.
     const send = async (call: LedgerCall) => {
       const response = await ledger.actions.routes.request("ledger", { method: "POST", body: call });
       assert.equal(response.status, 200);
@@ -126,12 +140,8 @@ test("a v0.6.1 store keeps its encrypted Connect session and gains the ledger st
       ["operations", { dueAt: due }, "command-1"],
     ] as const) assert.deepEqual((await send({ op: "find", rows, where })).value, [id], `${rows} ${JSON.stringify(where)}`);
 
-    // An unset proof key reads as absent. Saving one leaves the Connect session alone.
-    assert.equal((await send({ op: "sign", id: eventId })).error, "invalid_key_ring");
-    await ledger.actions.plugin.updateSettings({ host_proof_key: JSON.stringify({ activeKid: "v1", keys: { v1: "42".repeat(32) } }) });
     assert.ok(isEncryptedPluginSetting(await ledger.inspect.settings.raw("host_proof_key")));
     assert.equal((await send({ op: "sign", id: eventId })).value?.proof.kid, "v1");
-    assert.deepEqual(await snapshot(ledger), saved);
-    assert.deepEqual(await session(ledger), savedSession);
+    assert.deepEqual(await savedSession(ledger), SESSION, "the old session still decrypts");
   } finally { for (const host of hosts.reverse()) await host.dispose(); }
 });

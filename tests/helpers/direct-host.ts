@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { createPluginRuntimeTestHost } from "@emdash-cms/plugin-test";
 import { CloudflareSandboxRunner, PluginBridge } from "@emdash-cms/cloudflare/sandbox";
 import { createKyselyAdapter } from "@emdash-cms/auth/adapters/kysely";
-import { env } from "cloudflare:test";
 import { decodePluginSettingValue, resolvePluginEncryptionKeys } from "emdash";
 import { onRequest as auth } from "emdash/internal/middleware/auth";
 import * as apiTokens from "emdash/internal/routes/api/admin/api-tokens/index";
@@ -15,6 +14,8 @@ import { deriveHostProofKeyHex } from "../../src/direct/evidence.js";
 import type { StripeKeys } from "../../src/direct/keys.js";
 import type { HostProofKeyRing } from "../../src/direct/types.js";
 import contract from "../fixtures/d10-hmac-contract.json";
+import { encryptionKey } from "./encryption-key.js";
+import { withPlugin, type PluginParts } from "./registry-runtime.js";
 import { ANET_WEBHOOK_URL, fakeAnet, LOGIN, MERCHANT, SIGNATURE_KEY, TRANSACTION_KEY } from "./fake-anet.js";
 import { ACCOUNT, fakeStripe, joined, TEST_KEY, type FakeStripe } from "./fake-stripe.js";
 
@@ -24,10 +25,18 @@ import { ACCOUNT, fakeStripe, joined, TEST_KEY, type FakeStripe } from "./fake-s
  * and route modules in front. Only the providers' network answers and Astro's session
  * storage are stand-ins.
  */
-const encryptionKey = `emdash_enc_v1_${btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
-  .replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "")}`;
-process.env.EMDASH_ENCRYPTION_KEY = encryptionKey;
-(env as unknown as Record<string, unknown>).EMDASH_ENCRYPTION_KEY = encryptionKey;
+
+/** Every DinkusKit.com address the plugin asked for. The attempt itself fails here, before EmDash's own host policy could hide it. */
+export const dinkuskitCalls: string[] = [];
+const bridgeFetch = PluginBridge.prototype.httpFetch;
+PluginBridge.prototype.httpFetch = async function (this: PluginBridge, url, init) {
+  const { hostname } = new URL(url);
+  if (/(?:^|\.)dinkuskit\.com$/i.test(hostname)) {
+    dinkuskitCalls.push(hostname);
+    throw new Error("DinkusKit.com is blocked in this test");
+  }
+  return bridgeFetch.call(this, url, init);
+};
 
 export const SAVED_SECRET = joined("whsec", "savedforthestore1");
 export const WEBHOOK_URL = "https://shop.example/webhooks/payments/stripe";
@@ -60,7 +69,7 @@ const ROUTES = [
   [/^\/_emdash\/api\/admin\/api-tokens$/, apiTokens],
 ] as const;
 
-export async function directHost({ siteUrl = "https://shop.example", stripe = fakeStripe() }: { siteUrl?: string; stripe?: FakeStripe } = {}) {
+export async function directHost({ siteUrl = "https://shop.example", stripe = fakeStripe(), plugin = {} }: { siteUrl?: string; stripe?: FakeStripe; plugin?: PluginParts } = {}) {
   let runtime!: Runtime;
   const anet = fakeAnet();
   const provider: typeof fetch = (input, init) =>
@@ -76,7 +85,12 @@ export async function directHost({ siteUrl = "https://shop.example", stripe = fa
     });
     return runtime;
   });
-  const host = await createPluginRuntimeTestHost({ site: { url: siteUrl } }).finally(() => spy.mockRestore());
+  const host = await withPlugin(plugin, async () => {
+    const started = await createPluginRuntimeTestHost({ site: { url: siteUrl } });
+    // EmDash shares one sandbox runner per process: on a database another host still has open, this drops that host's.
+    if (plugin.manifest) await started.restart();
+    return started;
+  }).finally(() => spy.mockRestore());
   const pluginId = host.manifest.id;
   const users = createKyselyAdapter(runtime.db);
   const sessions = new Map<string, { user: { id: string } }>();
@@ -157,8 +171,8 @@ export type DirectHost = Awaited<ReturnType<typeof directHost>>;
 /** Every call the sandboxed plugin makes out of its isolate, which is what EmDash's limit of 30 counts. */
 export function countBridgeCalls() {
   const calls: string[] = [];
-  const spies = (["settingsGet", "settingsGetVersioned", "settingsCompareAndSet", "settingsCompareAndDelete", "storageGet",
-    "storageCompareAndSet", "storageUpdateIf", "storageQuery", "httpFetch"] as const).map(name => {
+  const spies = (["settingsGet", "settingsGetVersioned", "settingsCompareAndSet", "settingsCompareAndDelete", "storageGet", "storageGetMany",
+    "storageGetVersioned", "storageCompareAndSet", "storageUpdateIf", "storageQuery", "httpFetch"] as const).map(name => {
     const original = PluginBridge.prototype[name] as (...args: unknown[]) => Promise<unknown>;
     return vi.spyOn(PluginBridge.prototype, name).mockImplementation(async function (this: unknown, ...args: unknown[]) {
       calls.push(name);
