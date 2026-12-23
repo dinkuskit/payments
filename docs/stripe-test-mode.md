@@ -14,7 +14,7 @@ belongs in source, Wrangler vars, Commerce requests, or storefront code.
 2. Configure the non-secret Worker vars from `wrangler.jsonc`. Return pages are
    not configured here: each checkout returns to the store's own
    `/checkout/success` or `/checkout`, at the address signed into its pass (see
-   `DEPLOY.md`).
+   `docs/DEPLOY.md`).
 3. Authenticate as the store owner and call `POST /v1/connect` with no query
    parameters and no body. For a new binding, Payments creates a merchant
    account through Accounts v2, returns a validated Stripe-hosted onboarding
@@ -25,7 +25,7 @@ belongs in source, Wrangler vars, Commerce requests, or storefront code.
    Existing saved account IDs remain unchanged; readiness uses v2 merchant
    capabilities and requirements. See [Accounts v2 migration](accounts-v2-migration.md).
 4. Create a Stripe event destination for `/v1/webhooks/stripe`, as set out in
-   [DEPLOY.md](../DEPLOY.md#stripe-webhook-event-destination):
+   [DEPLOY.md](DEPLOY.md#stripe-webhook-event-destination):
    - make it in the same Stripe environment as `STRIPE_API_KEY` (today a
      Sandbox, not Test mode);
    - set **Events from** to **Connected accounts**;

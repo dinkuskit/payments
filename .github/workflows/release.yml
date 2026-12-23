@@ -4,7 +4,7 @@
 # merged main commit onto release/X.Y.Z and tags the next beta, and Promote turns a beta that passed
 # the journeys into the one "ci: release" PR to main. Merging that PR is the stable publish yes: the
 # push writes the same version files onto release/X.Y.Z and tags vX.Y.Z there. Every publish runs
-# from its version tag (push: tags), never from a button run. See RELEASING.md.
+# from its version tag (push: tags), never from a button run. See docs/RELEASING.md.
 name: Release
 
 on:
@@ -234,7 +234,7 @@ jobs:
   # journeys" button, which updates the beta store, beta.sm0ky.dev, to that beta once the Registry
   # offers it and runs the @running journeys there. The run's name carries the beta, its page shows
   # pass or fail and the plugin versions tested, and its address is the proof_ref for Promote
-  # (RELEASING.md). Stable releases never press it.
+  # (docs/RELEASING.md). Stable releases never press it.
   live-journeys:
     name: Start the live journeys on the beta store
     needs: [release-tag, publish-emdash]
