@@ -1,5 +1,9 @@
 # Authorize.net adapter
 
+This page is about the hosted service. For a store with its own Authorize.net
+keys (setup, `E00011`, the pay page, voids and refunds, and the webhook that
+turns itself off), read [Direct Authorize.net](direct-authorize-net.md).
+
 This is an isolated `authorize_net` adapter behind the same server-owned
 provider selection boundary as Stripe. Stripe remains the reference adapter.
 Commerce owns prices, USD integer minor-unit totals, attempt state, orders,
@@ -36,7 +40,11 @@ receipts, and the final payment decision.
   without asking Authorize.net again. A try that names another checkout or
   another amount, such as a refund made by hand, is not this checkout's payment:
   it never hides a paid try, and refuses the lookup only when no other try
-  decides it.
+  decides it. A refund or void of this checkout, including one for the same
+  amount, is not a payment and not a second payment; repeating that notice
+  does not record another one. A capture settled for less than the checkout
+  stays unconfirmed. A settled amount above the authorized amount is refused.
+  Amounts are exact positive integer cents inside the safe integer range.
 - Paid twice (`payments-authorize-net-paid-twice-044`). Any further paid try is
   kept in `alsoPaid`, including one notified after the checkout was paid: the
   webhook reads it then, and a read that fails leaves the notice for
@@ -71,18 +79,29 @@ receipts, and the final payment decision.
 - Authorize.net's `getTransactionDetailsRequest` is the only source that can
   produce `paid` or terminal `unpaid`. A lost create response, a pending status,
   a browser return, and an unrecognized status remain `unknown`.
-- Details responses provide `authAmount` and, when present, `settleAmount`;
-  both are checked against the Commerce attempt amount. Details do not provide
-  `currencyCode`, so the adapter uses the server-owned merchant currency
-  configuration, currently restricted to USD, and fails closed for any other
-  configured currency. Currency is never inferred from a shopper response.
+- Details responses provide `authAmount`, which must match the Commerce
+  attempt amount as exact cents. If `settleAmount` is also present, it must
+  be readable as exact cents (trailing zeroes up to four decimal places are
+  allowed; fractions of a cent are never rounded). An unreadable settlement
+  amount leaves the try unconfirmed for a later lookup. A refund or void may
+  be for that amount or less and is still not `paid`. A smaller settle amount
+  on a capture stays unconfirmed, and a larger one is refused. Details do not
+  provide `currencyCode`, so the adapter uses the server-owned merchant
+  currency configuration, currently restricted to USD, and fails closed for
+  any other configured currency. Currency is never inferred from a shopper
+  response.
 - `X-ANET-Signature` is verified as HMAC-SHA512 over the original request bytes.
   A payment notice names its transaction as `payload.id`, read only when
   `payload.entityName` is `transaction`, and returns the request's `refId` as
   `payload.merchantReferenceId`, which is the store-bound invoice reference
   ([Webhooks](https://developer.authorize.net/api/reference/features/webhooks.html)).
-  After signature verification the Worker parses that invoice
-  reference and rejects cross-store or malformed references before any
+  After signature verification the Worker parses that invoice reference:
+  validly signed non-transaction events or notices with a missing or
+  non-DinkusKit `merchantReferenceId` (such as external traffic on a shared
+  Authorize.net merchant account) are ignored with HTTP `200`
+  (`{ received: true, ignored: true }`) and zero durable writes or provider
+  lookups so Authorize.net does not deactivate the webhook endpoint. Cross-store
+  references (`site_mismatch`) are rejected with HTTP `400` before any
   transactionId storage, wake insertion, or paid lookup. Replay and wake
   identity are the signed `notificationId`; a caller event ID that does not
   match is rejected before wake. A failed wake stays retryable. The webhook
@@ -127,11 +146,14 @@ legacy records created with `<= 11`-character attempt IDs and no stored
 `shortRef` remain readable across lookups, pay-page refreshes, and signed
 webhooks.
 
-Malformed or legacy bare attempt ids (no store tag) are rejected with no
-durable writes. Colliding references across two stores cannot apply a validly
-signed notification to the wrong store: the store tag in the signed body must
-match both the URL `siteId` and the stored attempt's site before any
-transactionId or wake write.
+Validly signed notices carrying non-DinkusKit, missing, or legacy bare
+references (no valid `{storeTag}.{shortRef}`) are ignored with HTTP `200`
+(`{ received: true, ignored: true }`) and zero durable writes so shared
+Authorize.net merchant accounts (for example, an existing storefront or virtual
+terminal alongside DinkusKit) do not trigger webhook deactivation. Colliding
+references across two stores cannot apply a validly signed notification to the
+wrong store: the store tag in the signed body must match both the URL `siteId`
+and the stored attempt's site before any transactionId or wake write.
 
 ## Proof boundary
 
@@ -151,8 +173,8 @@ AUTHNET_SANDBOX_SIGNATURE_KEY
 ```
 
 The sandbox endpoint is
-`https://apitest.authorize.net/xml/v1/request.api`. No live endpoint,
-credentials, deployment, or live traffic is part of this change.
+`https://apitest.authorize.net/xml/v1/request.api`. The proof scripts stay on
+sandbox, and live-mode tests never contact Authorize.net.
 The opt-in proof command runs on Node `24.22.0` from `.nvmrc`:
 
 ```bash
@@ -190,6 +212,24 @@ AUTHORIZE_NET_SIGNATURE_KEY
 Set `PAYMENT_PROVIDER=authorize_net` and keep `AUTHORIZE_NET_MODE=test` in
 server-owned Worker configuration to exercise this path. Empty local
 placeholders are provided in `.dev.vars.example`.
+
+The adapter itself maps each mode to one pair of hosts:
+
+| Mode | API host (`/xml/v1/request.api`) | Accept Hosted form (`/payment/payment`) |
+| --- | --- | --- |
+| exactly `live` | `api.authorize.net` | `accept.authorize.net` |
+| anything else, including a misspelling | `apitest.authorize.net` | `test.authorize.net` |
+
+The hosted Worker does not offer live: it runs the adapter in `test`, and with
+any other `AUTHORIZE_NET_MODE` it answers `503` everywhere but `/health`. API
+calls never follow a redirect, because the request body carries the credentials.
+
+`checkAuthorizeNetAccount` (`src/authorize-net/config.ts`) checks one account's
+settings for a direct connection, and the plugin's keys screen uses it. All
+three secrets are required. `AUTHORIZE_NET_MERCHANT_ID` is a public identifier of at most 200
+characters and can never equal the transaction key or signature key. Live mode
+also requires it to be set and to differ from the login ID.
+
 The server-owned connection binding stores the provider merchant identity in
 `authorizeNetMerchantId`; it never stores it in Stripe's `stripeAccountId`
 field. Stripe bindings use `stripeAccountId` only. Missing or cross-provider
@@ -200,9 +240,11 @@ identity fields fail closed.
 - Accept Hosted does not report a provider expiry. The session uses the
   Commerce request window (1800–1860 seconds) as its lease, and the pay page
   keeps a usable token inside it. The lease is not provider evidence.
-- Refund and void operations are not implemented. In v1 owners refund or void
-  by hand in the Authorize.net merchant interface.
-- The live endpoint and live credentials remain explicitly disabled. The
+- The hosted service has no refund or void: its owners refund or void by hand in
+  the Merchant Interface. A store with its own keys has both
+  ([Direct Authorize.net](direct-authorize-net.md)).
+- Live checkout remains disabled on the hosted service. Only a store's own live
+  keys select live mode, and no live account has been tried. The
   credentialed sandbox proof is left for stack-pilot to run on its box against
   the wiring branch.
 - Before Authorize.net goes live, in the sandbox: pay a second time in a tab

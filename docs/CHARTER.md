@@ -26,12 +26,19 @@ state, orders, receipts, and reconciliation orchestration. Payments consumes
 the Commerce-owned provider contract; it does not create a competing checkout
 or order model.
 
-Commerce is optional (decision `payments-standalone-direction-042`, locked
-2026-10-25, not yet built): on an EmDash site without Commerce, Payments may
-keep a small Sales list and a Buy button, both switched off whenever Commerce
-is connected, so a store never has two order lists. Such a site may set up
-through DinkusKit Connect or with the owner's own provider keys kept in the
-plugin, which talks straight to the provider.
+**Merchant-owned keys are the default** (decision
+`payments-standalone-direction-042`, reopened with the owner's approval and
+locked again on 2026-12-22). The plugin takes the store's own Stripe key or
+Authorize.net keys and talks straight to that provider. Hosted Connect is
+removed from the plugin, and its allowed hosts are exactly `api.stripe.com`,
+`api.authorize.net` and `apitest.authorize.net`: no `*.dinkuskit.com` host is
+needed to set up, pay, refund or reconcile. This replaces the October choice,
+which offered own keys only on sites without Commerce.
+
+Commerce is optional in the same decision, and that part is not built: on an
+EmDash site without Commerce, Payments may keep a small Sales list and a Buy
+button, both switched off whenever Commerce is connected, so a store never has
+two order lists.
 
 This repository does not own physical inventory, fulfillment, shipping rates
 or labels, storefront UI, customer identity, taxes, promotions, or secret
@@ -65,13 +72,12 @@ and no component performs currency conversion. Additional currencies are a
 post-demo product decision; the explicit currency field prevents that future
 work from requiring an ambiguous amount migration.
 
-## Hosted connection experience
+## Hosted connection service
 
-DinkusKit operates the Stripe connection service by default. Merchants use
-their shared DinkusKit account to connect from the registry Payments plugin,
-complete Stripe-hosted setup, and return to verified readiness or a clear
-finish-setup action. The merchant owns the Stripe account receiving customer
-payments. Normal merchant setup requires no infrastructure or API-key entry.
+The hosted service in this repository (`src/hosted`, `src/cloudflare`) let
+merchants connect Stripe with their DinkusKit account. Plugins up to v0.6.1 use
+it; later ones never call it. It stays here, with its tests, for stores that
+still depend on it. What becomes of it is a separate decision.
 
 The service owns store-to-account bindings and processor transport, while
 Commerce keeps its existing authority over checkout, amounts, orders, and
@@ -93,11 +99,16 @@ raw-byte webhook verification that only wakes reconciliation are implemented
 locally. Commerce still owns attempts, orders, receipts, and reconciliation
 orchestration; this repository does not edit Commerce.
 
-Registry admin wiring, the shared account-service deployment, Stripe platform
-activation, and real Stripe test-mode proof remain prerequisites for an
-installable end-to-end experience. The Worker has no live mode or public
-deployment configured. See [hosted connections](hosted-connections.md) and
+The Worker has no live mode or public deployment configured. See
+[hosted connections](hosted-connections.md) and
 [checkout sessions](checkout-sessions.md).
+
+The plugin's own slice is direct payments: the keys screen, private
+`settlement/*` routes, the settlement ledger, and the schedule that finds what no
+notice told of. It is proven against stand-ins for both providers. Before a store
+relies on it, its own code has to call those routes, and a real sandbox account
+has to confirm what the stand-ins assume
+([Direct Stripe](direct-stripe.md), [Direct Authorize.net](direct-authorize-net.md)).
 
 ## Narrow WHAT / Unconstrained HOW
 

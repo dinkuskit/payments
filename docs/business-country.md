@@ -1,5 +1,11 @@
 # Business country
 
+> **Plugins up to v0.6.1 only.** The plugin no longer has hosted Connect: it takes
+> the store's own keys and calls no DinkusKit.com host
+> ([decision 042](CHARTER.md#product-boundary), [Direct Stripe](direct-stripe.md),
+> [Direct Authorize.net](direct-authorize-net.md)). This page stays for the hosted
+> service and for stores that have not updated.
+
 Accounts v2 needs `identity.country` before `configuration.merchant`. The store
 owner picks it on Payment settings (`payments-business-country-047`), in TEST and
 LIVE alike, for every store. There is no operator list and no store cap.

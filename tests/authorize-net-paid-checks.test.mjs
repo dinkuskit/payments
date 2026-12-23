@@ -8,8 +8,7 @@ import {
 } from "../src/authorize-net/checkout.ts";
 import { createHostedHandler } from "../src/hosted/http.ts";
 import { PAID_TWICE_HEADER } from "../src/paid-twice.ts";
-import { decodeStatus } from "../src/registry/status.ts";
-import { renderSetupScreen } from "../src/registry/setup.ts";
+import { decodeStatus } from "./helpers/released-status-reader.ts";
 
 // Deepsec audit findings G1-03, G1-04, G1-06, G1-14 and G1-16, and the paid-twice line
 // (payments-authorize-net-paid-twice-044).
@@ -162,6 +161,67 @@ test("paid twice: a payment notified after the checkout was paid is read and rea
   assert.deepEqual(state.reads, ["602", "603", "604", "605", "605"]);
 });
 
+test("a same-amount refund or void is not a second payment, and repeating it does not read or record it again", async () => {
+  const { records, state, transactions, port } = harness();
+  await port.ensureSession(payment);
+  transactions[801] = paidTry;
+  transactions[802] = { ...paidTry, transactionType: "refundTransaction", transactionStatus: "refundSettledSuccessfully", refTransId: "801" };
+  transactions[803] = { ...paidTry, transactionType: "voidTransaction", transactionStatus: "voided", refTransId: "801" };
+  // A second refund of the same checkout, settled like a capture, is still not another payment.
+  transactions[804] = { ...paidTry, transactionType: "refundTransaction", transactionStatus: "settledSuccessfully", refTransId: "801" };
+  for (const id of ["802", "801", "803", "804"]) port.recordTransaction(payment.attemptId, id);
+  const outcome = await port.lookup(payment);
+  assert.equal(outcome.outcome, "paid");
+  assert.equal(outcome.paymentId, "801");
+  assert.equal(records.get(payment.attemptId).alsoPaid, undefined);
+  assert.deepEqual(records.get(payment.attemptId).settled, ["802", "803", "804"]);
+  assert.deepEqual(state.paidTwice, []);
+  state.reads = [];
+  await port.checkLateTry(payment.attemptId, "802");
+  await port.checkLateTry(payment.attemptId, "804");
+  assert.deepEqual(state.reads, []);
+  assert.equal(records.get(payment.attemptId).alsoPaid, undefined);
+  assert.equal((await port.lookup(payment)).paymentId, "801");
+});
+
+test("a partial capture stays unconfirmed, then a full payment settles it once", async () => {
+  const { records, state, transactions, port } = harness();
+  await port.ensureSession(payment);
+  transactions[901] = {
+    ...paidTry, transactionType: "priorAuthCaptureTransaction", transactionStatus: "capturedPendingSettlement", settleAmount: "6.00",
+  };
+  port.recordTransaction(payment.attemptId, "901");
+  assert.equal((await port.lookup(payment)).outcome, "unknown");
+  assert.equal(records.get(payment.attemptId).paidId, undefined);
+  state.reads = [];
+  assert.equal((await port.lookup(payment)).outcome, "unknown");
+  assert.deepEqual(state.reads, ["901"]);
+  assert.equal(records.get(payment.attemptId).paidId, undefined);
+  // Once a full payment is counted, the same short capture is settled once and is not a second payment.
+  transactions[902] = paidTry;
+  port.recordTransaction(payment.attemptId, "902");
+  assert.equal((await port.lookup(payment)).paymentId, "902");
+  assert.equal(records.get(payment.attemptId).alsoPaid, undefined);
+  assert.deepEqual(records.get(payment.attemptId).settled, ["901"]);
+  const readsAfter = state.reads.length;
+  await port.checkLateTry(payment.attemptId, "901");
+  assert.equal(state.reads.length, readsAfter);
+  assert.equal(records.get(payment.attemptId).alsoPaid, undefined);
+});
+
+test("a capture settled for more than the checkout is refused and is not a payment", async () => {
+  const { records, transactions, port } = harness();
+  await port.ensureSession(payment);
+  transactions[903] = { ...paidTry, settleAmount: "20.00" };
+  port.recordTransaction(payment.attemptId, "903");
+  await assert.rejects(port.lookup(payment), /amount_or_currency_mismatch/);
+  assert.equal(records.get(payment.attemptId).paidId, undefined);
+  assert.equal(records.get(payment.attemptId).alsoPaid, undefined);
+  // The same over-capture, read again, is still refused and still not recorded as paid.
+  await assert.rejects(port.lookup(payment), /amount_or_currency_mismatch/);
+  assert.equal(records.get(payment.attemptId).paidId, undefined);
+});
+
 test("paid twice: a payment notified while the first one was being read is not missed", async () => {
   const { records, state, transactions, port } = harness();
   await port.ensureSession(payment);
@@ -260,7 +320,7 @@ test("Payments status lists paid-twice checkouts only to a plugin that asks", as
     { state: "ready", mode: "test", paidTwice: [notice] });
 });
 
-test("the plugin reads a paid-twice list strictly and shows the owner each checkout to refund by hand", () => {
+test("plugins up to v0.6.1 read a paid-twice list strictly", () => {
   const status = { state: "ready", mode: "test", bindingRef: "bind-one", connectionEvidence: { provider: "authorize_net", mode: "test", result: "unsupported" } };
   assert.deepEqual(decodeStatus({ ...status, paidTwice: [notice] }).paidTwice, [notice]);
   for (const bad of [
@@ -269,16 +329,6 @@ test("the plugin reads a paid-twice list strictly and shows the owner each check
   ]) assert.throws(() => decodeStatus({ ...status, paidTwice: bad }), /invalid_status/, JSON.stringify(bad));
   // Stripe can't take a second payment for one checkout, so a Stripe status never carries the list.
   assert.throws(() => decodeStatus({ ...status, connectionEvidence: { provider: "stripe", mode: "test", result: "verified", accountRef: "acct_1" }, paidTwice: [notice] }), /invalid_status/);
-  const rendered = renderSetupScreen({ state: "ready", status: { availability: "available", status: decodeStatus({ ...status, paidTwice: [notice] }), message: "Payments status checked." } });
-  const banner = rendered.blocks.find(block => block.title === "This checkout was paid twice");
-  assert.deepEqual(banner, {
-    type: "banner", title: "This checkout was paid twice", variant: "alert",
-    description: "Authorize.net took $45.00 more than once for one checkout: transactions 60020981676 and 60020981677, found Nov 23, 2026 at 3:04 PM UTC. " +
-      "Payments counts 60020981676 as this checkout's payment. Refund 60020981677 in Authorize.net by hand; Payments never refunds on its own.",
-  });
-  assert.equal(rendered.blocks.indexOf(banner), 2);
-  const without = renderSetupScreen({ state: "ready", status: { availability: "available", status: decodeStatus(status), message: "Payments status checked." } });
-  assert.equal(JSON.stringify(without).includes("paid twice"), false);
 });
 
 test("paid twice: a try Authorize.net could not answer for stays open after the checkout is paid, and is read again", async () => {

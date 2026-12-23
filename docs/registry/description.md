@@ -1,22 +1,25 @@
 # Payment setup inside EmDash
 
-DinkusKit Payments connects your DinkusKit Commerce store to Stripe and shows
-the payment connection's status in your EmDash admin.
+DinkusKit Payments takes payments for your DinkusKit Commerce store with your own
+Stripe or Authorize.net account.
 
-- Connect with your DinkusKit account instead of pasting API keys.
-- Set up or resume Stripe onboarding and check the connection.
-- Follow the test-order workflow before considering a live launch.
+- Paste one Stripe key, or your three Authorize.net keys, on **Payment settings**.
+- Your store talks to the provider directly. The money goes straight to you, and
+  Payments never contacts a DinkusKit server.
+- Payments sets up the provider's webhook, and also finds payments, refunds and
+  disputes whose update got lost.
+- The page tells you when a checkout was paid twice or a refund didn't reach the
+  shopper.
 
 Commerce owns your products, checkout totals and orders. Payments handles the
-processor connection. Connect Commerce first, then add Payments to the same
-store.
+processor and hands Commerce a signed record of every payment.
 
-Start with the documented Stripe test workflow. A successful test connection
-or test order does not establish live-payment readiness. The plugin, hosted
-Payments service and merchant account have separate setup requirements.
+This needs a store whose own code supports direct payments. Start in test mode: a
+successful test does not establish live-payment readiness. This version has not been
+run against a real Stripe or Authorize.net account yet.
 
-The screenshot shows initial setup in a local demonstration with no account
-connected and no payment made.
+The screenshot shows the setup page of an earlier version, in a local demonstration
+with no account connected and no payment made.
 
 [Get started](https://dinkuskit.com/start) ·
 [Payments documentation](https://dinkuskit.com/docs/reference/payments) ·

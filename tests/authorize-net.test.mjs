@@ -47,7 +47,7 @@ async function signedAuthorizeNetWebhook(body, key = "signature-key") {
   return { payload, signature: `sha512=${digest}`, key };
 }
 
-test("mode pins API and hosted endpoints and unknown mode fails closed", () => {
+test("mode pins API and hosted endpoints and unknown mode falls back to sandbox", () => {
   assert.deepEqual(authorizeNetEndpoints("test"), {
     api: AUTHORIZE_NET_SANDBOX_URL,
     hosted: AUTHORIZE_NET_HOSTED_SANDBOX_URL,
@@ -56,8 +56,7 @@ test("mode pins API and hosted endpoints and unknown mode fails closed", () => {
     api: AUTHORIZE_NET_PRODUCTION_URL,
     hosted: AUTHORIZE_NET_HOSTED_PRODUCTION_URL,
   });
-  assert.throws(() => authorizeNetEndpoints("production"), /invalid_mode/);
-  assert.throws(() => createAuthorizeNetGateway({ ...credentials, mode: "production" }), /invalid_mode/);
+  assert.deepEqual(authorizeNetEndpoints("production"), authorizeNetEndpoints("test"));
 });
 
 test("store-bound invoice references fit the 20-char budget and reject overflow or malformed input", async () => {
@@ -72,6 +71,9 @@ test("store-bound invoice references fit the 20-char budget and reject overflow 
   assert.equal(identity.length, 20);
   assert.deepEqual(parseAuthorizeNetInvoiceReference(identity), { storeTag: tag, shortRef: "attempt-one" });
   assert.equal(parseAuthorizeNetInvoiceReference("attempt-one"), null);
+  assert.equal(parseAuthorizeNetInvoiceReference("92540"), null);
+  assert.equal(parseAuthorizeNetInvoiceReference("EXT-92540"), null);
+  assert.equal(parseAuthorizeNetInvoiceReference(""), null);
   assert.equal(parseAuthorizeNetInvoiceReference(`${tag}attempt-one`), null);
   assert.equal(parseAuthorizeNetInvoiceReference("abcd.attempt-one"), null);
   const otherTag = await authorizeNetStoreTag("store-b");
@@ -141,6 +143,8 @@ test("transaction lookup is authoritative and unknown is distinct from unpaid", 
     currency: "USD",
     invoiceNumber: null,
     refId: null,
+    transactionType: null,
+    refTransId: null,
   });
   const paid = transactionOutcome({
     id: "123", responseCode: 1, status: "settledSuccessfully",
@@ -166,6 +170,83 @@ test("transaction lookup is authoritative and unknown is distinct from unpaid", 
     amountMinor: 999, authAmountMinor: 999, settleAmountMinor: 999,
     currency: "USD", invoiceNumber: null, refId: null,
   }, { minor: "1200", currency: "USD" }), /amount_or_currency_mismatch/);
+});
+
+test("transaction details distinguish an omitted settlement amount from an unreadable one", async () => {
+  const transaction = { transId: "123", responseCode: 1, transactionStatus: "capturedPendingSettlement", authAmount: "12.00" };
+  let details = transaction;
+  const gateway = createAuthorizeNetGateway({
+    ...credentials,
+    transport: { request: async () => ({ messages: { resultCode: "Ok" }, transaction: details }) },
+  });
+  const total = { minor: "1200", currency: "USD" };
+  for (const settleAmount of [null, "not-a-number", "12.001", "12.0001", "12.00000", "90071992547409.92"]) {
+    details = { ...transaction, settleAmount };
+    await assert.rejects(gateway.getTransaction("123"), /invalid_provider_response/);
+  }
+  details = transaction;
+  assert.equal(transactionOutcome(await gateway.getTransaction("123"), total), "paid");
+  details = { ...transaction, settleAmount: "11.00" };
+  const partial = await gateway.getTransaction("123");
+  assert.equal(transactionOutcome(partial, total), "partial");
+  details = { ...transaction, settleAmount: "13.00" };
+  const overSettled = await gateway.getTransaction("123");
+  assert.throws(() => transactionOutcome(overSettled, total), /amount_or_currency_mismatch/);
+  for (const settleAmount of ["12.00", "12.0000", 12]) {
+    details = { ...transaction, authAmount: "12.0000", settleAmount };
+    assert.equal(transactionOutcome(await gateway.getTransaction("123"), total), "paid");
+  }
+});
+
+test("refunds, voids, and partial captures are not payments, and amounts stay inside exact cent bounds", async () => {
+  const base = {
+    id: "123", responseCode: 1, status: "settledSuccessfully",
+    amountMinor: 1200, authAmountMinor: 1200, settleAmountMinor: 1200,
+    currency: "USD", invoiceNumber: "attempt-one", refId: null,
+  };
+  const decide = (overrides, minor = "1200") => transactionOutcome({ ...base, ...overrides }, { minor, currency: "USD" });
+  // A same-amount refund or void can carry a settled status. It is not a second payment.
+  assert.equal(decide({ transactionType: "refundTransaction", refTransId: "122" }), "nonpayment");
+  assert.equal(decide({ transactionType: "refundTransaction", status: "refundSettledSuccessfully" }), "nonpayment");
+  assert.equal(decide({ status: "refundPendingSettlement" }), "nonpayment");
+  assert.equal(decide({ status: "refundSettledSuccessfully" }), "nonpayment");
+  assert.equal(decide({ transactionType: "voidTransaction", status: "capturedPendingSettlement", refTransId: "122" }), "nonpayment");
+  assert.equal(decide({ status: "voided" }), "unpaid");
+  // A refund for less than the checkout is in bounds and still not a payment. A larger one is refused.
+  assert.equal(decide({
+    transactionType: "refundTransaction", status: "refundSettledSuccessfully",
+    amountMinor: 400, authAmountMinor: 400, settleAmountMinor: 400,
+  }), "nonpayment");
+  assert.throws(() => decide({
+    transactionType: "refundTransaction", amountMinor: 4000, authAmountMinor: 4000, settleAmountMinor: 4000,
+  }), /amount_or_currency_mismatch/);
+  // Settled for less than authorized: not confirmed. Settled for more, or for nothing, is refused.
+  assert.equal(decide({
+    transactionType: "priorAuthCaptureTransaction", status: "capturedPendingSettlement", settleAmountMinor: 600,
+  }), "partial");
+  assert.equal(decide({ settleAmountMinor: null, status: "capturedPendingSettlement" }), "paid");
+  assert.throws(() => decide({ settleAmountMinor: 2000 }), /amount_or_currency_mismatch/);
+  assert.throws(() => decide({ settleAmountMinor: 0 }), /amount_or_currency_mismatch/);
+  assert.throws(() => decide({ authAmountMinor: 0, amountMinor: 0, settleAmountMinor: null }), /amount_or_currency_mismatch/);
+  for (const minor of ["", "0", "00", "01200", "12.00", "1e3", "-1200", "9007199254740993"]) {
+    assert.throws(() => decide({}, minor), /amount_or_currency_mismatch/, minor);
+  }
+  // The same refund decides the same way every time.
+  assert.equal(decide({ transactionType: "refundTransaction", refTransId: "122" }), "nonpayment");
+  const gateway = createAuthorizeNetGateway({
+    ...credentials,
+    transport: { request: async () => ({
+      messages: { resultCode: "Ok" },
+      transaction: {
+        transId: "802", refTransId: 801, responseCode: 1, transactionType: "refundTransaction",
+        transactionStatus: "refundSettledSuccessfully", authAmount: "12.00", settleAmount: "12.00",
+      },
+    }) },
+  });
+  const refund = await gateway.getTransaction("802");
+  assert.equal(refund.transactionType, "refundTransaction");
+  assert.equal(refund.refTransId, "801");
+  assert.equal(transactionOutcome(refund, { minor: "1200", currency: "USD" }), "nonpayment");
 });
 
 test("a lost creation response remains retryable unknown and never fabricates a session", async () => {
@@ -744,7 +825,7 @@ test("the pay page route posts the token without putting it in a URL", async () 
   const csp = response.headers.get("content-security-policy");
   assert.match(csp, /default-src 'none'/);
   assert.match(csp, /script-src 'sha256-[A-Za-z0-9+/=]+'/);
-  assert.match(csp, /form-action https:\/\/test\.authorize\.net https:\/\/accept\.authorize\.net/);
+  assert.match(csp, /form-action https:\/\/test\.authorize\.net;/);
   assert.match(csp, /frame-ancestors 'none'/);
   const html = await response.text();
   assert.match(html, /<form method="post" action="https:\/\/test\.authorize\.net\/payment\/payment">/);

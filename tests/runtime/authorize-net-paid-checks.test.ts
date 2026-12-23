@@ -1,4 +1,4 @@
-import { env, runInDurableObject } from "cloudflare:test";
+import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { expect, test } from "vitest";
 import { buildAuthorizeNetInvoiceReference } from "../../src/authorize-net/checkout";
 
@@ -39,8 +39,8 @@ async function notice(invoiceNumber: string, transactionId: string) {
   return { payload, signature: `sha512=${digest}`, notificationId };
 }
 
-/** One Authorize.net store: its connection, owned by `owner`, and one checkout with two notified tries and no lookup yet. */
-async function store() {
+/** One Authorize.net store and a checkout with notified tries and no lookup yet. */
+async function store(transactionIds = ["101", "102"]) {
   const siteId = crypto.randomUUID();
   const owner = { accountId: "synthetic-owner", siteId };
   const invoiceNumber = await buildAuthorizeNetInvoiceReference(siteId, attemptId);
@@ -52,7 +52,7 @@ async function store() {
       bindingRef, owner, mode: "test", providerId: "authorize_net", startedAt: Date.now(), stripeAccountId: null, authorizeNetMerchantId: "synthetic-merchant",
     }));
     sql.exec("INSERT INTO authorize_net_attempts (attempt_id,value) VALUES (?,?)", attemptId, JSON.stringify({
-      token: "t", transactionId: "102", transactionIds: ["101", "102"], createdAt: now, expiresAt: now + 1860, tokenAt: now,
+      token: "t", transactionId: transactionIds.at(-1), transactionIds, createdAt: now, expiresAt: now + 1860, tokenAt: now,
       bindingRef, siteId, amountMinor: "1200", currency: "USD", sessionId,
       redirectUrl: `https://payments.example.invalid/v1/pay/authorize-net/${siteId}/${sessionId}`,
       returnUrl: "https://store.example/checkout/success", cancelUrl: "https://store.example/checkout",
@@ -63,7 +63,7 @@ async function store() {
 
 /** Authorize.net in the test: 101 is paid; 102 is paid too, but unreadable while `down` holds. */
 function authorizeNet(invoiceNumber: string) {
-  const state = { down: true, reads: [] as string[] };
+  const state = { down: true, reads: [] as string[], settleAmount: undefined as string | undefined };
   const originalFetch = globalThis.fetch;
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input instanceof Request ? input.url : input);
@@ -72,7 +72,7 @@ function authorizeNet(invoiceNumber: string) {
     state.reads.push(transId);
     if (transId === "102" && state.down) return new Response("unavailable", { status: 503 });
     return Response.json({ messages: { resultCode: "Ok" }, transaction: { transId, responseCode: 1, transactionStatus: "capturedPendingSettlement",
-      authAmount: "12.00", order: { invoiceNumber } } });
+      authAmount: "12.00", settleAmount: state.settleAmount, order: { invoiceNumber } } });
   }) as typeof fetch;
   return { state, restore: () => { globalThis.fetch = originalFetch; } };
 }
@@ -88,6 +88,35 @@ async function asAuthorizeNet<T>(stub: DurableObjectStub, fn: (object: Instance)
 }
 
 const refusal = (call: Promise<unknown>) => call.then(value => ({ value }), (error: unknown) => ({ error: error instanceof Error ? error.message : String(error) }));
+
+test("a checkout with unreadable settlement details stays unconfirmed until a corrected lookup", async () => {
+  const { owner, invoiceNumber, stub } = await store(["101"]);
+  const provider = authorizeNet(invoiceNumber);
+  const read = () => asAuthorizeNet(stub, async object => {
+    const outcome = await object.lookup(owner, request);
+    const sql = object.ctx.storage.sql;
+    return { outcome, rows: sql.exec("SELECT amount_minor FROM paid_test_checkouts WHERE attempt_id=?", attemptId).toArray() };
+  });
+  try {
+    provider.state.settleAmount = "not-a-number";
+    const first = await read();
+    expect(first).toEqual({ outcome: { outcome: "unknown" }, rows: [] });
+    expect(provider.state.reads).toEqual(["101"]);
+
+    await evictDurableObject(stub);
+    provider.state.settleAmount = "12.0000";
+    const corrected = await read();
+    expect(corrected.outcome).toMatchObject({ outcome: "paid", paymentId: "101", session: { sessionId }, total: request.total });
+    expect(corrected.rows).toEqual([{ amount_minor: "1200" }]);
+    expect(provider.state.reads).toEqual(["101", "101"]);
+
+    await evictDurableObject(stub);
+    expect(await read()).toEqual(corrected);
+    expect(provider.state.reads).toEqual(["101", "101"]);
+  } finally {
+    provider.restore();
+  }
+});
 
 test("a try Authorize.net could not answer for is read again later, so a second payment still reaches the owner", async () => {
   const { owner, invoiceNumber, stub } = await store();

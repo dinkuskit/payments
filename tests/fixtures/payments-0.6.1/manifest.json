@@ -1,0 +1,64 @@
+{
+  "id": "dinkus-payments",
+  "version": "0.6.1",
+  "declaredAccess": {
+    "network": {
+      "request": {
+        "allowedHosts": [
+          "dinkuskit.com",
+          "payments.dinkuskit.com"
+        ]
+      }
+    }
+  },
+  "capabilities": [
+    "network:request"
+  ],
+  "allowedHosts": [
+    "dinkuskit.com",
+    "payments.dinkuskit.com"
+  ],
+  "storage": {},
+  "hooks": [
+    "plugin:uninstall"
+  ],
+  "routes": [
+    {
+      "name": "admin",
+      "methods": [
+        "POST"
+      ],
+      "public": false,
+      "permission": "plugins:manage"
+    },
+    {
+      "name": "store-proof",
+      "methods": [
+        "GET"
+      ],
+      "request": {
+        "body": "none"
+      },
+      "response": "raw",
+      "public": true
+    }
+  ],
+  "admin": {
+    "settingsSchema": {
+      "registry_session": {
+        "label": "Payments Registry session",
+        "description": "Encrypted Payments Connect session and this plugin's DinkusKit store key. Managed by Connect; don't change it here.",
+        "type": "secret"
+      }
+    },
+    "pages": [
+      {
+        "path": "/status",
+        "label": "Payment settings",
+        "icon": "currency-circle-dollar",
+        "group": "Store"
+      }
+    ],
+    "widgets": []
+  }
+}

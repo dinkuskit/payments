@@ -9,10 +9,7 @@ import {
   betaRegistryInstallationIdentity,
   isAcceptedRegistryPluginId,
   makeRegistryPluginId,
-  parsePaymentsCallbackUri,
-  registryCallbackPath,
   registryInstallationIdentity,
-  registryProofPath,
   resolveRegistryInstallationIdentity,
   type InstalledRegistryPluginId,
   type RegistryInstallationIdentity,
@@ -35,14 +32,9 @@ export {
   betaRegistryInstallationIdentity,
   isAcceptedRegistryPluginId,
   makeRegistryPluginId,
-  parsePaymentsCallbackUri,
-  registryCallbackPath,
   registryInstallationIdentity,
-  registryProofPath,
   resolveRegistryInstallationIdentity,
 };
-
-export * from "./setup-journey.js";
 
 export type RegistryRouteDeclaration = {
   name: string;

@@ -1,5 +1,11 @@
 # Registry setup and proof
 
+> **Plugins up to v0.6.1 only.** The plugin no longer has hosted Connect: it takes
+> the store's own keys and calls no DinkusKit.com host
+> ([decision 042](CHARTER.md#product-boundary), [Direct Stripe](direct-stripe.md),
+> [Direct Authorize.net](direct-authorize-net.md)). This page stays for the hosted
+> service and for stores that have not updated.
+
 The local `dinkus-payments` candidate presents an authenticated **Payment setup**
 page with **Connect payments** and **Place a test order** steps. Connect starts
 shared-store v2 account consent. The website reads the short-lived public
@@ -176,6 +182,12 @@ itself proof of the historical production exception. No resource limit or
 encryption, signature, binding, or race guard is changed.
 
 ## Setup status request budget (0.2.5 preparation)
+
+The page now makes one more call than the counts below: it first reads whether
+the store has its own Stripe or Authorize.net keys ([Direct Stripe](direct-stripe.md),
+[Direct Authorize.net](direct-authorize-net.md)). With one
+saved, it makes no DinkusKit.com call at all. EmDash 1.5 to 1.7.1 allow 30 calls
+per request.
 
 The setup action verifies the stored session once, then reuses that verified
 authority for the same invocation's status read. Its control-state rechecks

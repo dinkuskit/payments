@@ -9,6 +9,7 @@
   },
   "include": [
     "src/plugin.ts",
+    "src/direct/**/*.ts",
     "src/registry/**/*.ts"
   ],
   "exclude": []

@@ -1,0 +1,29 @@
+{
+  // Test only. `storage` and `host_proof_key` must equal the real manifest's;
+  // tests/direct-ledger.test.mjs checks that.
+  "$schema": "../../../node_modules/@emdash-cms/plugin-cli/schemas/emdash-plugin.schema.json",
+  "slug": "direct-ledger-fixture",
+  "license": "MIT",
+  "publisher": "did:plc:ekk4pjmkh3k3ql2kfoex3qt4",
+  "author": { "name": "DinkusKit" },
+  "security": { "url": "https://github.com/dinkuskit/payments/security" },
+  "name": "Direct ledger fixture",
+  "description": "Runs src/direct inside EmDash's plugin sandbox for tests.",
+  "capabilities": [],
+  "allowedHosts": [],
+  "storage": {
+    "attempts": { "indexes": ["dueAt", "paymentId", "reason", "updatedAt"], "uniqueIndexes": ["invoiceRef"] },
+    "ledger": { "indexes": ["dueAt", "orderId"] },
+    "operations": { "indexes": ["dueAt", "orderId"], "uniqueIndexes": ["refundRef"] },
+    "cursors": { "indexes": [] }
+  },
+  "admin": {
+    "settingsSchema": {
+      "host_proof_key": {
+        "label": "Store proof key",
+        "description": "Encrypted key that lets Payments and Commerce trust each other's payment records. Managed by your store; don't change it here.",
+        "type": "secret"
+      }
+    }
+  }
+}

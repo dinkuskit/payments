@@ -6,9 +6,16 @@
     "network:request"
   ],
   "allowedHosts": [
-    "dinkuskit.com",
-    "payments.dinkuskit.com"
+    "api.stripe.com",
+    "api.authorize.net",
+    "apitest.authorize.net"
   ],
+  "storage": {
+    "attempts": { "indexes": ["dueAt", "paymentId", "reason", "updatedAt"], "uniqueIndexes": ["invoiceRef"] },
+    "ledger": { "indexes": ["dueAt", "orderId"] },
+    "operations": { "indexes": ["dueAt", "orderId"], "uniqueIndexes": ["refundRef"] },
+    "cursors": { "indexes": [] }
+  },
   "admin": {
     "pages": [
       {
@@ -19,21 +26,26 @@
       }
     ],
     "settingsSchema": {
-      "registry_session": {
-        "label": "Payments Registry session",
-        "description": "Encrypted Payments Connect session and this plugin's DinkusKit store key. Managed by Connect; don't change it here.",
+      "host_proof_key": {
+        "label": "Store proof key",
+        "description": "Encrypted key that lets Payments and Commerce trust each other's payment records. Managed by your store; don't change it here.",
+        "type": "secret"
+      },
+      "provider_keys": {
+        "label": "Payment provider keys",
+        "description": "Encrypted Stripe or Authorize.net keys. Set them on the Payment settings page; don't change them here.",
         "type": "secret"
       }
     }
   },
   "name": "DinkusKit Payments",
-  "description": "Connect Stripe to DinkusKit Commerce and check payment readiness from your EmDash admin.",
+  "description": "Take payments for DinkusKit Commerce with your own Stripe or Authorize.net account.",
   "keywords": [
     "payments",
     "stripe",
+    "authorize.net",
     "checkout",
-    "ecommerce",
-    "payment setup"
+    "ecommerce"
   ],
   "sections": {
     "description": { "file": "./docs/registry/description.md" },
@@ -50,7 +62,7 @@
   "publisher": "did:plc:ekk4pjmkh3k3ql2kfoex3qt4",
   "author": {
     "name": "DinkusKit",
-    "url": "https://dinkuskit.com"
+    "url": "https://github.com/dinkuskit"
   },
   "security": {
     "url": "https://github.com/dinkuskit/payments/security"

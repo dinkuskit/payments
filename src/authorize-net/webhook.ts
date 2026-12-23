@@ -1,17 +1,7 @@
+import { assertMerchantReturnUrl, parseAnetSignature, verifyAnetSignature } from "./accept-hosted-guard.js";
 import { AuthorizeNetError, type AuthorizeNetTransaction } from "./checkout.js";
 
 export class AuthorizeNetWebhookError extends Error {}
-
-function hex(bytes: ArrayBuffer): string {
-  return [...new Uint8Array(bytes)].map(value => value.toString(16).padStart(2, "0")).join("");
-}
-
-function equalBytes(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let difference = 0;
-  for (let index = 0; index < a.length; index++) difference |= a.charCodeAt(index) ^ b.charCodeAt(index);
-  return difference === 0;
-}
 
 export interface AuthorizeNetWebhookEvent {
   readonly id: string;
@@ -63,22 +53,21 @@ export async function verifyAuthorizeNetWebhook(
   payload: Uint8Array,
   signature: string,
   signatureKey: string,
-  eventId: string,
+  /** From `X-ANET-Notification-Id`. Authorize.net does not document that header, so a caller may have none. */
+  eventId: string | undefined,
   seenEventIds: Set<string>,
 ): Promise<AuthorizeNetWebhookEvent> {
   if (!(payload instanceof Uint8Array)) throw new AuthorizeNetWebhookError("raw_payload_required");
   if (!signatureKey) throw new AuthorizeNetWebhookError("missing_signature_key");
-  if (!/^sha512=[0-9a-f]{128}$/i.test(signature)) throw new AuthorizeNetWebhookError("invalid_signature");
-  if (!/^[-A-Za-z0-9_:.]{1,200}$/.test(eventId)) throw new AuthorizeNetWebhookError("invalid_event_id");
-  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(signatureKey), { name: "HMAC", hash: "SHA-512" }, false, ["sign"]);
-  const expected = `sha512=${hex(await crypto.subtle.sign("HMAC", key, payload))}`;
-  if (!equalBytes(expected.toLowerCase(), signature.toLowerCase())) throw new AuthorizeNetWebhookError("invalid_signature");
+  if (!parseAnetSignature(signature)) throw new AuthorizeNetWebhookError("invalid_signature");
+  if (eventId !== undefined && !/^[-A-Za-z0-9_:.]{1,200}$/.test(eventId)) throw new AuthorizeNetWebhookError("invalid_event_id");
+  if (!await verifyAnetSignature(payload, signature, signatureKey)) throw new AuthorizeNetWebhookError("invalid_signature");
 
   let parsed: unknown;
   try { parsed = JSON.parse(new TextDecoder().decode(payload)); }
   catch { throw new AuthorizeNetWebhookError("invalid_payload"); }
   const notificationId = signedNotificationId(parsed);
-  if (notificationId !== eventId) throw new AuthorizeNetWebhookError("notification_id_mismatch");
+  if (eventId !== undefined && notificationId !== eventId) throw new AuthorizeNetWebhookError("notification_id_mismatch");
   if (seenEventIds.has(notificationId)) throw new AuthorizeNetWebhookError("replayed_event");
   const { transactionId, invoiceReference } = noticeFields(parsed as Record<string, unknown>);
   return { id: notificationId, payload: parsed, transaction: null, invoiceReference, transactionId };
@@ -103,11 +92,11 @@ export function verifyAuthorizeNetReturn(input: {
   amount: string;
   currency: string;
 }): { transactionId: string; amount: string; currency: "USD" } {
-  const actual = new URL(input.requestUrl);
   const expected = new URL(input.configuredUrl);
-  if (actual.protocol !== "https:" || actual.origin !== expected.origin || actual.pathname !== expected.pathname) {
-    throw new AuthorizeNetError("forged_return_url");
-  }
+  let actual: URL;
+  try { actual = assertMerchantReturnUrl(input.requestUrl, [expected.origin]); }
+  catch { throw new AuthorizeNetError("forged_return_url"); }
+  if (actual.pathname !== expected.pathname) throw new AuthorizeNetError("forged_return_url");
   if (!/^[0-9]+$/.test(input.transactionId) || input.currency !== "USD" || !/^[0-9]+(?:\.[0-9]{1,2})?$/.test(input.amount)) {
     throw new AuthorizeNetError("invalid_return");
   }
