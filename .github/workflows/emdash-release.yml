@@ -219,6 +219,7 @@ jobs:
           PUBLISHER_DID: ${{ steps.prepare.outputs.publisher-did }}
           EMDASH_RELEASE_SELECTOR: ${{ steps.prepare.outputs.selector }}
           BUNDLE_FILE: ${{ steps.prepare.outputs.bundle-file }}
+          EMDASH_ALREADY_PUBLISHED: ${{ steps.registry-check.outputs.already_published }}
         run: |
           set -euo pipefail
           node .github/scripts/verify-registry-release.mjs \

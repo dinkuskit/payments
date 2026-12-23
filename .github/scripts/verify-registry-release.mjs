@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 const DEFAULT_REGISTRY_URL = "https://emdash-registry.pages.dev";
 const RELEASE_COLLECTION = "com.emdashcms.experimental.package.release";
 const BASE32_ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
+const MULTIHASH_CHECKSUM_PATTERN = /^b[a-z2-7]{50,}$/;
 
 export function computePackageChecksum(bytes) {
   const digest = createHash("sha256").update(bytes).digest();
@@ -39,8 +40,17 @@ export function recordMatches(value, expected) {
   if (!artifact || typeof artifact !== "object") {
     reasons.push("artifacts.package is missing");
   } else {
-    if (artifact.checksum !== expected.checksum) reasons.push("package checksum differs");
-    if (artifact.blob?.size !== expected.size) reasons.push("package blob size differs");
+    if (expected.alreadyPublished) {
+      if (typeof artifact.checksum !== "string" || !MULTIHASH_CHECKSUM_PATTERN.test(artifact.checksum)) {
+        reasons.push("package checksum is invalid");
+      }
+      if (!Number.isInteger(artifact.blob?.size) || artifact.blob.size <= 0) {
+        reasons.push("package blob size is invalid");
+      }
+    } else {
+      if (artifact.checksum !== expected.checksum) reasons.push("package checksum differs");
+      if (artifact.blob?.size !== expected.size) reasons.push("package blob size differs");
+    }
     if (artifact.blob?.mimeType !== "application/gzip") reasons.push("package blob is not gzip");
   }
   if (expected.media) {
@@ -107,17 +117,18 @@ export async function fetchReleaseRecord(pds, publisherDid, slug, version, fetch
   return record;
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv, env = process.env) {
   const options = {
-    registryUrl: process.env.EMDASH_REGISTRY_URL || DEFAULT_REGISTRY_URL,
-    slug: process.env.EMDASH_PLUGIN_SLUG || undefined,
-    version: process.env.RELEASE_VERSION || undefined,
-    publisherDid: process.env.PUBLISHER_DID || undefined,
-    selector: process.env.EMDASH_RELEASE_SELECTOR || undefined,
-    bundleFile: process.env.BUNDLE_FILE || undefined,
+    registryUrl: env.EMDASH_REGISTRY_URL || DEFAULT_REGISTRY_URL,
+    slug: env.EMDASH_PLUGIN_SLUG || undefined,
+    version: env.RELEASE_VERSION || undefined,
+    publisherDid: env.PUBLISHER_DID || undefined,
+    selector: env.EMDASH_RELEASE_SELECTOR || undefined,
+    bundleFile: env.BUNDLE_FILE || undefined,
     mediaManifest: undefined,
-    attempts: Number.parseInt(process.env.VERIFY_ATTEMPTS || "20", 10),
-    delayMs: Number.parseInt(process.env.VERIFY_DELAY_MS || "15000", 10),
+    alreadyPublished: env.EMDASH_ALREADY_PUBLISHED === "true",
+    attempts: Number.parseInt(env.VERIFY_ATTEMPTS || "20", 10),
+    delayMs: Number.parseInt(env.VERIFY_DELAY_MS || "15000", 10),
   };
 
   const positionals = [];
@@ -158,6 +169,14 @@ function parseArgs(argv) {
       index += 1;
     } else if (arg === "--media-manifest") {
       options.mediaManifest = argv[++index];
+    } else if (arg === "--already-published") {
+      options.alreadyPublished = true;
+    } else if (arg.startsWith("--already-published=")) {
+      const flagValue = arg.slice("--already-published=".length);
+      if (flagValue !== "true" && flagValue !== "false") {
+        throw new Error(`Invalid --already-published value "${flagValue}". Expected "true" or "false".`);
+      }
+      options.alreadyPublished = flagValue === "true";
     } else if (arg.startsWith("--attempts=")) {
       options.attempts = Number.parseInt(arg.slice("--attempts=".length), 10);
     } else if (arg === "--delay-ms") {
@@ -230,6 +249,7 @@ async function verifyPdsRelease({
   version,
   bundleFile,
   mediaManifest,
+  alreadyPublished = false,
   attempts,
   delayMs,
   fetchImpl = fetch,
@@ -240,6 +260,7 @@ async function verifyPdsRelease({
     version,
     checksum: computePackageChecksum(bytes),
     size: bytes.byteLength,
+    alreadyPublished,
     ...(mediaManifest ? { media: await expectedListingMedia(mediaManifest) } : {}),
   };
   const pds = await resolvePdsEndpoint(publisherDid, fetchImpl);
@@ -249,8 +270,9 @@ async function verifyPdsRelease({
     if (record) {
       const result = recordMatches(record.value, expected);
       if (result.ok) {
+        const verifiedChecksum = alreadyPublished ? record.value.artifacts.package.checksum : expected.checksum;
         console.log(
-          `registry_release_verified=${slug}@${version} uri=${record.uri} cid=${record.cid} checksum=${expected.checksum}`,
+          `registry_release_verified=${slug}@${version} uri=${record.uri} cid=${record.cid} checksum=${verifiedChecksum}${alreadyPublished ? " mode=already_published" : ""}`,
         );
         return;
       }
@@ -308,16 +330,24 @@ async function verifyRegistryHttp({ registryUrl, slug, version, attempts, delayM
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const { registryUrl, slug, version, publisherDid, bundleFile, mediaManifest, attempts, delayMs } = parseArgs(
-    process.argv.slice(2),
-  );
+  const { registryUrl, slug, version, publisherDid, bundleFile, mediaManifest, alreadyPublished, attempts, delayMs } =
+    parseArgs(process.argv.slice(2));
 
   if (!slug || !version) {
     throw new Error("Both --slug and --version (or <publisher-did> <slug@version> <bundle-file>) are required.");
   }
 
   if (publisherDid && bundleFile) {
-    await verifyPdsRelease({ publisherDid, slug, version, bundleFile, mediaManifest, attempts, delayMs });
+    await verifyPdsRelease({
+      publisherDid,
+      slug,
+      version,
+      bundleFile,
+      mediaManifest,
+      alreadyPublished,
+      attempts,
+      delayMs,
+    });
   } else {
     await verifyRegistryHttp({ registryUrl, slug, version, attempts, delayMs });
   }

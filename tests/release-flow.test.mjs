@@ -20,6 +20,7 @@ import {
 } from "../.github/scripts/publish-pkg-pr-new.mjs";
 import {
   computePackageChecksum,
+  parseArgs as parseVerifyRegistryArgs,
   parseSelector,
   recordMatches,
   resolvePdsEndpoint,
@@ -836,10 +837,83 @@ test("the Registry job verifies an already-listed version instead of skipping th
   const verifyStep = workflow.split("      - name: Verify release is indexed in EmDash Registry\n")[1]?.split("      - name:")[0];
   assert.ok(verifyStep, "missing verify step");
   assert.doesNotMatch(verifyStep, /^\s+if:/m);
+  assert.match(verifyStep, /EMDASH_ALREADY_PUBLISHED:\s*\$\{\{\s*steps\.registry-check\.outputs\.already_published\s*\}\}/);
   const release = await readFile(join(repositoryRoot, ".github/workflows/release.yml"), "utf8");
   const job = release.split("\n  publish-emdash:\n")[1]?.split("\n  # A beta that")[0];
   assert.match(job, /needs: release-tag\n/);
   assert.doesNotMatch(job, /^ {4}if:/m);
+});
+
+test("verify-registry-release allows archive mtime drift only when alreadyPublished is true while still checking record integrity and media", () => {
+  const expectedChecksum = computePackageChecksum(Buffer.from("fresh-pack-tarball"));
+  const publishedChecksum = computePackageChecksum(Buffer.from("earlier-published-tarball"));
+  const iconChecksum = computePackageChecksum(Buffer.from("icon-png-bytes"));
+  const record = {
+    $type: "com.emdashcms.experimental.package.release",
+    package: "dinkus-payments-beta",
+    version: "0.7.0-beta.1",
+    artifacts: {
+      package: {
+        checksum: publishedChecksum,
+        blob: { size: 42_000, mimeType: "application/gzip" },
+      },
+      icon: {
+        checksum: iconChecksum,
+        blob: { size: 14, mimeType: "image/png" },
+      },
+    },
+  };
+  const expected = {
+    slug: "dinkus-payments-beta",
+    version: "0.7.0-beta.1",
+    checksum: expectedChecksum,
+    size: 42_010,
+    media: {
+      icon: [{ checksum: iconChecksum, size: 14, contentType: "image/png" }],
+    },
+  };
+
+  // Fresh publish still enforces exact archive bytes.
+  const strictRes = recordMatches(record, expected);
+  assert.equal(strictRes.ok, false);
+  assert.deepEqual(strictRes.reasons, ["package checksum differs", "package blob size differs"]);
+
+  // Retry of an already-published version accepts archive byte drift when slug, version, gzip multihash, and media match.
+  const retryRes = recordMatches(record, { ...expected, alreadyPublished: true });
+  assert.deepEqual(retryRes, { ok: true, reasons: [] });
+
+  // Retry still rejects invalid checksum, non-positive size, wrong mimeType, wrong version, or media mismatch.
+  const badRes = recordMatches(
+    {
+      ...record,
+      version: "0.7.0-beta.2",
+      artifacts: {
+        package: {
+          checksum: "invalid",
+          blob: { size: 0, mimeType: "application/octet-stream" },
+        },
+        icon: {
+          checksum: "wrong",
+          blob: { size: 14, mimeType: "image/png" },
+        },
+      },
+    },
+    { ...expected, alreadyPublished: true },
+  );
+  assert.equal(badRes.ok, false);
+  assert.ok(badRes.reasons.includes('version is "0.7.0-beta.2"'));
+  assert.ok(badRes.reasons.includes("package checksum is invalid"));
+  assert.ok(badRes.reasons.includes("package blob size is invalid"));
+  assert.ok(badRes.reasons.includes("package blob is not gzip"));
+  assert.ok(badRes.reasons.includes("icon[0] media differs"));
+
+  // parseArgs handles env and CLI flags cleanly.
+  assert.equal(parseVerifyRegistryArgs([], {}).alreadyPublished, false);
+  assert.equal(parseVerifyRegistryArgs([], { EMDASH_ALREADY_PUBLISHED: "true" }).alreadyPublished, true);
+  assert.equal(parseVerifyRegistryArgs([], { EMDASH_ALREADY_PUBLISHED: "false" }).alreadyPublished, false);
+  assert.equal(parseVerifyRegistryArgs(["--already-published"], {}).alreadyPublished, true);
+  assert.equal(parseVerifyRegistryArgs(["--already-published=false"], { EMDASH_ALREADY_PUBLISHED: "true" }).alreadyPublished, false);
+  assert.throws(() => parseVerifyRegistryArgs(["--already-published=maybe"], {}), /Invalid --already-published value/);
 });
 
 test("prepareRegistryWorkspace stages isolated beta and stable manifests without mutating repo root", async () => {
