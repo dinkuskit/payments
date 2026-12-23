@@ -21,6 +21,7 @@ import {
 import {
   archivesHaveIdenticalContents,
   computePackageChecksum,
+  fetchReleaseBlob,
   parseArgs as parseVerifyRegistryArgs,
   parseSelector,
   recordMatches,
@@ -1021,6 +1022,63 @@ test("verify-registry-release verifies unpacked archive contents on already-publ
   });
   assert.equal(badMediaRes.ok, false);
   assert.ok(badMediaRes.reasons.includes("icon[0] media differs"));
+
+  // 7. fetchReleaseBlob enforces the 5 MiB compressed limit incrementally and cancels oversized streams immediately.
+  let chunksPulled = 0;
+  let streamCancelled = false;
+  const oversizedStream = new ReadableStream({
+    pull(controller) {
+      chunksPulled += 1;
+      controller.enqueue(new Uint8Array(1024 * 1024)); // 1 MiB per chunk, no Content-Length
+    },
+    cancel() {
+      streamCancelled = true;
+    },
+  });
+  await assert.rejects(
+    () =>
+      fetchReleaseBlob(
+        "https://pds.example",
+        "did:plc:ekk4pjmkh3k3ql2kfoex3qt4",
+        "bafkreioversized",
+        async () => new Response(oversizedStream, { status: 200 }),
+      ),
+    /exceeds 5242880 bytes/,
+  );
+  assert.equal(streamCancelled, true);
+  assert.ok(chunksPulled <= 7, `expected early cancellation near 5 MiB, pulled ${chunksPulled} MiB chunks`);
+
+  // And Content-Length > 5 MiB cancels before pulling chunks.
+  let headerChunksPulled = 0;
+  let headerStreamCancelled = false;
+  const headerOversizedStream = new ReadableStream(
+    {
+      pull(controller) {
+        headerChunksPulled += 1;
+        controller.enqueue(new Uint8Array(16));
+      },
+      cancel() {
+        headerStreamCancelled = true;
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  await assert.rejects(
+    () =>
+      fetchReleaseBlob(
+        "https://pds.example",
+        "did:plc:ekk4pjmkh3k3ql2kfoex3qt4",
+        "bafkreioversizedheader",
+        async () =>
+          new Response(headerOversizedStream, {
+            status: 200,
+            headers: { "content-length": String(6 * 1024 * 1024) },
+          }),
+      ),
+    /exceeds 5242880 bytes/,
+  );
+  assert.equal(headerStreamCancelled, true);
+  assert.equal(headerChunksPulled, 0);
 
   // parseArgs handles env and CLI flags cleanly.
   assert.equal(parseVerifyRegistryArgs([], {}).alreadyPublished, false);

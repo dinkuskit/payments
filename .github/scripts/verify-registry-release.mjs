@@ -117,7 +117,41 @@ export async function fetchReleaseBlob(pds, publisherDid, cid, fetchImpl = fetch
   url.searchParams.set("cid", cid);
   const response = await fetchImpl(url);
   if (!response.ok) throw new Error(`getBlob failed with HTTP ${response.status}`);
-  const bytes = Buffer.from(await response.arrayBuffer());
+
+  const contentLengthHeader = response.headers?.get?.("content-length");
+  if (contentLengthHeader !== null && contentLengthHeader !== undefined) {
+    const declaredLength = Number.parseInt(contentLengthHeader, 10);
+    if (Number.isFinite(declaredLength) && declaredLength > MAX_COMPRESSED_BUNDLE_BYTES) {
+      await response.body?.cancel?.().catch(() => {});
+      throw new Error(`getBlob response exceeds ${MAX_COMPRESSED_BUNDLE_BYTES} bytes`);
+    }
+  }
+
+  let bytes;
+  if (response.body && typeof response.body.getReader === "function") {
+    const reader = response.body.getReader();
+    const chunks = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+        totalBytes += chunk.byteLength;
+        if (totalBytes > MAX_COMPRESSED_BUNDLE_BYTES) {
+          await reader.cancel().catch(() => {});
+          throw new Error(`getBlob response exceeds ${MAX_COMPRESSED_BUNDLE_BYTES} bytes`);
+        }
+        chunks.push(chunk);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    bytes = Buffer.concat(chunks, totalBytes);
+  } else {
+    bytes = Buffer.from(await response.arrayBuffer());
+  }
+
   if (bytes.byteLength === 0 || bytes.byteLength > MAX_COMPRESSED_BUNDLE_BYTES) {
     throw new Error(`getBlob returned invalid bundle size: ${bytes.byteLength}`);
   }
