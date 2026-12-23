@@ -9,49 +9,40 @@ churn outside Commerce core.
 
 The organization [vision](https://github.com/dinkuskit/.github/blob/main/VISION.md)
 and [scope and planning](https://github.com/dinkuskit/.github/blob/main/ROADMAP.md)
-set the direction of independently useful tools. The current implementation
-still connects through Commerce. The [charter](docs/CHARTER.md#product-boundary)
-already records `payments-standalone-direction-042` (locked October 25, 2026,
-**not yet built**): optional Commerce, a small Sales list and Buy button when
-Commerce is absent, and hosted Connect or an owner-held provider-key path.
-Commerce's connection disables the standalone order list. The accepted work
-waits until the existing store is selling; this alignment does not start it
-([decision PR #88](https://github.com/dinkuskit/payments/pull/88)).
+set the direction of independently useful tools.
 
-Before Stripe setup, the owner picks the store's **Business country** on Payment
-settings from Stripe's supported countries; it is saved before the Stripe account
-is created and fixed after that, in test and live alike, with no operator list
-([Business country](docs/business-country.md), `payments-business-country-047`).
-Authorize.net stores are never asked.
+**Merchant-owned keys are the default.** The plugin takes the store's own Stripe
+key or Authorize.net keys and talks straight to that provider. It needs no
+`*.dinkuskit.com` host to set up, pay, refund or reconcile: its allowed hosts are
+`api.stripe.com`, `api.authorize.net` and `apitest.authorize.net`. Hosted Connect
+was removed from the plugin after v0.6.1. The owner approved this by reopening
+`payments-standalone-direction-042` on December 22, 2026
+([charter](docs/CHARTER.md#product-boundary)).
 
-Owners who already have Stripe use the same Stripe setup flow:
-Stripe's networked onboarding lets them sign in and reuse their verified
-business details and bank, and the store gets its own Stripe account under the
-same login. Payments does not attach an existing account through Connect OAuth,
-which Stripe no longer recommends and which needs Accounts v1
-(`payments-existing-stripe-account-046`; research in
-[issue #89](https://github.com/dinkuskit/payments/issues/89) and
-[PR #90](https://github.com/dinkuskit/payments/pull/90)). Letting one business
-share an account across several sites stays a separate, unbuilt question.
+The same decision keeps Commerce optional: a small Sales list and Buy button when
+Commerce is absent, off whenever it is connected. That part is **not built**.
 
-The hosted flow's no-pasted-key rule does not remove decision 042's standalone
-owner-key option. Immutable bindings preserve payment history; they do not by
-themselves decide whether a merchant can later leave or change providers.
-These are reconciliation boundaries for the existing proposal, not new locks
-or claims of implemented migration support.
+The hosted service stays in this repository for stores on v0.6.1 or older. Its
+[business country](docs/business-country.md) choice and its Stripe setup apply to
+those stores only. Research on attaching existing Stripe accounts through Connect
+is in [issue #89](https://github.com/dinkuskit/payments/issues/89) and
+[PR #90](https://github.com/dinkuskit/payments/pull/90); with own keys the
+question does not come up.
 
 ## Status
 
-Local hosted-connection and Checkout Session adapter. The package name is
-reserved as `@dinkuskit/payments`, the EmDash plugin ID is `dinkus-payments`,
-and package metadata and plugin manifests are aligned for public `0.2.0` release
-preparation while remaining unpublished. The service includes persistent
-account bindings, a readiness gate for new checkout, an existing-binding read
-for reconciliation, Stripe hosted Checkout Sessions, and raw-byte webhook
-verification that only wakes lookup. Its Worker is limited to test mode.
-Actual package publication, Registry release, service deployment, and live
-payment traffic have not occurred and remain separate human approval gates;
-there is no production compatibility promise yet.
+The plugin keeps the store's keys encrypted, sets up the provider's webhook, and
+gives the store's own code private `settlement/*` routes: start a checkout, check
+it, pass on a webhook, refund or void, run the schedule, and acknowledge. The store
+hands Commerce signed evidence of what the provider confirmed
+([Direct Stripe](docs/direct-stripe.md),
+[Direct Authorize.net](docs/direct-authorize-net.md)).
+
+This is built and tested against stand-ins for both providers, through EmDash's
+real sandbox and middleware on a local database. It has not been run against a
+real Stripe or Authorize.net account, on a deployed Worker or on production D1,
+and no released store calls the routes yet. The hosted service is limited to test
+mode. Deployment and live payment traffic remain separate human approval gates.
 
 The demo direction is deliberately narrow:
 
@@ -65,12 +56,6 @@ The demo direction is deliberately narrow:
 The plugin is adapter-ready rather than permanently Stripe-only. Future
 processors may be added as isolated modules behind the same Commerce-owned
 payment-provider contract. They do not require a second checkout model.
-
-Payment settings also takes the store's own Stripe or Authorize.net keys. The
-plugin then talks to that provider itself, without the hosted service, through
-private routes the store's own code calls ([Direct Stripe](docs/direct-stripe.md),
-[Direct Authorize.net](docs/direct-authorize-net.md)). Both have been tested only
-against stand-ins, and no released store calls those routes yet.
 
 ## Install type
 
@@ -87,23 +72,13 @@ configuration or Astro routes) is a developer and test setup only. It may not
 offer features the Registry build lacks, except temporary gaps listed here with
 the work that closes them. The project owner set this rule on 2026-10-08.
 
-Payments has a hosted service and a local installable Registry candidate. The
-candidate provides an authenticated Payment setup page with explicit DinkusKit
-account consent, a short-lived public store-proof route, encrypted session
-storage and a server-configured status consumer. The default production status
-endpoint is `https://payments.dinkuskit.com/v1/status`; an operator packaging
-the plugin for another Payments service must provide an explicit build-time
-endpoint override. **Place a test order** completes once the provider
-confirmed a paid TEST checkout and Commerce saved its order
-([test order check](docs/test-order-check.md)). A verified Stripe TEST
-connection reads **Connected: Stripe test mode**; **Ready to sell** still needs a
-verified live connection ([setup status wording](docs/registry-status.md#setup-status-wording)).
+**Store > Payment settings** opens on the two providers' keys. Once one is
+connected it shows the account, the mode, how payment updates arrive, and an alert
+when a checkout was paid twice or a refund didn't reach the shopper. A store that
+used Connect up to v0.6.1 saves its own keys there; its old encrypted session stays
+in the database, unread.
 
-The official bundle is covered by EmDash's plugin runtime and an actual local
-Registry installer/browser consent proof using synthetic authoritative records.
-This does not establish public Registry publication or live service activation.
-See [Registry setup and proof](docs/registry-status.md) and
-[exact route authentication](docs/route-auth.md).
+See [exact route authentication](docs/route-auth.md).
 
 ## Amount terminology
 
@@ -125,8 +100,7 @@ verification, and normalized provider outcomes. Inventory, shipping,
 storefront UI, and secret storage remain outside this repository.
 
 See [the charter](docs/CHARTER.md) for the complete boundary and
-[hosted connections](docs/hosted-connections.md) for the local implementation,
-account-service dependency, and remaining integration work.
+[hosted connections](docs/hosted-connections.md) for the hosted service.
 
 ## Development
 

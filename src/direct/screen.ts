@@ -11,12 +11,12 @@ import {
   createStripeClient, ensureStripeWebhook, isWebhookSecret, publicWebhookUrl, StripeError, stripeKeyMode,
   STRIPE_WEBHOOK_PATH, type SavedWebhook, type StripeAccount,
 } from "./stripe.js";
-import type { DirectProvider } from "./types.js";
+import type { DirectAttemptRecord, DirectProvider } from "./types.js";
 
 type Context = Pick<PluginContext, "settings" | "storage" | "http" | "site">;
 type Block = { type: string; [field: string]: unknown };
 type Screen = { blocks: Block[] };
-export type Notice = { title: string; description: string; variant: "default" | "alert" | "error" };
+type Notice = { title: string; description: string; variant: "default" | "alert" | "error" };
 
 const DASHBOARD_URL = "https://dashboard.stripe.com/";
 const NAMES: Record<DirectProvider, string> = { stripe: "Stripe", authorize_net: "Authorize.net" };
@@ -85,22 +85,46 @@ function anetForm(label: string, saved?: AnetKeys): Block {
   };
 }
 
-/** Added below the Connect page while no key is saved. */
-export function withKeyForm(screen: { blocks: unknown[] }, notice?: Notice): Screen {
-  return {
-    blocks: [
-      ...(notice ? [{ type: "banner", ...notice }] : []),
-      ...(screen.blocks as Block[]),
-      { type: "divider" },
-      { type: "section", text: "Use your own Stripe key instead: your store then talks to Stripe directly, without DinkusKit.com. Paste one key. Payments reads your account and sets up payment updates for you." },
-      keyForm("Save Stripe key"),
-      { type: "section", text: "Or use your own Authorize.net account. Its three keys are in the Merchant Interface under Account > API Credentials & Keys." },
-      anetForm("Save Authorize.net keys"),
-    ],
-  };
+const HEADER = { type: "header", text: "Payment setup" };
+export const UNREADABLE: Screen = { blocks: [
+  HEADER, { type: "banner", ...problem("Payment settings couldn't be read", "Reload this page to see what is saved before trying again.") },
+] };
+
+/** Nothing is saved: a new store, one that disconnected, or one that used DinkusKit Connect up to v0.6.1. */
+const setup = (banners: Block[]): Screen => ({ blocks: [
+  HEADER, ...banners,
+  { type: "banner", variant: "default", title: "Connect your payment account", description: "Use your own Stripe or Authorize.net account. Your store talks to it directly, and the money goes straight to you. If this store used DinkusKit Connect before, save your own keys here instead." },
+  { type: "section", text: "Stripe: paste one key. Payments reads your account and sets up payment updates for you." },
+  keyForm("Save Stripe key"),
+  { type: "divider" },
+  { type: "section", text: "Authorize.net: paste three keys. They are in the Merchant Interface under Account > API Credentials & Keys." },
+  anetForm("Save Authorize.net keys"),
+] });
+
+/** Money problems only the owner can settle. A refund that came back is shown this long, because nothing can tell that it was dealt with. */
+const REFUND_ALERT_MS = 90 * 24 * 60 * 60 * 1000;
+const orders = (rows: DirectAttemptRecord[]) =>
+  `${rows.length > 1 ? "Orders" : "Order"} ${rows.slice(0, 5).map(row => row.orderId).join(", ")}${rows.length > 5 ? " and more" : ""}`;
+async function alerts(ctx: Context): Promise<Block[]> {
+  const { attempts } = directStorage(ctx.storage);
+  const rows = async (options: Pick<Parameters<typeof attempts.query>[0], "where" | "orderBy">) =>
+    (await attempts.query({ ...options, limit: 100 })).items.map(item => item.data);
+  const twice = await rows({ where: { reason: "paid_twice" } });
+  // Newest first, and only these: old ones stay in storage and must not push out new ones.
+  const since = new Date(Date.now() - REFUND_ALERT_MS).toISOString();
+  const back = await rows({ where: { reason: { in: ["refund_failed", "refund_voided"] }, updatedAt: { gte: since } }, orderBy: { updatedAt: "desc" } });
+  return [
+    ...(twice.length ? [{ type: "banner", variant: "alert", title: "A checkout was paid twice",
+      description: `${orders(twice)}: the shopper paid more than once. Refund the extra payment in the Authorize.net Merchant Interface. Payments never does that by itself. This notice goes away once Payments sees the refund.` }] : []),
+    ...(["stripe", "authorize_net"] as const).flatMap(provider => {
+      const theirs = back.filter(row => row.provider === provider);
+      return theirs.length ? [{ type: "banner", variant: "alert", title: "A refund didn't reach the shopper",
+        description: `${orders(theirs)}: the refund was made, then failed or was cancelled at ${NAMES[provider]}, so the money is still yours. Commerce still shows it as refunded. Pay the shopper back another way. This notice stays for 90 days.` }] : [];
+    }),
+  ];
 }
 
-const POLLED = "Payment updates: checked every minute, if your store is set up for direct payments.";
+const POLLED = "Payment updates: checked every minute, if your store is set up for it.";
 const LOCAL = "updates to a public HTTPS address, and this store doesn't have one.";
 
 function updatesText(webhook: SavedWebhook | null, siteUrl: string): string {
@@ -116,7 +140,7 @@ function updatesText(webhook: SavedWebhook | null, siteUrl: string): string {
 function anetUpdatesText(webhook: AnetKeys["webhook"], siteUrl: string): string {
   const url = publicWebhookUrl(siteUrl, ANET_WEBHOOK_PATH);
   if (webhook && webhook.url === url) {
-    return "Payment updates: Authorize.net sends them to your store. It stops after 10 failed deliveries, so select Check Authorize.net if they stop.";
+    return "Payment updates: Authorize.net sends them to your store. Authorize.net turns this off after 10 failed deliveries. Payments looks once a day and turns it back on; Check Authorize.net does it right away.";
   }
   return url
     ? `${POLLED} Payments couldn't set up a webhook in Authorize.net. Select Check Authorize.net to try again, or add one under Account > Webhooks for ${url}`
@@ -130,9 +154,7 @@ async function hasProofKey(ctx: Context): Promise<boolean> {
   } catch { return false; }
 }
 
-async function render(ctx: Context, saved: Present, notice?: Notice, unfinished = false): Promise<Screen> {
-  const notices = notice ? [{ type: "banner", ...notice }] : [];
-  const header = { type: "header", text: "Payment setup" };
+async function render(ctx: Context, saved: Present, notices: Block[], unfinished = false): Promise<Screen> {
   const provider = providerOf(saved);
   const name = NAMES[provider];
   const [now, anyway] = DISCONNECT[provider];
@@ -146,7 +168,7 @@ async function render(ctx: Context, saved: Present, notice?: Notice, unfinished 
   };
   if (saved.state !== "saved") {
     return { blocks: [
-      header, ...notices,
+      HEADER, ...notices,
       { type: "banner", variant: "error", title: `The saved ${name} key can't be used`, description: "It was changed outside this page, so Payments won't use it. Paste your key again." },
       provider === "stripe" ? keyForm("Save Stripe key") : anetForm("Save Authorize.net keys"),
       { type: "actions", elements: [disconnect] },
@@ -166,7 +188,7 @@ async function render(ctx: Context, saved: Present, notice?: Notice, unfinished 
         ? { variant: "alert", title: `${name} is connected, but checkout is closed`, description: "Your store hasn't given Payments its proof key yet. The store sets it by itself, and checkout can't start without it." }
         : { variant: "default", title: `${name} connected: ${mode} mode`, description: live ? "Shoppers pay with real cards." : `Only ${name}'s test cards work. When you're ready to sell, disconnect it and save a live key.` };
   return { blocks: [
-    header, ...notices,
+    HEADER, ...notices,
     { type: "banner", ...banner },
     { type: "fields", fields: [
       isAnet ? { label: "Merchant ID", value: keys.merchantId } : { label: "Stripe account", value: keys.accountId },
@@ -317,7 +339,7 @@ async function connectAnet(ctx: Context, saved: SavedKeys, values: Record<string
   let lost = false;
   if (url) {
     try {
-      const working = await ensureAnetWebhook(anet, url);
+      const { webhook: working } = await ensureAnetWebhook(anet, url);
       lost = webhook !== null && working === null;
       webhook = working;
     } catch (error) {
@@ -370,12 +392,8 @@ async function disconnect(ctx: Context, saved: Present): Promise<Notice> {
 
 const text = (value: unknown) => (typeof value === "string" ? value.trim() : "");
 
-/**
- * Handle one request to the settings page. `screen` is set once a provider's key is
- * saved, and the caller must then not touch the DinkusKit.com connection.
- * Otherwise show Connect, with `notice` if there is one.
- */
-export async function directScreen(ctx: Context, input: Record<string, unknown>): Promise<{ screen?: Screen; notice?: Notice; handled: boolean }> {
+/** Handle one request to the settings page and draw it. */
+export async function directScreen(ctx: Context, input: Record<string, unknown>): Promise<Screen> {
   const saved = await readProviderKeys(ctx.settings);
   const action = input.type === "form_submit" || input.type === "block_action" ? input.action_id : undefined;
   const values = typeof input.values === "object" && input.values !== null ? input.values as Record<string, unknown> : {};
@@ -404,6 +422,6 @@ export async function directScreen(ctx: Context, input: Record<string, unknown>)
   }
 
   const latest = handled ? await readProviderKeys(ctx.settings) : saved;
-  if (latest.state === "none") return { notice, handled };
-  return { screen: await render(ctx, latest, notice, unfinished), handled };
+  const banners = [...(notice ? [{ type: "banner", ...notice }] : []), ...await alerts(ctx)];
+  return latest.state === "none" ? setup(banners) : render(ctx, latest, banners, unfinished);
 }

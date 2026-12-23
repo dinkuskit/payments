@@ -8,8 +8,7 @@ import {
 } from "../src/authorize-net/checkout.ts";
 import { createHostedHandler } from "../src/hosted/http.ts";
 import { PAID_TWICE_HEADER } from "../src/paid-twice.ts";
-import { decodeStatus } from "../src/registry/status.ts";
-import { renderSetupScreen } from "../src/registry/setup.ts";
+import { decodeStatus } from "./helpers/released-status-reader.ts";
 
 // Deepsec audit findings G1-03, G1-04, G1-06, G1-14 and G1-16, and the paid-twice line
 // (payments-authorize-net-paid-twice-044).
@@ -321,7 +320,7 @@ test("Payments status lists paid-twice checkouts only to a plugin that asks", as
     { state: "ready", mode: "test", paidTwice: [notice] });
 });
 
-test("the plugin reads a paid-twice list strictly and shows the owner each checkout to refund by hand", () => {
+test("plugins up to v0.6.1 read a paid-twice list strictly", () => {
   const status = { state: "ready", mode: "test", bindingRef: "bind-one", connectionEvidence: { provider: "authorize_net", mode: "test", result: "unsupported" } };
   assert.deepEqual(decodeStatus({ ...status, paidTwice: [notice] }).paidTwice, [notice]);
   for (const bad of [
@@ -330,16 +329,6 @@ test("the plugin reads a paid-twice list strictly and shows the owner each check
   ]) assert.throws(() => decodeStatus({ ...status, paidTwice: bad }), /invalid_status/, JSON.stringify(bad));
   // Stripe can't take a second payment for one checkout, so a Stripe status never carries the list.
   assert.throws(() => decodeStatus({ ...status, connectionEvidence: { provider: "stripe", mode: "test", result: "verified", accountRef: "acct_1" }, paidTwice: [notice] }), /invalid_status/);
-  const rendered = renderSetupScreen({ state: "ready", status: { availability: "available", status: decodeStatus({ ...status, paidTwice: [notice] }), message: "Payments status checked." } });
-  const banner = rendered.blocks.find(block => block.title === "This checkout was paid twice");
-  assert.deepEqual(banner, {
-    type: "banner", title: "This checkout was paid twice", variant: "alert",
-    description: "Authorize.net took $45.00 more than once for one checkout: transactions 60020981676 and 60020981677, found Nov 23, 2026 at 3:04 PM UTC. " +
-      "Payments counts 60020981676 as this checkout's payment. Refund 60020981677 in Authorize.net by hand; Payments never refunds on its own.",
-  });
-  assert.equal(rendered.blocks.indexOf(banner), 2);
-  const without = renderSetupScreen({ state: "ready", status: { availability: "available", status: decodeStatus(status), message: "Payments status checked." } });
-  assert.equal(JSON.stringify(without).includes("paid twice"), false);
 });
 
 test("paid twice: a try Authorize.net could not answer for stays open after the checkout is paid, and is read again", async () => {

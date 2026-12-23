@@ -1,14 +1,16 @@
 # Direct Authorize.net (the store's own keys)
 
-A store can pay through its own Authorize.net account instead of the hosted
-Payments service. The plugin then calls Authorize.net itself, and neither the
-settings page nor checkout needs DinkusKit.com. The routes and answers are the
+A store pays through its own Authorize.net account. The plugin calls
+Authorize.net itself and never calls DinkusKit.com
+([decision 042](CHARTER.md#product-boundary)). The routes and answers are the
 ones in [Direct Stripe](direct-stripe.md); this page says what differs.
 
 **Status:** built and tested against a stand-in for Authorize.net. It has not
 been run against a real sandbox or live account, on a deployed Worker, or on
 production D1. Until a store's own server code calls the routes, saved keys do
-nothing at checkout, and nothing here polls on a schedule.
+nothing at checkout. That code also has to call
+[`settlement/reconcile`](direct-stripe.md#the-schedule-settlementreconcile) every
+minute.
 
 ## Saving the keys
 
@@ -37,13 +39,21 @@ Only the exact word `live` means live. It selects `api.authorize.net` and
 | `E00007`: wrong keys, or a sandbox account's keys in live mode | Nothing is saved |
 | The account doesn't take US dollars | Nothing is saved |
 | The account is in Authorize.net's own Test Mode | Saved, but checkout stays closed: those payments get no transaction number and can't be found |
-| Localhost, or no public HTTPS address | Saved without a webhook. Payments are checked when the store's schedule calls `settlement/verify` |
+| Localhost, or no public HTTPS address | Saved without a webhook. Payments are found when the store's schedule calls `settlement/reconcile` |
 | The webhook was turned off or deleted | **Check Authorize.net** turns it back on or makes a new one. If that fails, the page stops saying that updates arrive. If the list of webhooks can't be read, the saved one is kept |
 | The keys are for another account or mode, or a Stripe key is saved | Refused. Disconnect first |
 
 **Authorize.net turns a webhook off by itself** once a notice failed all its
-deliveries. Nothing checks for that on a schedule yet, so select **Check
-Authorize.net** if updates stop.
+deliveries, and tells nobody. The schedule looks once a day and turns it back on
+or makes a new one. `webhookHealth` says how that went:
+
+| `status` | Meaning |
+| --- | --- |
+| `active` | It delivers |
+| `repaired` | It had stopped or was missing, and works again |
+| `broken` | It doesn't deliver and could not be repaired. The settings page stops saying that updates arrive |
+| `none` | This store has no public HTTPS address |
+| `unknown` | The list of webhooks could not be read. Looked at again in an hour |
 
 ## The pay page
 
@@ -85,7 +95,11 @@ again.
   `FDSAuthorizedPendingReview`) are never paid. `outcome` is `unknown` with the
   reason `held_for_review`, and the attempt is due again in 15 minutes.
 - **Paid twice.** Every further payment gets its own `capture` event, and the
-  reason is `paid_twice`. Refund the extra one in the Merchant Interface.
+  reason is `paid_twice`. Payment settings shows an alert with the order until the
+  extra payment is refunded or voided in the Merchant Interface. Payments never
+  does that by itself.
+- **First seen in a dispute.** A payment that settled and was charged back before
+  anyone looked was still taken: it gets its `capture`, then `dispute_opened`.
 - **Too much to read in one call.** One call reads up to five pages of settled
   batches. For a paid checkout, `settlement/verify` then answers `paid` with
   `more: true`, and the next call goes on from the batch where this one stopped.
@@ -118,6 +132,33 @@ back.
 | Void | The status is read first, then it is asked for again. It can happen only once |
 | Refund | **Never sent again.** It is looked for by its own reference. Not found after 15 minutes, it goes to `review`: check the Merchant Interface before refunding by hand |
 
+Before a refund that had to wait is sent, Payments looks for one made by hand since
+the command: on record, among what hasn't settled, and in the batches settled since.
+If there is one, ours goes to `review` with the reason `refunded_by_hand` instead of
+giving the money back twice. If that is too much to read in one call, it waits
+another hour (`refunds_unread`).
+
+## What the schedule reads
+
+Authorize.net has no list of events, only lists of transactions. Each tick reads at
+most two of these, going round: held payments, unsettled transactions, then every
+batch settled since the last round. Payments move in that order, so a round
+misses none that moves meanwhile. The first round goes back 7 days.
+
+- What a list shows and the ledger doesn't say yet is read in full and recorded: a
+  payment, a refund made in the Merchant Interface, a void, a refund that was
+  voided before it settled. It is kept until that worked. A refund or
+  dispute that Authorize.net itself can't show is let go after about a day of trying; a
+  payment of one of this store's checkouts never is.
+- **An open checkout ends as unpaid only after a whole round without a trace of
+  it.** If a list was cut short, or needed more than one page, nothing is ended by
+  that round. Such a checkout is looked up by itself 6 hours after its end.
+- A held payment is read again every 15 minutes.
+- **Disputes** have no notice. Once a day the batches of the last 210 days are read
+  for `chargeback` and `chargebackReversal`: 120 days to dispute a payment, and 90
+  more for that to be decided. A `chargeback` puts the attempt in `review` with the
+  reason `payment_chargeback`. Its reversal makes it `paid` again.
+
 ## Webhooks
 
 Pass the raw bytes with `x-anet-signature`, and `x-anet-notification-id` if there
@@ -136,13 +177,15 @@ Codes that differ from Stripe's: `AUTHORIZE_NET_UNAVAILABLE`,
 
 ## Known gaps
 
-- A refund made in the Merchant Interface is learned from its notice, or from the
-  lists if it carries the checkout's reference. Otherwise a lost notice loses it
-  until the reconciler.
 - A refund counts as done when Authorize.net approves it. One voided there before
-  it settles is not taken back.
-- Authorize.net has no dispute notice. A `chargeback` status puts the payment in
-  `review` when it is next read.
+  it settles puts the attempt in `review` with the reason `refund_voided`, and
+  Payment settings names the order for 90 days. The refund's event stands, because
+  Commerce already has it.
+- `chargeback` and `chargebackReversal` are in Authorize.net's schema but not in its
+  guides. How reliably a dispute shows up as one is unproven.
+- With more than 1,000 unsettled transactions a list has two pages, and a payment
+  that moves between them at the wrong moment can make `settlement/verify` call a
+  checkout unpaid. The next round finds the payment and records it.
 
 ## Check in a sandbox before going live
 

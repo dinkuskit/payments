@@ -13,7 +13,6 @@ import {
   betaRegistryRouteManifest,
   isAcceptedRegistryPluginId,
   makeRegistryPluginId as derivePaymentsRegistryPluginId,
-  parsePaymentsCallbackUri,
   registryInstallationIdentity,
   registryRouteManifest,
   resolveRegistryInstallationIdentity,
@@ -22,24 +21,22 @@ import {
 } from "../src/registry/manifest.ts";
 import { hostedHttpRoutes, hostedPublicRouteManifest } from "../src/hosted/manifest.ts";
 
-const SETTLEMENT = ["start", "verify", "webhook", "reverse", "ack"].map(name => `settlement/${name}`);
+const SETTLEMENT = ["start", "verify", "webhook", "reverse", "reconcile", "ack"].map(name => `settlement/${name}`);
 
 test("Registry manifest is derived from explicit private route declarations", () => {
   assert.doesNotThrow(() => assertExplicitRegistryRouteAuth(plugin.routes));
-  assert.deepEqual(registryRouteManifest.publicRoutes, [`/_emdash/api/plugins/${registryInstallationIdentity.installedPluginId}/store-proof`]);
+  assert.deepEqual(registryRouteManifest.publicRoutes, []);
   assert.deepEqual(registryRouteManifest.routes, [
     { name: "admin", path: `/_emdash/api/plugins/${registryInstallationIdentity.installedPluginId}/admin`, public: false, permission: "plugins:manage", methods: ["POST"] },
-    { name: "store-proof", path: `/_emdash/api/plugins/${registryInstallationIdentity.installedPluginId}/store-proof`, public: true, methods: ["GET"] },
     ...SETTLEMENT.map(name => ({
       name, path: `/_emdash/api/plugins/${registryInstallationIdentity.installedPluginId}/${name}`, public: false, permission: "plugins:manage", methods: ["POST"],
     })),
   ]);
   assert.equal(registryRouteManifest.installedPluginId, registryInstallationIdentity.installedPluginId);
 
-  assert.deepEqual(betaRegistryRouteManifest.publicRoutes, [`/_emdash/api/plugins/${betaRegistryInstallationIdentity.installedPluginId}/store-proof`]);
+  assert.deepEqual(betaRegistryRouteManifest.publicRoutes, []);
   assert.deepEqual(betaRegistryRouteManifest.routes, [
     { name: "admin", path: `/_emdash/api/plugins/${betaRegistryInstallationIdentity.installedPluginId}/admin`, public: false, permission: "plugins:manage", methods: ["POST"] },
-    { name: "store-proof", path: `/_emdash/api/plugins/${betaRegistryInstallationIdentity.installedPluginId}/store-proof`, public: true, methods: ["GET"] },
     ...SETTLEMENT.map(name => ({
       name, path: `/_emdash/api/plugins/${betaRegistryInstallationIdentity.installedPluginId}/${name}`, public: false, permission: "plugins:manage", methods: ["POST"],
     })),
@@ -176,38 +173,13 @@ test("every hosted scoped route denies anonymous input before service/checkout/w
   }
 });
 
-test("shared-store callback, proof export and Access docs accept both stable and beta Registry identities", async () => {
-  const {
-    REGISTRY_BETA_CALLBACK_PATH,
-    REGISTRY_BETA_PROOF_PATH,
-    REGISTRY_CALLBACK_PATH,
-    REGISTRY_PROOF_PATH,
-  } = await import("../src/registry/connection.ts");
+test("the Access docs name every private route for both installed IDs and no public one", async () => {
   const { readFile } = await import("node:fs/promises");
-  assert.deepEqual(registryRouteManifest.publicRoutes, [REGISTRY_PROOF_PATH]);
-  assert.deepEqual(betaRegistryRouteManifest.publicRoutes, [REGISTRY_BETA_PROOF_PATH]);
-  assert.equal(REGISTRY_CALLBACK_PATH, `/_emdash/admin/plugins/${registryInstallationIdentity.installedPluginId}/status`);
-  assert.equal(REGISTRY_BETA_CALLBACK_PATH, `/_emdash/admin/plugins/${betaRegistryInstallationIdentity.installedPluginId}/status`);
-
-  const origin = "https://shop.example";
-  assert.deepEqual(parsePaymentsCallbackUri(`${origin}${REGISTRY_CALLBACK_PATH}`, origin), {
-    identity: registryInstallationIdentity,
-    installedPluginId: "r_3brsc2on3bu673rn",
-    callbackUri: `${origin}${REGISTRY_CALLBACK_PATH}`,
-    proofUri: `${origin}${REGISTRY_PROOF_PATH}`,
-  });
-  assert.deepEqual(parsePaymentsCallbackUri(`${origin}${REGISTRY_BETA_CALLBACK_PATH}`, origin), {
-    identity: betaRegistryInstallationIdentity,
-    installedPluginId: "r_sffx6l4z6mpqliki",
-    callbackUri: `${origin}${REGISTRY_BETA_CALLBACK_PATH}`,
-    proofUri: `${origin}${REGISTRY_BETA_PROOF_PATH}`,
-  });
-  assert.equal(parsePaymentsCallbackUri(`${origin}/_emdash/admin/plugins/dinkus-payments/status`, origin), null);
-
   const docs = await readFile(new URL("../docs/route-auth.md", import.meta.url), "utf8");
-  assert.ok(docs.includes(REGISTRY_PROOF_PATH));
-  assert.ok(docs.includes(REGISTRY_CALLBACK_PATH));
-  assert.ok(docs.includes(REGISTRY_BETA_PROOF_PATH));
-  assert.ok(docs.includes(REGISTRY_BETA_CALLBACK_PATH));
-  assert.equal(docs.includes("publicRoutes` is **`[]`**"), false);
+  for (const manifest of [registryRouteManifest, betaRegistryRouteManifest]) {
+    assert.ok(docs.includes(`/_emdash/api/plugins/${manifest.installedPluginId}/admin`));
+    assert.ok(docs.includes(`/_emdash/admin/plugins/${manifest.installedPluginId}/status`));
+  }
+  for (const name of SETTLEMENT) assert.ok(docs.includes(`\`${name}\``), name);
+  assert.equal(docs.includes("store-proof`"), false);
 });

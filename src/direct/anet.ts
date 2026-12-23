@@ -6,7 +6,7 @@ import {
 } from "../authorize-net/checkout.js";
 import { verifyAuthorizeNetWebhook, type AuthorizeNetWebhookEvent } from "../authorize-net/webhook.js";
 import {
-  createDirectCore, iso, isText, LEASE_MS, refundType, refuse, RETRY_MS,
+  backoff, createDirectCore, iso, isText, LEASE_MS, refundType, refuse, RETRY_MS,
   type AttemptResult, type CoreOptions, type Fact, type ReversalResult,
 } from "./core.js";
 import type { AnetKeys } from "./keys.js";
@@ -25,9 +25,11 @@ import type { DirectAttemptRecord, DirectAttemptStatus, DirectMode, ReversalOper
  */
 
 const HOUR_MS = 60 * 60 * 1000;
-const DAY_MS = 24 * HOUR_MS;
+export const DAY_MS = 24 * HOUR_MS;
 /** A held payment waits for the owner, so it is read again only this often. */
 const HELD_MS = 15 * 60 * 1000;
+/** The schedule ends unpaid checkouts from the lists. One it could not is looked up by itself, this long after its end. */
+export const OVERDUE_MS = 6 * HOUR_MS;
 /** A refund without an answer that is still not listed after this goes to payment review. */
 const REFUND_SEARCH_MS = 15 * 60 * 1000;
 /** Authorize.net refunds a payment for 180 days after it settled. */
@@ -35,24 +37,31 @@ const REFUND_DAYS = 180;
 /** A payment normally settles within a day or two. Past this, a reversal still waiting needs a person. */
 const GIVE_UP_MS = 7 * DAY_MS;
 /** The longest range of settled batches Authorize.net lists. A held payment can settle weeks after it was made. */
-const BATCH_RANGE_MS = 30 * DAY_MS;
+export const BATCH_RANGE_MS = 30 * DAY_MS;
 /** Authorize.net's clock and ours can differ. */
-const CLOCK_MS = 10 * 60 * 1000;
-const PAGE = 1000;
+export const CLOCK_MS = 10 * 60 * 1000;
+export const PAGE = 1000;
 /** Calls spent on settled batches, and payments read in full, per lookup. EmDash allows 30 calls in all. */
 const MAX_BATCH_PAGES = 5;
 const MAX_READS = 2;
 
 const HELD = ["FDSPendingReview", "FDSAuthorizedPendingReview"];
-const CAPTURED = ["capturedPendingSettlement", "settledSuccessfully"];
+export const CAPTURED = ["capturedPendingSettlement", "settledSuccessfully"];
 /** On its way from captured to settled: neither a void nor a refund can be made. */
 const SETTLING = ["updatingSettlement", "pendingSettlement", "pendingFinalSettlement"];
 /** Took no money and never will. Authorize.net reports a settled amount of 0 for these. */
-const DEAD = ["voided", "declined", "failed", "errored", "error", "settlementError", "expired", "failedReview", "generalError", "communicationError"];
-const REFUNDED = ["refundPendingSettlement", "refundSettledSuccessfully"];
+export const DEAD = ["voided", "declined", "failed", "errored", "error", "settlementError", "expired", "failedReview", "generalError", "communicationError"];
+export const REFUNDED = ["refundPendingSettlement", "refundSettledSuccessfully"];
+
+/**
+ * In Authorize.net's schema, but not in its guides, so how reliably a card dispute shows up here is unproven.
+ * The money is gone at the first and back at the second.
+ */
+export const DISPUTED = ["chargeback", "chargebackReversal"];
 
 const recordOf = (value: unknown): JsonRecord => (isRecord(value) ? value : {});
 const isHeld = (tx: AuthorizeNetTransaction) => HELD.includes(tx.status ?? "") || (tx.responseCode === 4 && !DEAD.includes(tx.status ?? ""));
+const isDead = (tx: AuthorizeNetTransaction) => DEAD.includes(tx.status ?? "");
 const isRefund = (tx: AuthorizeNetTransaction) => tx.transactionType === "refundTransaction" || REFUNDED.includes(tx.status ?? "");
 
 const fact = (operationType: Fact["operationType"], providerOpId: string, amountMinor: number): Fact =>
@@ -61,6 +70,11 @@ const fact = (operationType: Fact["operationType"], providerOpId: string, amount
 const isRefunded = (tx: AuthorizeNetTransaction) => isRefund(tx) && REFUNDED.includes(tx.status ?? "") && tx.responseCode === 1;
 /** Transaction numbers only grow, so the shortest and lowest is the first. */
 const byNumber = (a: string, b: string) => a.length - b.length || (a < b ? -1 : 1);
+/** When the last card form of a checkout can no longer be used, and a payment made in it at the last moment is listed. */
+export const settlesAt = (row: DirectAttemptRecord) =>
+  (Math.max(row.requestExpiresAt, row.sessionExpiresAt ?? 0) + AUTHORIZE_NET_SETTLE_MARGIN_SECONDS) * 1000;
+/** When an open checkout is looked up by itself. */
+const overdueAt = (row: DirectAttemptRecord) => settlesAt(row) + OVERDUE_MS;
 const refundedMinor = (tx: AuthorizeNetTransaction) => tx.settleAmountMinor || tx.authAmountMinor;
 
 /** Authorize.net's own code for a refused call, or ours. Another kind of error is a defect and goes on. */
@@ -106,11 +120,18 @@ export function createAnetClient(fetch: StripeFetch, keys: Pick<AnetKeys, "mode"
     merchant: () => call("getMerchantDetailsRequest"),
     /** One page, newest first. Without a `batchId`, the payments that have not settled yet. */
     transactions: (params: JsonRecord, offset = 1, limit = PAGE) => {
-      const page = { sorting: { orderBy: "submitTimeUTC", orderDescending: true }, paging: { limit, offset } };
+      // A batch never changes, so ordered by number its pages always fit together. Two payments can share a time.
+      const page = { sorting: { orderBy: params.batchId ? "id" : "submitTimeUTC", orderDescending: true }, paging: { limit, offset } };
       return list(params.batchId ? "getTransactionListRequest" : "getUnsettledTransactionListRequest", "transactions", { ...params, ...page });
     },
-    batches: async (firstSettlementDate: string, lastSettlementDate: string) =>
-      (await list("getSettledBatchListRequest", "batchList", { firstSettlementDate, lastSettlementDate })).items,
+    /** Batches settled in this time, in Epoch ms and at most `BATCH_RANGE_MS` long, oldest first. */
+    batches: async (from: number, to: number) => {
+      const seconds = (time: number) => `${iso(time).slice(0, 19)}Z`;
+      // From a second before: a batch can settle in this very second, and an empty range is refused.
+      const { items } = await list("getSettledBatchListRequest", "batchList", { firstSettlementDate: seconds(from - 1000), lastSettlementDate: seconds(to) });
+      return items.map(({ batchId, settlementTimeUTC }) => ({ batchId: String(batchId), settledAt: Date.parse(String(settlementTimeUTC)) }))
+        .sort((a, b) => a.settledAt - b.settledAt);
+    },
     /** Move money back. Answers only when Authorize.net clearly did or clearly refused; anything else is an error. */
     async reverse(transactionRequest: JsonRecord, refId?: string): Promise<{ transId: string } | { refused: string }> {
       const body = await transport.request({ createTransactionRequest: { merchantAuthentication, refId, transactionRequest } });
@@ -137,10 +158,11 @@ export const ANET_WEBHOOK_EVENTS = [
 
 /**
  * Keep the webhook Authorize.net has for this address, turn it back on, or make
- * one. Null when none delivers and that could not be repaired. It throws when
- * the list can't be read, which says nothing about a saved webhook.
+ * one; `changed` says it was one of the last two. Null when none delivers and that
+ * could not be repaired. It throws when the list can't be read, which says nothing
+ * about a saved webhook.
  */
-export async function ensureAnetWebhook(anet: AnetClient, url: string): Promise<AnetKeys["webhook"]> {
+export async function ensureAnetWebhook(anet: AnetClient, url: string): Promise<{ webhook: AnetKeys["webhook"]; changed: boolean }> {
   const items = await anet.webhooks("GET");
   if (!Array.isArray(items)) throw new AuthorizeNetError("invalid_provider_response");
   // Only ever by address: a copy of this store's database must not take over the original store's webhook.
@@ -151,15 +173,16 @@ export async function ensureAnetWebhook(anet: AnetClient, url: string): Promise<
     return item.status === "active" && item.url === url && isText(item.webhookId) && ANET_WEBHOOK_EVENTS.every(event => events.includes(event))
       ? { webhookId: item.webhookId, url } : null;
   };
-  for (const item of mine) if (delivering(item)) return delivering(item);
+  for (const item of mine) if (delivering(item)) return { webhook: delivering(item), changed: false };
   const old = mine.find(item => isText(item.webhookId));
   const wanted = { url, eventTypes: [...new Set([...(old ? eventsOf(old) : []), ...ANET_WEBHOOK_EVENTS])], status: "active" };
   try {
-    return delivering(old ? await anet.webhooks("PUT", String(old.webhookId), wanted)
+    const webhook = delivering(old ? await anet.webhooks("PUT", String(old.webhookId), wanted)
       : await anet.webhooks("POST", "", { name: "DinkusKit Payments", ...wanted }));
+    return { webhook, changed: true };
   } catch (error) {
     anetCode(error);
-    return null;
+    return { webhook: null, changed: true };
   }
 }
 
@@ -180,7 +203,7 @@ export interface AnetStartResult extends AttemptResult {
 }
 
 /** `next` is the settlement time to go on from, when batches are left that another call can read. `cut`: a list changed while it was read. */
-type Found = { matches: JsonRecord[]; complete: boolean; next?: number; cut?: boolean };
+type Found = { matches: JsonRecord[]; complete: boolean; /** When the first list was asked for. */ at: number; next?: number; cut?: boolean };
 const INCOMPLETE = "lookup_incomplete";
 
 export function createAnetService(options: CoreOptions & { anet: AnetClient; keys: AnetKeys }) {
@@ -198,17 +221,19 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
    * none that moves meanwhile. Every list is read, because one checkout can be paid
    * more than once; only what there can be one of may stop at the first `wanted`.
    * A settled batch never changes, so those before `from` need no second look.
+   * What is looked for can also be told by a test, for transactions that were never held.
    */
-  async function lookup(reference: string, sentAt: string, wanted: (item: JsonRecord) => boolean = () => false, from?: number): Promise<Found> {
-    const since = Date.parse(sentAt) - CLOCK_MS;
+  async function lookup(what: string | ((item: JsonRecord) => boolean), sentAt: string, wanted: (item: JsonRecord) => boolean = () => false, from?: number): Promise<Found> {
+    const at = now(), since = Date.parse(sentAt) - CLOCK_MS;
     const matches: JsonRecord[] = [];
+    const is = typeof what === "string" ? (item: JsonRecord) => item.invoiceNumber === what : what;
     let complete = true, cut = false;
     const read = async (params: JsonRecord, pages: number): Promise<number> => {
       let promised = 0;
       for (let page = 1; page <= pages; page += 1) {
         const { items, total } = await anet.transactions(params, page);
         promised = Math.max(promised, total);
-        matches.push(...items.filter(item => item.invoiceNumber === reference));
+        matches.push(...items.filter(is));
         // It ended before all it promised, or promises less than before: cut short, or payments that settled between two
         // pages moved one past the page just read. With nothing but dead tries that would read as "never paid", so it is
         // all read again later. A payment that was found is still told.
@@ -222,35 +247,35 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
       complete = false;
       return Infinity;
     };
-    await read({ status: "pendingApproval" }, 1);
+    if (typeof what === "string") await read({ status: "pendingApproval" }, 1);
     await read({}, 2);
     const start = from ?? since;
     let next = 0;
     if (!matches.some(wanted)) {
-      const seconds = (time: number) => `${iso(time).slice(0, 19)}Z`;
-      // From a second before: a batch can settle in this very second, and an empty range is refused.
-      const until = Math.min(now(), start + BATCH_RANGE_MS);
-      if (until < now()) {
+      const upTo = now(), until = Math.min(upTo, start + BATCH_RANGE_MS);
+      if (until < upTo) {
         complete = false;
         next = until;
       }
-      const batches = await anet.batches(seconds(start - 1000), seconds(until));
-      const settled = (batch: JsonRecord) => String(batch.settlementTimeUTC);
       let left = MAX_BATCH_PAGES;
-      for (const batch of batches.sort((a, b) => (settled(a) < settled(b) ? -1 : 1))) {
+      for (const { batchId, settledAt } of await anet.batches(start, until)) {
         if (matches.some(wanted)) break;
-        if (Date.parse(settled(batch)) < start) continue;
-        left -= await read({ batchId: batch.batchId }, left);
+        if (settledAt < start) continue;
+        left -= await read({ batchId }, left);
         if (left < 0) {
-          next = Date.parse(settled(batch));
+          next = settledAt;
           break;
         }
       }
     }
     // A batch too long for a whole call would get no further next time either.
-    return { matches, complete, cut, ...(next > start ? { next } : {}) };
+    return { matches, complete, at, cut, ...(next > start ? { next } : {}) };
   }
 
+  const fits = ({ responseCode, settleAmountMinor, authAmountMinor }: AuthorizeNetTransaction) =>
+    responseCode === 1 && (settleAmountMinor ?? 0) > 0 && settleAmountMinor! <= (authAmountMinor ?? 0);
+  /** Only a payment that was taken can be disputed. A dispute can also be a transaction of its own, which names the payment. */
+  const wasTaken = (tx: AuthorizeNetTransaction) => DISPUTED.includes(tx.status ?? "") && !tx.refTransId && fits(tx);
   /** What one payment proves. `amountMinor` is what was really taken. */
   function reading(tx: AuthorizeNetTransaction, row: DirectAttemptRecord) {
     const status = tx.status ?? "";
@@ -263,16 +288,16 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
       outcome = transactionOutcome(tx, { minor: String(row.amountMinor), currency: "USD" });
     } catch { outcome = "partial"; }
     // Another amount than was asked for is still money taken, if the two amounts Authorize.net gives fit each other.
-    const paid = outcome === "paid" || (outcome === "partial" && tx.responseCode === 1 && CAPTURED.includes(status) &&
-      amountMinor > 0 && amountMinor <= (tx.authAmountMinor ?? 0));
+    const paid = outcome === "paid" || (outcome === "partial" && CAPTURED.includes(status) && fits(tx));
     return as(paid ? "paid" : "unclear");
   }
 
   /**
    * Read an attempt's payments from Authorize.net and record them. `hints` are
-   * transactions a signed notice led to, already read in full.
+   * transactions a signed notice or a list led to, already read in full. Without
+   * `search` they are all there is to go by, and nothing is ever said to be unpaid.
    */
-  async function sync(row: DirectAttemptRecord, held: boolean, hints: AuthorizeNetTransaction[] = [], found?: Found): Promise<AttemptResult> {
+  async function sync(row: DirectAttemptRecord, held: boolean, hints: AuthorizeNetTransaction[] = [], found?: Found, search = true): Promise<AttemptResult> {
     const seen = new Map(hints.map(tx => [tx.id, tx]));
     const known = await core.savedRows(row);
     const captured = (id: string) => core.captureOf(known, id);
@@ -284,7 +309,7 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
       if (row.paymentId && !seen.has(row.paymentId)) seen.set(row.paymentId, await anet.transaction(row.paymentId));
       // A paid checkout can be paid again in another tab, so without a notice to go by it is looked up as well,
       // and even with one while an earlier look is unfinished.
-      if (settledId ? hints.length === 0 || row.dueAt : !readings().some(({ state }) => state === "paid")) {
+      if (search && (settledId ? hints.length === 0 || row.dueAt : !readings().some(({ state }) => state === "paid"))) {
         found ??= await lookup(row.invoiceRef, row.createdAt, undefined, row.scannedTo).catch((error: unknown) => {
           anetCode(error);
           if (!settledId) throw error;
@@ -298,11 +323,12 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
       const matches = new Map((found?.matches ?? []).map(item => [String(item.transId), String(item.transactionStatus)]));
       // A payment recorded by a call that then died is this attempt's, even if it was voided since.
       settledId ??= [...seen.keys(), ...matches.keys()].filter(captured).sort(byNumber)[0] ?? null;
-      const recorded = new Set([...known.values()].map(item => `${item.operationType === "void" ? "void" : ""}${item.providerOpId}`));
+      const recorded = new Set([...known.values()].map(({ operationType, providerOpId }) => `${/^(?:void|dispute)/.test(operationType) ? operationType : ""}${providerOpId}`));
       const rank = (id: string, status: string) => (id === settledId ? 0 : CAPTURED.includes(status) ? 1 : REFUNDED.includes(status) || status === "voided" ? 2 : 3);
       // What the ledger does not say yet: a payment, a refund made by hand, or a void of a payment it has.
       const wanted = [...matches].filter(([id, status]) => !seen.has(id) && (id === settledId ||
-        (DEAD.includes(status) ? status === "voided" && captured(id) && !recorded.has(`void${id}`) : !recorded.has(id))))
+        (DEAD.includes(status) ? status === "voided" && captured(id) && !recorded.has(`void${id}`)
+          : !recorded.has(DISPUTED.includes(status) ? `${status === "chargeback" ? "dispute_opened" : "dispute_won"}${id}` : id))))
         .sort(([a, one], [b, two]) => rank(a, one) - rank(b, two) || byNumber(a, b)).map(([id]) => id);
       for (const id of wanted.slice(0, MAX_READS)) seen.set(id, await anet.transaction(id));
       const rest = wanted.slice(MAX_READS);
@@ -317,9 +343,14 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
     }
 
     const all = readings().sort((a, b) => byNumber(a.tx.id, b.tx.id));
-    const paid = all.filter(({ state }) => state === "paid");
+    // Last come payments that settled and were disputed before anyone looked. They were taken all the same.
+    const paid = [...all.filter(({ state }) => state === "paid"), ...all.filter(({ tx }) => wasTaken(tx) && !captured(tx.id))];
     const main = settledId ? all.find(({ tx }) => tx.id === settledId) : paid[0];
-    if (!settledId && !main) return unpaid(row, held, all, found);
+    if (!settledId && !main) {
+      if (search || all.some(({ state }) => state === "held" || state === "unclear")) return unpaid(row, held, all, found);
+      if (held) await releaseLease(attempts, row, now());
+      return result(row);
+    }
 
     const paymentId = settledId ?? main!.tx.id;
     const facts: Fact[] = [...paid].sort((a, b) => Number(b === main) - Number(a === main))
@@ -330,9 +361,18 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
       const amountMinor = taken(tx.id);
       if (state === "voided" && amountMinor) facts.push(fact("void", tx.id, amountMinor));
     }
+    // Commerce was told this money went back, and it did not: Authorize.net takes a refund back until it settles.
+    let bounced = row.reason === "refund_voided";
     for (const tx of seen.values()) {
       const amountMinor = refundedMinor(tx), capturedMinor = taken(tx.refTransId ?? "");
       if (isRefunded(tx) && amountMinor && capturedMinor) facts.push(fact(refundType(amountMinor, capturedMinor), tx.id, amountMinor));
+      bounced ||= isRefund(tx) && isDead(tx) && ["full_refund", "partial_refund"].some(type => known.has(core.ledgerId(type as Fact["operationType"], tx.id)));
+      // The dispute is the payment itself with another status, or a transaction of its own that names the payment.
+      const disputed = DISPUTED.includes(tx.status ?? "") && (taken(tx.id) ?? (capturedMinor && (amountMinor || capturedMinor)));
+      if (disputed) {
+        facts.push(fact("dispute_opened", tx.id, disputed));
+        if (tx.status === "chargebackReversal") facts.push(fact("dispute_won", tx.id, disputed));
+      }
     }
     const { events, more: unsaved, conflict } = await record(row, facts, known, true);
     // Batches are done with only once everything found in them is saved.
@@ -342,16 +382,26 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
       : !main ? "payment_mismatch"
       : main.state === "dead" || main.tx.status === "chargeback" || main.tx.status === "returnedItem" ? `payment_${main.tx.status}`
       : (taken(paymentId) ?? row.amountMinor) !== row.amountMinor ? "amount_mismatch"
+      : bounced ? "refund_voided"
       // An unclear status is a payment on its way to settling, or in a dispute that already ended.
-      : row.status === "review" && row.reason !== INCOMPLETE && main.state === "unclear" ? row.reason
+      : row.status === "review" && row.reason !== INCOMPLETE && main.state === "unclear" &&
+        !(row.reason === "payment_chargeback" && main.tx.status === "chargebackReversal") ? row.reason
       // Asking again at once gets no further, and what was not read could hold another payment.
       : partial && !more ? INCOMPLETE : null;
     const status = problem ? "review" : "paid";
-    const captures = events.filter(({ evidence }) => evidence.operationType === "capture").length;
-    const reason = problem ?? (captures > 1 ? "paid_twice" : null);
+    // Only while there is money to give back: a refund, void or dispute of the extra payment ends it.
+    let captures = 0, kept = 0;
+    for (const { evidence: { operationType, amountMinor } } of events) {
+      if (operationType === "capture") captures += 1;
+      if (operationType === "capture" || operationType === "dispute_won") kept += amountMinor;
+      else if (operationType !== "dispute_lost") kept -= amountMinor;
+    }
+    const reason = problem ?? (captures > 1 && kept > row.amountMinor ? "paid_twice" : null);
     // Within a day, what is unsettled now is in a batch. Another payment that is held or settling could still go through.
     const later = found?.complete === false || all.some(({ tx, state }) => tx.id !== paymentId && (state === "held" || state === "unclear"));
-    const saved = held && await finish(row, more ? now() + RETRY_MS : later ? now() + DAY_MS : null,
+    // A look that did not search leaves an unfinished search as it was.
+    const pending = !search && row.paymentId && row.status !== "held" && row.dueAt ? Date.parse(row.dueAt) : null;
+    const saved = held && await finish(row, more ? now() + RETRY_MS : later ? now() + DAY_MS : pending,
       { status, paymentId, reason, ...(next ? { scannedTo: next } : {}) });
     return result({ ...row, status, paymentId, reason }, { events, more: more || !saved });
   }
@@ -360,9 +410,8 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
   async function unpaid(row: DirectAttemptRecord, held: boolean, all: Array<ReturnType<typeof reading>>, found?: Found): Promise<AttemptResult> {
     const waiting = all.find(({ state }) => state === "held") ?? all.find(({ state }) => state === "unclear");
     const tried = all.length > 0 || Boolean(found?.matches.length);
-    // The last card form can outlive the checkout, and a payment made at its last moment takes time to be listed.
-    const settlesAt = (Math.max(row.requestExpiresAt, row.sessionExpiresAt ?? 0) + AUTHORIZE_NET_SETTLE_MARGIN_SECONDS) * 1000;
-    const late = !waiting && now() >= settlesAt;
+    // Counted from before the lists were read: they say nothing about what came after.
+    const late = !waiting && (found?.at ?? now()) >= settlesAt(row);
     const over = !waiting && (row.status === "expired" || row.status === "not_created" || (late && found?.complete === true));
     const status: DirectAttemptStatus = waiting ? "held" : over ? (row.sessionId ? "expired" : "not_created")
       // Too much has settled since to read it all, so a person has to look.
@@ -370,7 +419,9 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
     const paymentId = waiting?.tx.id ?? null;
     const reason = waiting ? (waiting.state === "held" ? "held_for_review" : "payment_unclear")
       : !over && found?.complete === false ? INCOMPLETE : tried ? "declined" : null;
-    const saved = held && await finish(row, over || late ? null : now() + (waiting ? HELD_MS : RETRY_MS), { status, paymentId, reason });
+    const saved = held && await finish(row, over || late ? null : waiting ? now() + HELD_MS : overdueAt(row), { status, paymentId, reason });
+    // An ending that was not saved is not one yet: whoever holds the lease may have died with it.
+    if (!saved && (over || late)) return result(row, { outcome: "unknown", reason: "busy", more: true });
     return result({ ...row, status, paymentId, reason }, {
       // Everything there is to know was read, so nobody has to send this again. A held payment waits for the owner.
       more: !saved, ...(status === "open" && ended(row) ? { outcome: "unknown" as const } : {}),
@@ -379,7 +430,10 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
 
   async function check(row: DirectAttemptRecord, hints: AuthorizeNetTransaction[] = []): Promise<AttemptResult> {
     assertBinding(row);
-    const held = await claim(attempts, row.id);
+    return look(row, await claim(attempts, row.id), hints);
+  }
+  /** `held` is the same attempt with its lease, or null when another call has it. */
+  function look(row: DirectAttemptRecord, held: DirectAttemptRecord | null, hints: AuthorizeNetTransaction[] = []): Promise<AttemptResult> {
     return holding(attempts, held, async () => {
       const current = held ?? row;
       // No form token was ever handed out, so nobody can have paid.
@@ -448,14 +502,14 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
         sessionUrl = assertAcceptHostedFormUrl(anet.hosted, keys.mode);
       } catch (error) { return tryLater(held, error); }
       // Counted from when the answer came, so a form that could still work is never taken for one that ran out.
-      const sessionCreatedAt = Math.floor(now() / 1000);
+      const sessionCreatedAt = Math.ceil(now() / 1000);
       const progress = {
         status: "open", sentAt: held.sentAt ?? iso(now()), sessionId, sessionUrl, sessionCreatedAt,
         sessionExpiresAt: sessionCreatedAt + AUTHORIZE_NET_FORM_TOKEN_SECONDS, reason: null,
       } as const;
       // Saved before anyone gets it. A token that was not saved is never shown, and charges nothing.
-      if (!await finish(held, now() + RETRY_MS, progress)) return reread(id);
       const open = { ...held, ...progress };
+      if (!await finish(held, overdueAt(open), progress)) return reread(id);
       return page(open, result(open));
     });
   }
@@ -469,6 +523,32 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
     return page(null, result(held, { outcome: "unknown", reason, more: true }));
   }
 
+  /** Null for a transaction this account does not have, such as the one in Authorize.net's own test notice. */
+  const readOrNull = (transactionId: string) => anet.transaction(transactionId).catch((error: unknown) => {
+    if (anetCode(error) === "E00040") return null;
+    throw error;
+  });
+  /** Read one transaction and find the attempt it is about. `hints` is what was read on the way. */
+  async function locate(id: string, reference?: string | null) {
+    const find = async (where: { paymentId: string } | { invoiceRef: string }) => (await attempts.query({ where, limit: 1 })).items[0]?.data;
+    const tx = await readOrNull(id);
+    const hints = tx ? [tx] : [];
+    reference = tx?.invoiceNumber ?? reference;
+    let row: DirectAttemptRecord | undefined, missing = !tx;
+    if (tx && (isRefund(tx) || DISPUTED.includes(tx.status ?? "")) && tx.refTransId) {
+      // A refund made in the Merchant Interface names the payment, not the checkout.
+      row = await find({ paymentId: tx.refTransId });
+      if (!row) {
+        const original = await readOrNull(tx.refTransId);
+        if (original) hints.push(original);
+        else missing = true;
+        reference = original?.invoiceNumber;
+      }
+    } else if (tx && isRefund(tx)) reference = null;
+    if (!row && reference) row = await find({ invoiceRef: reference });
+    return { tx, hints, row, missing: missing && !row };
+  }
+
   /** A signed notice says which transaction to read. Everything recorded comes from that read. */
   async function webhook(event: AuthorizeNetWebhookEvent) {
     const type = String(recordOf(event.payload).eventType);
@@ -476,36 +556,32 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
     const ignored = { ...answer, handled: false, result: null };
     const id = event.transactionId;
     if (!id || !type.startsWith("net.authorize.payment.")) return ignored;
-    const find = async (where: { paymentId: string } | { invoiceRef: string }) => (await attempts.query({ where, limit: 1 })).items[0]?.data;
-    /** Null for a transaction this account does not have, such as the one in Authorize.net's own test notice. */
-    const readOrNull = (transactionId: string) => anet.transaction(transactionId).catch((error: unknown) => {
-      if (anetCode(error) === "E00040") return null;
-      throw error;
-    });
-    const hints: AuthorizeNetTransaction[] = [];
-    const tx = await readOrNull(id);
-    let reference = tx?.invoiceNumber ?? event.invoiceReference;
-    if (tx) hints.push(tx);
-    let row: DirectAttemptRecord | undefined;
-    if (tx && isRefund(tx)) {
-      // A refund made in the Merchant Interface names the payment, not the checkout.
-      if (!tx.refTransId) return ignored;
-      row = await find({ paymentId: tx.refTransId });
-      if (!row) {
-        const original = await anet.transaction(tx.refTransId);
-        hints.push(original);
-        reference = original.invoiceNumber ?? undefined;
-      }
-    }
-    if (!row && reference) row = await find({ invoiceRef: reference });
+    const { tx, hints, row } = await locate(id, event.invoiceReference);
     // Its own reports can lag behind its notices. An error makes it send this one again.
     if (!tx && (row || type.endsWith("refund.created"))) throw new AuthorizeNetError("transaction_not_found");
     // One Authorize.net account can serve other stores and other software: their payments are not an error.
     if (!row) return ignored;
     const checked = await check(row, hints);
     // The lists may never name this refund, so only its notice can bring it back.
-    if (tx && isRefunded(tx) && !checked.events.some(({ evidence }) => evidence.providerOpId === tx.id)) checked.more = true;
+    if (tx && isRefunded(tx) && !tells(checked, tx)) checked.more = true;
     return { ...answer, handled: true, result: checked };
+  }
+  const tells = (checked: AttemptResult, tx: AuthorizeNetTransaction) => checked.events.some(({ evidence }) => evidence.providerOpId === tx.id);
+
+  /**
+   * Record one transaction a list showed, as its notice would have. `done` once
+   * nothing about it is left to do: it is saved, waits on its own attempt, or is
+   * not this store's. `missing`: it, or the payment it names, can't be read.
+   */
+  async function follow(id: string): Promise<"done" | "later" | "missing"> {
+    const { tx, hints, row, missing } = await locate(id);
+    if (!tx || missing) return "missing";
+    if (!row || row.merchantAccountId !== keys.merchantId || row.mode !== keys.mode) return "done";
+    const held = await claim(attempts, row.id);
+    if (!held) return "later";
+    const checked = await holding(attempts, held, () => sync(held, true, hints, undefined, false));
+    // A refund or a dispute names itself nowhere else, so it has to be on record before it is let go.
+    return !checked.more && (tells(checked, tx) || !(isRefunded(tx) || DISPUTED.includes(tx.status ?? ""))) ? "done" : "later";
   }
 
   // -------------------------------------------------------------------------
@@ -515,17 +591,18 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
   const reverse = (input: unknown): Promise<ReversalResult> => core.reverse(
     input, ["paid", "held"],
     attempt => buildAuthorizeNetInvoiceReference(attempt.storeId, generateAuthorizeNetShortRef()),
-    async (held, attempt) => {
-      try {
-        return await (held.status === "sending" ? findRefund(held, attempt) : reverseOnce(held, attempt));
-      } catch (error) {
-        // After `sending` was saved this leaves it so, and the next call looks for the refund instead of repeating it.
-        const reason = anetCode(error);
-        return held.status === "sending" && now() - Date.parse(held.sentAt ?? held.createdAt) > GIVE_UP_MS ? review(held, attempt, reason)
-          : core.settleReversal(held, attempt.id, now() + RETRY_MS, { reason });
-      }
-    },
+    reverseStep,
   );
+  async function reverseStep(held: ReversalOperationRecord, attempt: DirectAttemptRecord): Promise<ReversalResult> {
+    try {
+      return await (held.status === "sending" ? findRefund(held, attempt) : reverseOnce(held, attempt));
+    } catch (error) {
+      // After `sending` was saved this leaves it so, and the next call looks for the refund instead of repeating it.
+      const reason = anetCode(error);
+      return held.status === "sending" && now() - Date.parse(held.sentAt ?? held.createdAt) > GIVE_UP_MS ? review(held, attempt, reason)
+        : core.settleReversal(held, attempt.id, now() + RETRY_MS, { reason });
+    }
+  }
   const review = (held: ReversalOperationRecord, attempt: DirectAttemptRecord, reason: string) =>
     core.settleReversal(held, attempt.id, null, { status: "review", reason });
 
@@ -533,6 +610,25 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
   const wait = (held: ReversalOperationRecord, attempt: DirectAttemptRecord, reason: string) =>
     now() - Date.parse(held.createdAt) > GIVE_UP_MS ? review(held, attempt, reason)
       : core.settleReversal(held, attempt.id, now() + HOUR_MS, { status: "waiting_settlement", sentAt: null, reason });
+
+  /**
+   * Whoever got tired of waiting may have refunded in the Merchant Interface.
+   * Sending this one as well could give the money back twice. That refund may not be
+   * on record yet, so everything since the command is looked through as well.
+   */
+  async function refundedByHand(held: ReversalOperationRecord, tx: AuthorizeNetTransaction, known: Awaited<ReturnType<typeof core.savedRows>>): Promise<"yes" | "no" | "unclear"> {
+    const ours = (await operations.query({ where: { orderId: held.orderId }, limit: 100 })).items.map(({ data }) => data);
+    const byHand = (id: string) => !ours.some(({ providerOpId }) => providerOpId === id);
+    if ([...known.values()].some(item => item.operationType.endsWith("_refund") && item.createdAt >= held.createdAt && byHand(item.providerOpId))) return "yes";
+    const recorded = new Set([...known.values()].map(({ providerOpId }) => providerOpId));
+    // A list shows the card but not which payment was refunded.
+    const { matches, complete, cut } = await lookup(item => REFUNDED.includes(String(item.transactionStatus)) && !recorded.has(String(item.transId)) &&
+      String(item.accountNumber).endsWith(tx.cardLast4 ?? "") && !ours.some(({ refundRef }) => refundRef === item.invoiceNumber), held.createdAt);
+    for (const item of matches.slice(0, MAX_READS)) {
+      if ((await anet.transaction(String(item.transId))).refTransId === held.paymentId) return "yes";
+    }
+    return complete && !cut && matches.length <= MAX_READS ? "no" : "unclear";
+  }
 
   async function reverseOnce(held: ReversalOperationRecord, attempt: DirectAttemptRecord): Promise<ReversalResult> {
     if (held.status === "waiting_settlement" && held.dueAt !== null && held.dueAt > iso(now())) {
@@ -550,6 +646,10 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
       // Approved since it was last read as held: Commerce has to hear of the payment before it hears it was given back.
       const known = await core.savedRows(attempt);
       if (!core.captureOf(known, tx.id)) await record(attempt, [fact("capture", tx.id, amountMinor)], known);
+      if (held.status === "waiting_settlement" && status === "settledSuccessfully") {
+        const byHand = await refundedByHand(held, tx, known);
+        if (byHand !== "no") return byHand === "yes" ? review(held, attempt, "refunded_by_hand") : wait(held, attempt, "refunds_unread");
+      }
     }
     if (status === "voided" && whole) return core.completeReversal(held, attempt.id, held.paymentId);
 
@@ -597,5 +697,25 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
       : review(held, attempt, "refund_unconfirmed");
   }
 
-  return { start, verify, webhook, reverse };
+  /** Go on with an attempt the schedule claimed. */
+  async function resumeAttempt(held: DirectAttemptRecord): Promise<AttemptResult> {
+    if (held.status !== "held" || !held.paymentId) return look(held, held);
+    // Most often it still waits for the owner, and one read says so. The lists are only needed if it came to nothing.
+    return holding(attempts, held, async () => {
+      let tx: AuthorizeNetTransaction;
+      try { tx = await anet.transaction(held.paymentId!); } catch (error) {
+        const reason = anetCode(error);
+        await finish(held, now() + backoff(held.attempts), {});
+        return result(held, { reason });
+      }
+      if (!isHeld(tx)) return sync(held, true, [tx]);
+      await finish(held, now() + HELD_MS, {});
+      return result(held, { more: false });
+    });
+  }
+
+  return {
+    start, verify, webhook, reverse, core, anet, follow, resumeAttempt,
+    resumeReversal: (held: ReversalOperationRecord, attempt: DirectAttemptRecord) => core.advance(held, attempt, reverseStep),
+  };
 }

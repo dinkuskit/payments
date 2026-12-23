@@ -5,6 +5,7 @@ import { anetCode, createAnetClient, createAnetService, verifyAnetEvent } from "
 import { HOST_PROOF_KEY_SETTING, HostProofError, parseHostProofKeyRing } from "./evidence.js";
 import { readProviderKeys, type AnetKeys, type StripeKeys } from "./keys.js";
 import { DirectLedgerError, directStorage } from "./ledger.js";
+import { runReconcile } from "./reconcile.js";
 import { acknowledge, createDirectService, SettlementRefusal } from "./service.js";
 import { createStripeClient, StripeError, verifyStripeEvent, type StripeFetch } from "./stripe.js";
 
@@ -76,7 +77,7 @@ const inputField = (input: unknown, field: string) =>
 const privatePost = (handler: RouteHandler) =>
   ({ public: false, permission: "plugins:manage" as const, methods: ["POST" as const], handler });
 
-/** Private routes for the store's own server code (docs/direct-stripe.md, docs/authorize-net.md). */
+/** Private routes for the store's own server code (docs/direct-stripe.md, docs/direct-authorize-net.md). */
 export const settlementRoutes = {
   "settlement/start": privatePost(storeOnly(async (routeCtx, ctx) => (await service(ctx)).start(routeCtx.input))),
   "settlement/verify": privatePost(storeOnly(async (routeCtx, ctx) =>
@@ -99,5 +100,6 @@ export const settlementRoutes = {
     request: { body: "bytes" as const, headers: [...WEBHOOK_HEADERS] },
   },
   "settlement/reverse": privatePost(storeOnly(async (routeCtx, ctx) => (await service(ctx)).reverse(routeCtx.input))),
+  "settlement/reconcile": privatePost(storeOnly((_routeCtx, ctx) => runReconcile(ctx))),
   "settlement/ack": privatePost(storeOnly((routeCtx, ctx) => acknowledge(directStorage(ctx.storage), routeCtx.input))),
 } satisfies Routes;

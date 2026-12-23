@@ -1,13 +1,13 @@
 import { createPricedChargeLines } from "../checkout/charge-lines.js";
 import type { PaymentRequest } from "../commerce/checkout-port.js";
 import {
-  createDirectCore, iso, isPositive, isStoreUrl, isText, LEASE_MS, refundType, refuse, RETRY_MS,
+  backoff, createDirectCore, iso, isPositive, isStoreUrl, isText, LEASE_MS, refundType, refuse, RETRY_MS,
   type AttemptResult, type CoreOptions, type Fact, type ReversalResult,
 } from "./core.js";
 import { sha256Hex, type StripeKeys } from "./keys.js";
 import { createAttempt, releaseLease, saveProgress } from "./ledger.js";
 import {
-  encodeForm, isRecord, readAll, readCheckout, StripeError, type JsonRecord, type StripeClient,
+  disputeKinds, encodeForm, isRecord, readAll, readCheckout, StripeError, type JsonRecord, type StripeClient,
 } from "./stripe.js";
 import type { DirectAttemptRecord, FinancialOperationType, ReversalOperationRecord } from "./types.js";
 
@@ -25,6 +25,8 @@ export { acknowledge, MAX_ACKS, SettlementRefusal, type AttemptResult, type Reve
 /** Stripe forgets an idempotency key after 24 hours. Past this, look the call up and never send it again. */
 const RESEND_MS = 23 * 60 * 60 * 1000;
 const STRIPE_MIN_PAGE_SECONDS = 1800;
+/** The schedule learns from Stripe's events that a page was paid or ran out. Only a page they never told of is asked about by itself, this long after its end. */
+const PAGE_OVERDUE_MS = 10 * 60 * 1000;
 const TEST_CARD_MESSAGE = "Test mode, no real charge: pay with card 4242 4242 4242 4242, a future expiry date and three digits for the CVC.";
 
 const metadataOf = (value: JsonRecord): JsonRecord => (isRecord(value.metadata) ? value.metadata : {});
@@ -128,7 +130,8 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
       session = read ?? await stripe.session(row.sessionId);
     } catch (error) {
       const reason = stripeCode(error);
-      if (held) await finish(row, now() + RETRY_MS, { reason });
+      // Why it is in review is still needed.
+      if (held) await finish(row, now() + RETRY_MS, row.status === "review" ? {} : { reason });
       return result(row, { outcome: "unknown", reason });
     }
     const matches = session.id === row.sessionId && names(session, row);
@@ -136,25 +139,37 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
     if (!matches || reading.state !== "paid") {
       const status = !matches ? "review" : reading.state !== "unclear" ? reading.state : row.status === "paid" ? "paid" : "held";
       const reason = !matches ? "session_mismatch" : reading.state === "unclear" ? "payment_unclear" : null;
-      if (held) await finish(row, status === "open" || status === "held" ? now() + RETRY_MS : null, { status, reason });
+      const saved = held && await finish(row, status === "open" ? overdue(row) : status === "held" ? now() + backoff(row.attempts) : null, { status, reason });
+      // An ending that was not saved is not one yet: whoever holds the lease may have died with it.
+      if (!saved && status !== "open") return result(row, { outcome: "unknown", reason: reason ?? "busy", more: true });
       return result({ ...row, status, reason }, reading.state === "unclear" && matches ? { outcome: "unknown" } : {});
     }
 
     const { paymentId, amountMinor, currency, charge } = reading;
     const facts: Fact[] = [{ operationType: "capture", providerOpId: paymentId, amountMinor, currency }];
-    let unread: string | null = null;
+    const known = await core.savedRows(row);
+    const recordedRefund = (id: unknown) => known.get(core.ledgerId("full_refund", String(id))) ?? known.get(core.ledgerId("partial_refund", String(id)));
+    let unread: string | null = null, bounced = false;
     // Without the charge there is no telling, so ask.
     for (const [due, read] of [
-      [charge?.amount_refunded !== 0, () => refundFacts(paymentId, amountMinor)],
+      // Stripe may count a failed refund as never made, so one that is on record is read again as well.
+      [charge?.amount_refunded !== 0 || [...known.values()].some(item => item.operationType.endsWith("refund")), async () => {
+        const refunds = (await readAll(stripe.refunds, { payment_intent: paymentId })).reverse();
+        // Commerce was told this money went back, and it did not. Whether another refund makes up for it, only the owner knows.
+        bounced = refunds.some(({ id, status }) => (status === "failed" || status === "canceled") && recordedRefund(id));
+        return refunds.filter(refund => refund.status === "succeeded")
+          .map(refund => readFact(refund, paymentId, refundType(Number(refund.amount), amountMinor)));
+      }],
       [charge?.disputed !== false, () => disputeFacts(paymentId)],
     ] as const) {
       if (!due) continue;
       // What is certain is recorded, even when the key may not read the rest or Stripe is down.
       try { facts.push(...await read()); } catch (error) { unread = stripeCode(error); }
     }
-    const { events, more, conflict } = await record(row, facts);
+    const { events, more, conflict } = await record(row, facts, known);
     // An amount Commerce did not ask for is still money taken: it gets a proof too, and Commerce holds the order.
-    const problem = conflict ? "ledger_conflict" : amountMinor !== row.amountMinor || currency !== row.currency ? "amount_mismatch" : null;
+    const problem = conflict ? "ledger_conflict" : amountMinor !== row.amountMinor || currency !== row.currency ? "amount_mismatch"
+      : bounced || (unread && row.reason === "refund_failed") ? "refund_failed" : null;
     const status = problem ? "review" : "paid";
     const reason = problem ?? unread;
     const again = more || unread !== null;
@@ -171,22 +186,12 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
     return { operationType, providerOpId: id, amountMinor: amount, currency: currency.toUpperCase() };
   }
 
-  async function refundFacts(paymentId: string, capturedMinor: number): Promise<Fact[]> {
-    const refunds = await readAll(stripe.refunds, { payment_intent: paymentId });
-    return refunds.reverse().filter(refund => refund.status === "succeeded")
-      .map(refund => readFact(refund, paymentId, refundType(Number(refund.amount), capturedMinor)));
-  }
-
   async function disputeFacts(paymentId: string): Promise<Fact[]> {
     const disputes = await readAll(stripe.disputes, { payment_intent: paymentId });
-    return disputes.reverse().flatMap(dispute => {
-      // An inquiry (`warning_*`) or a prevented dispute takes no money.
-      const kinds: FinancialOperationType[] = dispute.status === "won" ? ["dispute_opened", "dispute_won"]
-        : dispute.status === "lost" ? ["dispute_opened", "dispute_lost"]
-        : dispute.status === "needs_response" || dispute.status === "under_review" ? ["dispute_opened"] : [];
-      return kinds.map(kind => readFact(dispute, paymentId, kind));
-    });
+    return disputes.reverse().flatMap(dispute => disputeKinds(dispute.status).map(kind => readFact(dispute, paymentId, kind)));
   }
+
+  const overdue = (row: DirectAttemptRecord) => Math.max(row.sessionExpiresAt! * 1000 + PAGE_OVERDUE_MS, now() + RETRY_MS);
 
   async function verify(attemptId: unknown): Promise<AttemptResult> {
     return check(await core.readAttempt(attemptId));
@@ -195,7 +200,10 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
   /** `signedSessionId` comes from a verified event, for an attempt whose own answer was lost. */
   async function check(row: DirectAttemptRecord, signedSessionId?: string): Promise<AttemptResult> {
     assertBinding(row);
-    const held = await claim(attempts, row.id);
+    return look(row, await claim(attempts, row.id), signedSessionId);
+  }
+  /** `held` is the same attempt with its lease, or null when another call has it. */
+  function look(row: DirectAttemptRecord, held: DirectAttemptRecord | null, signedSessionId?: string): Promise<AttemptResult> {
     return holding(attempts, held, async () => {
       let current: DirectAttemptRecord | null = held ?? row;
       let read: JsonRecord | undefined;
@@ -207,7 +215,8 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
         if (signedSessionId && held.sentAt) current = await saveSession(held, read = await stripe.session(signedSessionId));
         else if (held.status === "creating") current = await obtainSession(held);
         else {
-          await releaseLease(attempts, held, now());
+          // It ended without a page, so nothing is left to do.
+          await finish(held, null, {});
           return result(held);
         }
         if (!current) return reread(row.id);
@@ -258,7 +267,7 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
       const open = await obtainSession(held);
       if (!open) return reread(id);
       if (open.status === "held" || ranOut(open)) return withoutProofs(await sync(open as BoundAttempt, true));
-      await finish(open, now() + RETRY_MS, {});
+      await finish(open, overdue(open), {});
       return result(open);
     });
   }
@@ -334,11 +343,16 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
       return settle(null, { status: "review", reason: "refund_mismatch" });
     }
     if (status === "failed" || status === "canceled") return settle(null, { status: "refused", providerOpId: id, reason: `refund_${status}` });
-    if (status !== "succeeded") return settle(now() + RETRY_MS, { status: "sending", providerOpId: id, reason: null });
+    if (status !== "succeeded") return settle(now() + backoff(held.attempts), { status: "sending", providerOpId: id, reason: null });
     return core.completeReversal(held, attemptId, id);
   }
 
-  return { start, verify, webhook, reverse };
+  return {
+    start, verify, webhook, reverse, core, stripe,
+    /** Go on with work the schedule claimed. */
+    resumeAttempt: (held: DirectAttemptRecord) => look(held, held),
+    resumeReversal: (held: ReversalOperationRecord, attempt: DirectAttemptRecord) => core.advance(held, attempt, () => refundOnce(held, attempt.id)),
+  };
 }
 
 function chargeLines(payment: PaymentRequest): JsonRecord[] {

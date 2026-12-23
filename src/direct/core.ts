@@ -20,6 +20,9 @@ import type {
 /** Just over the 30 seconds EmDash lets a request run, so a live lease means a live worker. */
 export const LEASE_MS = 35_000;
 export const RETRY_MS = 60_000;
+const HOUR_MS = 60 * 60 * 1000;
+/** 1, 2, 4 and so on up to 60 minutes, so work that keeps failing leaves room for the rest. */
+export const backoff = (attempts: number) => Math.min(RETRY_MS * 2 ** Math.min(Math.max(attempts, 1) - 1, 6), HOUR_MS);
 /** Commerce takes a payment page that lasts 1,800 to 1,860 seconds by the provider's clock. */
 export const PAGE_SECONDS = 1845;
 /**
@@ -50,6 +53,14 @@ export interface SignedEvent {
   evidence: FinancialEventEvidence;
   proof: SignedFinancialProof;
 }
+
+/** Proofs are made here, when they are sent, and never stored. */
+export const signEvent = async (row: SettlementLedgerRecord, ring: HostProofKeyRing): Promise<SignedEvent> => ({
+  ledgerId: row.id,
+  acknowledged: row.ackedAt !== null,
+  evidence: financialEventEvidence(row),
+  proof: await signFinancialEvent(financialEventEvidence(row), ring),
+});
 
 export interface AttemptSession {
   sessionId: string;
@@ -87,6 +98,8 @@ export interface Fact {
   currency: string;
 }
 
+/** Events go out by time, then by ID. Of two saved in one moment, the end of a dispute has to come after its beginning. */
+export const afterItsBeginning = ({ operationType }: Pick<Fact, "operationType">) => Number(operationType === "dispute_lost");
 export const iso = (time: number) => new Date(time).toISOString();
 export const isText = (value: unknown, max = 500): value is string =>
   typeof value === "string" && value.trim().length > 0 && value.length <= max;
@@ -111,6 +124,8 @@ export interface CoreOptions {
   now?: () => number;
   newId?: () => string;
 }
+
+type ReversalWork = (held: ReversalOperationRecord, attempt: DirectAttemptRecord) => Promise<ReversalResult>;
 
 export function createDirectCore(
   options: CoreOptions,
@@ -144,12 +159,8 @@ export function createDirectCore(
     }
   }
 
-  const signed = async (row: SettlementLedgerRecord): Promise<SignedEvent> => ({
-    ledgerId: row.id,
-    acknowledged: row.ackedAt !== null,
-    evidence: financialEventEvidence(row),
-    proof: await signFinancialEvent(financialEventEvidence(row), ring),
-  });
+  const ledgerId = (operationType: FinancialOperationType, providerOpId: string) =>
+    `${account.provider}:${account.accountId}:${account.mode}:${operationType}:${providerOpId}`;
 
   type Known = Map<string, SettlementLedgerRecord>;
   /** The rows already saved for an order, by ledger ID. */
@@ -165,7 +176,7 @@ export function createDirectCore(
     return known;
   }
   /** The saved capture of one payment. The attempt's own row is written after it, so it can miss one. */
-  const captureOf = (known: Known, paymentId: string) => known.get(`${account.provider}:${account.accountId}:${account.mode}:capture:${paymentId}`);
+  const captureOf = (known: Known, paymentId: string) => known.get(ledgerId("capture", paymentId));
 
   /**
    * Record what the provider confirmed about one order. Rows already saved are
@@ -178,7 +189,7 @@ export function createDirectCore(
     const rows: SettlementLedgerRecord[] = [];
     let inserts = 0, more = false, conflict = false;
     for (const fact of facts) {
-      const event = { provider, merchantAccountId, mode, storeId, orderId, lockVersion, ...fact, observedAt: now() };
+      const event = { provider, merchantAccountId, mode, storeId, orderId, lockVersion, ...fact, observedAt: now() + afterItsBeginning(fact) };
       const wanted = buildLedgerRecord(event);
       let saved = known.get(wanted.id);
       if (!saved) {
@@ -198,7 +209,7 @@ export function createDirectCore(
       rows.sort((a, b) => (order(a) < order(b) ? -1 : 1));
     }
     const events: SignedEvent[] = [];
-    for (const item of rows) events.push(await signed(item));
+    for (const item of rows) events.push(await signEvent(item, ring));
     return { events, more, conflict };
   }
 
@@ -278,6 +289,15 @@ export function createDirectCore(
     return reversalResult(op, attemptId, conflict ? { outcome: "review", reason: "ledger_conflict" } : { events });
   };
 
+  /** Take a claimed operation one step further. One that another call finished meanwhile is only told again. */
+  const advance = (held: ReversalOperationRecord, attempt: DirectAttemptRecord, work: ReversalWork) =>
+    holding(operations, held, async () => {
+      if (held.status !== "done" && held.status !== "refused" && held.status !== "review") return work(held, attempt);
+      // Not only given back: a finished one must never come up again.
+      await rescheduleDue(operations, held, null, now());
+      return held.status === "done" ? recordReversal(held, attempt.id) : reversalResult(held, attempt.id);
+    });
+
   /**
    * Take one `settlement/reverse` command as far as a claimed, unfinished
    * operation, and hand that to `work`. A finished command is only told again.
@@ -286,7 +306,7 @@ export function createDirectCore(
     input: unknown,
     allowed: readonly DirectAttemptStatus[],
     newRef: (attempt: DirectAttemptRecord, commandId: string) => string | Promise<string>,
-    work: (held: ReversalOperationRecord, attempt: DirectAttemptRecord) => Promise<ReversalResult>,
+    work: ReversalWork,
   ): Promise<ReversalResult> {
     requireInput(isRecord(input));
     const { commandId, attemptId, amountMinor } = input;
@@ -311,11 +331,7 @@ export function createDirectCore(
     if (row.status === "refused" || row.status === "review") return reversalResult(row, attemptId);
     const held = await claim(operations, commandId);
     if (!held) return reversalResult(row, attemptId, { reason: "busy" });
-    return holding(operations, held, async () => {
-      if (held.status !== "done" && held.status !== "refused" && held.status !== "review") return work(held, attempt);
-      await releaseLease(operations, held, now());
-      return held.status === "done" ? recordReversal(held, attemptId) : reversalResult(held, attemptId);
-    });
+    return advance(held, attempt, work);
   }
 
   /** Give the operation back with this progress, and say so. */
@@ -328,13 +344,15 @@ export function createDirectCore(
     const done = { status: "done", providerOpId, reason: null } as const;
     // The ledger row comes first: a crash in between only repeats it.
     const recorded = await recordReversal({ ...held, ...done }, attemptId);
+    // This may have ended what the owner is told about a second payment, so the attempt is looked at again.
+    await attempts.updateIf(attemptId, { where: { reason: "paid_twice", leaseUntil: { lt: now() } }, set: { dueAt: iso(now()) } });
     await rescheduleDue(operations, held, null, now(), done);
     return recorded;
   }
 
   return {
-    attempts, operations, now, claim, holding, assertBinding, record, savedRows, captureOf, result, finish, readAttempt, reread, withoutProofs, readStart,
-    reverse, reversalResult, settleReversal, completeReversal,
+    attempts, operations, now, claim, holding, account, assertBinding, record, savedRows, ledgerId, captureOf, result, finish, readAttempt, reread, withoutProofs, readStart,
+    reverse, advance, reversalResult, settleReversal, completeReversal,
   };
 }
 

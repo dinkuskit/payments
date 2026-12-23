@@ -1,5 +1,5 @@
+import type { PluginContext } from "emdash/plugin";
 import { checkAuthorizeNetAccount } from "../authorize-net/config.js";
-import type { SettingsAccess } from "../registry/connection.js";
 import { isRecord, isWebhookSecret, stripeKeyMode, type JsonRecord, type SavedWebhook } from "./stripe.js";
 import type { DirectMode, DirectProvider } from "./types.js";
 
@@ -85,7 +85,7 @@ async function parseStripeKeys(saved: JsonRecord): Promise<StripeKeys | null> {
 }
 
 /** One settings read. */
-export async function readProviderKeys(settings: Pick<SettingsAccess, "getVersioned">): Promise<SavedKeys> {
+export async function readProviderKeys(settings: Pick<PluginContext["settings"], "getVersioned">): Promise<SavedKeys> {
   const entry = await settings.getVersioned<string>(PROVIDER_KEYS_SETTING);
   if (!entry || entry.value === null || entry.value === "") return { state: "none", revision: entry?.revision ?? null };
   const { revision } = entry;

@@ -384,7 +384,7 @@ test("a store Stripe can't reach, or a key that can't make webhooks, is saved an
   const local = await store({ siteUrl: "http://localhost:4321" });
   const shown = assertNoSecrets(local, await saveKey(local, TEST_KEY));
   assert.match(shown, /Stripe key saved/);
-  assert.match(shown, /checked every minute, if your store is set up for direct payments\. Stripe can only send updates to a public HTTPS address/);
+  assert.match(shown, /checked every minute, if your store is set up for it\. Stripe can only send updates to a public HTTPS address/);
   assert.deepEqual(local.stripe.calls(), ["GET /v1/account"]);
   assert.equal((await local.setting<StripeKeys>("provider_keys"))!.webhook, null);
   assert.equal((await local.trusted("settlement/webhook", new TextEncoder().encode("{}")) as { code: string }).code, "WEBHOOK_NOT_SET_UP");
@@ -404,7 +404,7 @@ test("a store Stripe can't reach, or a key that can't make webhooks, is saved an
   limited.stripe.before = request => request.path === "/v1/webhook_endpoints"
     ? limited.stripe.fail(403, { type: "invalid_request_error", message: "synthetic private text" }) : undefined;
   const page = assertNoSecrets(limited, await saveKey(limited, RESTRICTED_KEY));
-  assert.match(page, /checked every minute, if your store is set up for direct payments\. Payments couldn't set up a webhook in Stripe.*give the key write access to Webhook Endpoints/);
+  assert.match(page, /checked every minute, if your store is set up for it\. Payments couldn't set up a webhook in Stripe.*give the key write access to Webhook Endpoints/);
   assert.doesNotMatch(page, /synthetic private text/);
   assert.equal((await limited.setting<StripeKeys>("provider_keys"))!.webhook, null);
   // Once the key may, Check Stripe finishes the job.
@@ -497,7 +497,7 @@ test("an unfinished account is sent to the Stripe Dashboard, and takes test paym
   assert.ok((await start()).ok);
 });
 
-test("disconnecting warns while a payment is open, removes the webhook and brings Connect back", async () => {
+test("disconnecting warns while a payment is open, removes the webhook and offers both providers again", async () => {
   const host = await store();
   const { stripe } = host;
   await host.actions.plugin.updateSettings({ host_proof_key: JSON.stringify(await proofRing()) });
@@ -509,7 +509,8 @@ test("disconnecting warns while a payment is open, removes the webhook and bring
   assert.equal(stripe.webhooks.length, 1);
   const gone = texts(await press(host, "disconnect_stripe_anyway"));
   assert.match(gone, /Stripe disconnected/);
-  assert.match(gone, /"action_id":"connect"/);
+  assert.match(gone, /"action_id":"save_stripe_key".*"action_id":"save_authorize_net"/);
+  assert.doesNotMatch(gone, /"action_id":"connect"/);
   assert.equal(await host.inspect.settings.raw("provider_keys") ?? null, null);
   assert.deepEqual(stripe.webhooks, []);
   assert.equal((await host.trusted("settlement/verify", { attemptId: "attempt-1001" }) as { code: string }).code, "NOT_CONNECTED");

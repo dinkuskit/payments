@@ -1,8 +1,8 @@
 # Direct Stripe (the store's own key)
 
-A store can pay through its own Stripe key instead of the hosted Payments
-service. The plugin then calls `api.stripe.com` itself, and neither the settings
-page nor checkout needs DinkusKit.com.
+A store pays through its own Stripe key. The plugin calls `api.stripe.com`
+itself and never calls DinkusKit.com
+([decision 042](CHARTER.md#product-boundary)).
 
 [Direct Authorize.net](direct-authorize-net.md) uses the same routes with its own
 rules. A store has one provider at a time.
@@ -10,8 +10,9 @@ rules. A store has one provider at a time.
 **Status:** built and tested against a stand-in for Stripe. It has not been run
 against a real Stripe account, on a deployed Worker, or on production D1. Until a
 store's own server code calls the routes below, a saved key does nothing at
-checkout. Nothing here polls on a schedule: the store's code has to call
-`settlement/verify`.
+checkout. That code also has to call
+[`settlement/reconcile`](#the-schedule-settlementreconcile) every minute: the
+plugin has no timer of its own.
 
 ## Saving a key
 
@@ -29,7 +30,7 @@ secret keys work, and the key itself says whether it is for test or live.
 
 | Situation | Result |
 | --- | --- |
-| Localhost, or no public HTTPS address | Saved without a webhook. The page says payments are checked every minute if the store is set up for it: that is the store's own schedule calling `settlement/verify` |
+| Localhost, or no public HTTPS address | Saved without a webhook. The page says payments are checked every minute if the store is set up for it: that is the store's own schedule calling `settlement/reconcile` |
 | The key may not make webhooks | The same, and the page says which permission to give |
 | The webhook Payments made was turned off, changed or deleted in Stripe, and a new one can't be made | The old webhook is forgotten, removed from Stripe if it is still at this address, and the page says updates stopped. **Check Stripe** tries again. If Stripe's list of webhooks can't be read, the saved one is kept |
 | The owner pastes a signing secret, for example from `stripe listen` | That secret is used from then on, no webhook is made, and the one Payments made before is removed |
@@ -38,7 +39,10 @@ secret keys work, and the key itself says whether it is for test or live.
 | The saved key or account ID was edited by hand | Refused before Stripe is called; the key has to be pasted again |
 
 A restricted key needs to read its own account, and to write Checkout Sessions,
-Refunds and Webhook Endpoints, and to read PaymentIntents, Charges and Disputes.
+Refunds and Webhook Endpoints, and to read PaymentIntents, Charges, Disputes and
+**Events**. Without Events the schedule answers `degraded` with
+`more_permissions_required`: it still settles every checkout one by one, but
+learns of refunds and disputes made in the Dashboard from webhooks only.
 Whether Stripe lets a restricted key read its own account still has to be
 confirmed in a Stripe sandbox.
 
@@ -48,7 +52,7 @@ account's key later picks the work up again.
 
 ## Routes for the store's own code
 
-All five are private (`public: false`, `plugins:manage`) and take POST only.
+All six are private (`public: false`, `plugins:manage`) and take POST only.
 Each refuses a call that carries a signed-in person, an Administrator or an API
 token included, before it reads a setting. Over HTTP EmDash lets only a signed-in
 person reach a private route, so a call with nobody is the store's own code.
@@ -59,6 +63,7 @@ person reach a private route, so a call with nobody is the store's own code.
 | `settlement/verify` | `{ attemptId }` | Reads the payment, its refunds and its disputes from Stripe, and records them |
 | `settlement/webhook` | The raw request body as bytes, with the `stripe-signature` header | Checks the signature, then does what `verify` does |
 | `settlement/reverse` | `{ commandId, attemptId, amountMinor }` | Refunds once per `commandId` |
+| `settlement/reconcile` | nothing | One tick of the schedule, see [below](#the-schedule-settlementreconcile) |
 | `settlement/ack` | `{ ledgerIds }`, at most 8 | Marks events Commerce has saved |
 
 `lock` is what Commerce's `checkout/addons/start` answers. Every route is safe to
@@ -133,5 +138,61 @@ code; search the message for it.
 - **Redirects from Stripe are refused**, so the key is sent to
   `api.stripe.com` only.
 
-A refund that Stripe reports as failed after it had succeeded is not recorded
-yet. Stripe emails the account's owner about it.
+- **A refund that failed after it had succeeded** puts the attempt in `review`
+  with the reason `refund_failed`, and Payment settings names the order for 90
+  days. The refund's event stands, because Commerce already has it and there is no
+  event that takes one back.
+- **An ending that could not be saved is not told.** If another call holds the
+  attempt, and may have died with it, the answer is `unknown` with the reason
+  `busy`. Ask again.
+
+## The schedule: `settlement/reconcile`
+
+Webhooks get lost and shoppers close tabs. The store's code calls this route
+every minute, for either provider. Each call:
+
+1. **Reads what happened** from the provider's own lists, never by asking about
+   each abandoned cart. For Stripe that is `GET /v1/events`: checkouts completed or
+   expired, payments, refunds made or failed, and disputes. An event only says
+   which attempt to read again. Only an expired page with no card tried is ended
+   from its event alone. For Authorize.net see
+   [its own lists](direct-authorize-net.md#what-the-schedule-reads).
+2. **Reads attempts that are due**, such as one whose answer was lost.
+3. **Takes at most one unfinished refund or void a step further.**
+4. **Hands out up to 4 events** Commerce has not confirmed, each with a proof signed
+   just now. One that is not acknowledged comes again after about 1, 2, 4 and up
+   to 60 minutes.
+
+```ts
+{
+  status: "ok" | "degraded" | "not_connected",
+  proofs: [{ ledgerId, acknowledged, evidence, proof }],
+  more: boolean,
+  webhookHealth?: { status: "active" | "repaired" | "broken" | "none" | "unknown", checkedAt },
+  summary: {
+    provider, ended: [{ attemptId, orderId, lockVersion, outcome }],
+    attempts, reversals, calls, problem: string | null,
+  },
+}
+```
+
+- Give each of `proofs` to Commerce's `checkout/financial-event`, then its
+  `ledgerId` to `settlement/ack`.
+- `more: true`: work is waiting, so call again now. Stop after a few calls and
+  leave the rest to the next minute.
+- `summary.ended` lists checkouts found over and unpaid. It is a hint told once;
+  `settlement/verify` answers the same at any time.
+- `degraded`: something failed and is tried again. `summary.problem` is a short
+  code, never a provider's text.
+- `not_connected`: no usable key is saved. Events that are still waiting are handed
+  out all the same.
+
+**Limits.** EmDash ends a sandboxed request at its 31st settings, storage or
+network call and after 30 seconds. Every call is counted from the first, the 31st
+is refused, and what is needed to save the place and hand out events is kept back.
+Nothing new is begun after 10 seconds. Which kind of work goes first changes every
+tick, so none can crowd out the others.
+
+**Safe to repeat, overlap and kill.** Findings are written before the place in the
+list, which is saved last and only over the one that was read. The first look goes
+back one day.

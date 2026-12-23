@@ -4,6 +4,7 @@ import {
   DIRECT_ATTEMPT_STATUSES,
   REVERSAL_OPERATION_STATUSES,
   REVERSAL_OPERATION_TYPES,
+  type CursorRecord,
   type DirectAttemptRecord,
   type FinancialEventEvidence,
   type LeasedRecord,
@@ -20,11 +21,16 @@ import {
  * One rule holds for every collection: `compareAndSet(id, null, row)` creates a
  * row, and `updateIf` is the only way it changes afterwards. Whole-row writes
  * (`put`, or `compareAndSet` with a revision) could undo another worker's lease.
+ *
+ * `cursors` is the exception. Nobody leases a cursor: the schedule reads one with its
+ * revision and saves it whole with `compareAndSet`, so the slower of two ticks loses its save.
  */
 
 /** EmDash returns at most this many rows from one query. */
 const PAGE = 100;
 const MAX_PAGES = 3;
+/** D1 takes 100 values in one query, some of which EmDash needs itself. */
+export const QUERY_VALUES = 50;
 /** EmDash allows a sandboxed request 30 calls, and a claim is only the start of the work. */
 const MAX_CLAIM = 20;
 /** EmDash's longest storage ID. */
@@ -33,20 +39,28 @@ const MAX_ID_LENGTH = 1024;
 /** The part of EmDash's storage collection this module uses. */
 export interface RowStore<T> {
   get(id: string): Promise<T | null>;
+  /** One call, however many IDs. */
+  getMany(ids: string[]): Promise<Map<string, T>>;
   compareAndSet(id: string, expectedRevision: null, data: T): Promise<{ applied: boolean }>;
   updateIf(id: string, args: UpdateIfArgs<T>): Promise<UpdateIfResult<T>>;
   query(options: {
-    where: Record<string, string | { lte: string }>;
-    orderBy?: Record<string, "asc">;
+    where: Record<string, string | { lte: string } | { gte: string } | { in: string[] }>;
+    orderBy?: Record<string, "asc" | "desc">;
     limit: number;
     cursor?: string;
   }): Promise<{ items: Array<{ id: string; data: T }>; cursor?: string }>;
+}
+
+export interface CursorStore {
+  getVersioned(id: string): Promise<{ value: CursorRecord; revision: string } | null>;
+  compareAndSet(id: string, expectedRevision: string | null, data: CursorRecord): Promise<{ applied: boolean }>;
 }
 
 export interface DirectStorage {
   attempts: RowStore<DirectAttemptRecord>;
   ledger: RowStore<SettlementLedgerRecord>;
   operations: RowStore<ReversalOperationRecord>;
+  cursors: CursorStore;
 }
 
 /** Give the manifest's collections their row types. */
@@ -54,6 +68,7 @@ export const directStorage = (storage: PluginContext["storage"]): DirectStorage 
   attempts: storage.attempts as RowStore<DirectAttemptRecord>,
   ledger: storage.ledger as RowStore<SettlementLedgerRecord>,
   operations: storage.operations as RowStore<ReversalOperationRecord>,
+  cursors: storage.cursors as CursorStore,
 });
 
 export class DirectLedgerError extends Error {
@@ -233,6 +248,8 @@ export interface ClaimOptions {
   leaseMs: number;
   leaseOwner: string;
 }
+/** Rows only passed on to someone else: each is due again at `again(row)` in case that fails, and nobody holds it meanwhile. */
+type HandOut<T> = Pick<ClaimOptions, "now" | "limit"> & { again: (row: T) => number };
 
 function newClaim({ now, leaseMs, leaseOwner }: Omit<ClaimOptions, "limit">): Partial<LeasedRecord> {
   if (!isTime(now) || !isCount(leaseMs) || !isTime(now + leaseMs) || !hasText(leaseOwner)) {
@@ -246,26 +263,27 @@ function newClaim({ now, leaseMs, leaseOwner }: Omit<ClaimOptions, "limit">): Pa
  * never taken. A worker can crash after its provider or Commerce call, so the
  * same work can be claimed again: whatever it does must be safe to repeat.
  */
-async function claimDue<T extends LeasedRecord>(rows: RowStore<T>, options: ClaimOptions): Promise<T[]> {
+async function claimDue<T extends LeasedRecord>(rows: RowStore<T>, options: ClaimOptions | HandOut<T>): Promise<T[]> {
   const { now, limit } = options;
   if (!isCount(limit) || limit > MAX_CLAIM) throw new DirectLedgerError("invalid_claim");
-  const lease = newClaim(options);
+  const lease = "again" in options ? null : newClaim(options);
+  const change = (row: T): Partial<LeasedRecord> => lease ?? { ...unleased(now), dueAt: iso((options as HandOut<T>).again(row)) };
   // Leased rows stay due, so read past them: they must not hide the unleased rows behind.
   const due = { dueAt: { lte: iso(now) } };
-  const free: string[] = [];
+  const free: Array<{ id: string; data: T }> = [];
   let cursor: string | undefined;
   for (let page = 0; page < MAX_PAGES && free.length < limit; page += 1) {
     const found = await rows.query({ where: due, orderBy: { dueAt: "asc" }, limit: PAGE, ...(cursor ? { cursor } : {}) });
-    free.push(...found.items.filter(item => item.data.leaseUntil < now).map(item => item.id));
+    free.push(...found.items.filter(item => item.data.leaseUntil < now));
     cursor = found.cursor;
     if (!cursor) break;
   }
   const claimed: T[] = [];
-  for (const id of free.slice(0, limit)) {
+  for (const { id, data } of free.slice(0, limit)) {
     try {
       const result = await rows.updateIf(id, {
         where: { ...due, leaseUntil: { lt: now } },
-        set: lease as Partial<T>,
+        set: change(data) as Partial<T>,
         delta: { attempts: { inc: 1 } } as UpdateIfArgs<T>["delta"],
       });
       if (result.applied) claimed.push(result.data);
@@ -280,7 +298,7 @@ async function claimDue<T extends LeasedRecord>(rows: RowStore<T>, options: Clai
 
 export const claimDueAttempts = (attempts: RowStore<DirectAttemptRecord>, options: ClaimOptions) =>
   claimDue(attempts, options);
-export const claimDueLedgerEvents = (ledger: RowStore<SettlementLedgerRecord>, options: ClaimOptions) =>
+export const claimDueLedgerEvents = (ledger: RowStore<SettlementLedgerRecord>, options: ClaimOptions | HandOut<SettlementLedgerRecord>) =>
   claimDue(ledger, options);
 export const claimDueOperations = (operations: RowStore<ReversalOperationRecord>, options: ClaimOptions) =>
   claimDue(operations, options);

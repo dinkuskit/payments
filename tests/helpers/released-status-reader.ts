@@ -1,5 +1,11 @@
-import { businessCountry as listedCountry } from "../business-country.js";
-import type { PaidTwiceNotice } from "../paid-twice.js";
+import { businessCountry as listedCountry } from "../../src/business-country.js";
+import type { PaidTwiceNotice } from "../../src/paid-twice.js";
+
+/*
+ * How the Payments plugin up to v0.6.1 reads `GET /v1/status`. The plugin no longer
+ * asks, but stores that have not updated still do, so what the hosted service
+ * answers has to stay readable by this.
+ */
 
 export const STATUS_STATES = [
   "disconnected",
@@ -39,12 +45,6 @@ export interface PaymentsStatus {
   businessCountry?: string | null;
   /** Authorize.net checkouts paid more than once, newest first. Absent when not asked for or there are none. */
   paidTwice?: PaidTwiceNotice[];
-}
-
-export interface StatusProjection {
-  availability: "unavailable" | "available";
-  status: PaymentsStatus | null;
-  message: string;
 }
 
 const statusKeys = new Set(["state", "mode", "bindingRef", "connectionEvidence", "testOrder", "businessCountry", "paidTwice"]);
@@ -162,13 +162,5 @@ export function decodeStatus(value: unknown): PaymentsStatus {
     ...(testOrder === undefined ? {} : { testOrder }),
     ...(value.businessCountry === undefined ? {} : { businessCountry: value.businessCountry as string | null }),
     ...(paidTwice === undefined ? {} : { paidTwice }),
-  };
-}
-
-export function unavailableStatusProjection(): StatusProjection {
-  return {
-    availability: "unavailable",
-    status: null,
-    message: "Connect your DinkusKit account to check payment setup. Account connection is not available in this build.",
   };
 }

@@ -1,6 +1,6 @@
 # Payments route authentication
 
-## Registry plugin: one exact public proof route
+## Registry plugin: no public route
 
 EmDash 1.2 supports `public: boolean` plus `permission`; it has no `admin`
 classification field. Every Payments plugin route must explicitly declare
@@ -11,13 +11,12 @@ stable (`dinkus-payments`, `r_3brsc2on3bu673rn`) and beta (`dinkus-payments-beta
 | Package | Method | Installed Registry path | Access | EmDash authorization |
 | --- | --- | --- | --- | --- |
 | `dinkus-payments` | POST | `/_emdash/api/plugins/r_3brsc2on3bu673rn/admin` | Keep protected | `public: false`, `plugins:manage` |
-| `dinkus-payments` | GET | `/_emdash/api/plugins/r_3brsc2on3bu673rn/store-proof` | Exact public exception for ownership proof | `public: true`, redacted short-lived receipt |
 | `dinkus-payments-beta` | POST | `/_emdash/api/plugins/r_sffx6l4z6mpqliki/admin` | Keep protected | `public: false`, `plugins:manage` |
-| `dinkus-payments-beta` | GET | `/_emdash/api/plugins/r_sffx6l4z6mpqliki/store-proof` | Exact public exception for ownership proof | `public: true`, redacted short-lived receipt |
 
-Both packages also have five private POST routes for the store's own server code:
+Both packages also have six private POST routes for the store's own server code:
 `settlement/start`, `settlement/verify`, `settlement/webhook`,
-`settlement/reverse` and `settlement/ack` (`public: false`, `plugins:manage`).
+`settlement/reverse`, `settlement/reconcile` and `settlement/ack`
+(`public: false`, `plugins:manage`).
 EmDash turns away anonymous callers, other roles and narrower API tokens. The
 first line of each route then refuses every signed-in person as well, an
 Administrator or their API token included, so only an in-process call gets
@@ -28,14 +27,13 @@ through. Never list them as public: Stripe calls the store's own
 `src/registry/manifest.ts` exports `registryRouteManifest` (for stable
 `r_3brsc2on3bu673rn`) and `betaRegistryRouteManifest` (for beta
 `r_sffx6l4z6mpqliki`), derived from the same route object as `src/plugin.ts`.
-Its `publicRoutes` contains only `/_emdash/api/plugins/r_3brsc2on3bu673rn/store-proof`
-(and `/_emdash/api/plugins/r_sffx6l4z6mpqliki/store-proof` for the beta manifest).
-If an operator separately authorizes Access configuration, only that exact GET
-route may bypass it for website ownership verification. Keep the admin route and
-callbacks `/_emdash/admin/plugins/r_3brsc2on3bu673rn/status` and
+Its `publicRoutes` is empty for both. Versions up to v0.6.1 had one public GET
+route for hosted Connect's ownership proof. **If an operator allowed that route
+past Access, remove the rule.** Keep the admin route and the settings pages
+`/_emdash/admin/plugins/r_3brsc2on3bu673rn/status` and
 `/_emdash/admin/plugins/r_sffx6l4z6mpqliki/status` protected. Never add a
-plugin-wide or `/_emdash/api/plugins/*` bypass. Checkout does not change this
-boundary; there is no public Registry shopper or webhook route.
+plugin-wide or `/_emdash/api/plugins/*` bypass: there is no public Registry
+shopper or webhook route.
 
 The publisher DID in `emdash-plugin.jsonc` (`did:plc:ekk4pjmkh3k3ql2kfoex3qt4`)
 and slugs `dinkus-payments` (stable) and `dinkus-payments-beta` (beta) derive the
@@ -47,13 +45,9 @@ and checks the package metadata. A changed publisher or slug requires a fresh
 manifest and installed-state check. The ID identifies a package; it does not
 prove that the package is installed on a site.
 
-The shared-store Registry client resolves the active installed identity
-(`r_3brsc2on3bu673rn` for stable or `r_sffx6l4z6mpqliki` for beta) for its
-callback and proof paths. Unknown or untrusted plugin IDs do not
-satisfy this client contract. The package publisher/slug identities are single-sourced
-in `src/registry/identity.ts`, verified against pinned EmDash derivation and
-package metadata. The website must register the same exact paths for both stable
-and beta plugin IDs. Read the actual `_plugin_state.plugin_id`,
+The package publisher/slug identities are single-sourced in
+`src/registry/identity.ts`, verified against pinned EmDash derivation and package
+metadata. Read the actual `_plugin_state.plugin_id`,
 `registry_publisher_did` and `registry_slug` before applying a site's route configuration.
 
 EmDash's production dispatcher checks user permission, admin token scope and
@@ -133,16 +127,14 @@ The route repair was exercised through EmDash 1.2.0's actual Registry installer
 with its upstream synthetic authoritative-record fixture. The installer checked
 the official artifact checksum, archive, package identity, declared access and
 public-route consent, then persisted the derived ID, publisher DID and slug.
-The real local website consent returned to the hashed callback and fetched the
-hashed public proof route; the installed plugin exchanged the token and checked
-Payments status. See the shared-store consumer proof for hashes and limits.
+That run covered hosted Connect, which the plugin has since dropped.
 
 This is local installer and consumer proof, not live signed PDS publication or
 production DNS/Access qualification. The older seeded harness covers only
 post-install sandbox behavior. A sandbox purchase still needs a verified
 store/provider binding, Commerce checkout/wake/reconciliation integration and
 an explicitly authorized test provider. Processor setup, Commerce integration
-and live service configuration remain outside this consent/status consumer.
+and live service configuration remain outside it.
 
 The optional provider-identity route is an explicit action and is unavailable
 without the deployment operator allowlist and expected platform identity.

@@ -430,7 +430,7 @@ test("a localhost store is saved and polled; its notices still work if the owner
   await host.actions.plugin.updateSettings({ host_proof_key: JSON.stringify(await proofRing()) });
   const shown = assertNoSecrets(await save(host));
   assert.match(shown, /Authorize\.net keys saved/);
-  assert.match(shown, /checked every minute, if your store is set up for direct payments\. Authorize\.net can only send updates to a public HTTPS address/);
+  assert.match(shown, /checked every minute, if your store is set up for it\. Authorize\.net can only send updates to a public HTTPS address/);
   assert.equal(host.anet.calls().some(call => call.endsWith("webhooks")), false);
   assert.equal((await host.setting<AnetKeys>("provider_keys"))!.webhook, null);
   trace("9 polling", "http://localhost: saved with no webhook, page says checked every minute");

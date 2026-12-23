@@ -12,7 +12,7 @@
   "capabilities": [],
   "allowedHosts": [],
   "storage": {
-    "attempts": { "indexes": ["dueAt", "paymentId"], "uniqueIndexes": ["invoiceRef"] },
+    "attempts": { "indexes": ["dueAt", "paymentId", "reason", "updatedAt"], "uniqueIndexes": ["invoiceRef"] },
     "ledger": { "indexes": ["dueAt", "orderId"] },
     "operations": { "indexes": ["dueAt", "orderId"], "uniqueIndexes": ["refundRef"] },
     "cursors": { "indexes": [] }
