@@ -53,6 +53,8 @@ export interface SweepCursor {
   cuts: number;
   /** `transaction:status`, for what needs no second look. */
   seen: string[];
+  /** Whether `:returnedItem` entries saved by older versions have been cleared for one re-evaluation. */
+  returnedRescanned?: boolean;
   /** Transactions still to be recorded. `ref` is that of the checkout, if no payment of it is on record yet: such a one is never let go. */
   waiting: Array<{ id: string; status: string; ref: string; tries: number; at: number }>;
   pass: null | {
@@ -76,7 +78,7 @@ export interface SweepCursor {
 }
 
 export const newSweepCursor = (now: number): SweepCursor => ({
-  since: now - FIRST_DAYS * DAY_MS, settledTo: now - FIRST_DAYS * DAY_MS, cuts: 0, seen: [], waiting: [], pass: null,
+  since: now - FIRST_DAYS * DAY_MS, settledTo: now - FIRST_DAYS * DAY_MS, cuts: 0, seen: [], returnedRescanned: true, waiting: [], pass: null,
   scan: { at: now, from: null, queue: [], page: 1 }, health: null,
 });
 
@@ -94,6 +96,12 @@ interface Run {
 
 export function createSweep(tick: Tick, cursor: SweepCursor, { anet, core, follow }: Pick<ReturnType<typeof createAnetService>, "anet" | "core" | "follow">) {
   const { budget, now, storage: { attempts, ledger } } = tick;
+  if (!cursor.returnedRescanned) {
+    const kept = cursor.seen.filter(entry => !entry.endsWith(`:${RETURNED}`));
+    if (kept.length !== cursor.seen.length && cursor.scan.from === null) cursor.scan.at = Math.min(cursor.scan.at, now());
+    cursor.seen = kept;
+    cursor.returnedRescanned = true;
+  }
   const seen = new Set(cursor.seen);
 
   /** Record what a list just showed, or with `again` what could not be recorded before, oldest first. False when it stopped early. */

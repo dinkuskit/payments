@@ -18,9 +18,13 @@ export class BudgetError extends Error {
 /** Counts every call one request makes out of the sandbox, and refuses the one that would be too many. */
 export function createBudget(clock: () => number = Date.now) {
   const startedAt = clock();
-  let used = 0, reserved = 0;
+  let used = 0, reserved = 0, spentOut = false;
+  const refuse = (): never => {
+    spentOut = true;
+    throw new BudgetError();
+  };
   const spend = () => {
-    if (used + reserved >= CALL_LIMIT) throw new BudgetError();
+    if (used + reserved >= CALL_LIMIT) refuse();
     used += 1;
   };
   const counted = <A extends unknown[], R>(call: (...args: A) => Promise<R>) => async (...args: A): Promise<R> => {
@@ -40,6 +44,8 @@ export function createBudget(clock: () => number = Date.now) {
     used: () => used,
     /** Calls left for work, beyond those kept back. */
     left: () => CALL_LIMIT - reserved - used,
+    /** Whether a call or deadline was actually refused in this request. */
+    exhausted: () => spentOut,
     /** Keep this many calls back for the end of the request. */
     reserve(calls: number) { reserved = calls; },
     /** Whether work of up to this many calls may still begin. */
@@ -53,7 +59,7 @@ export function createBudget(clock: () => number = Date.now) {
     }),
     fetch: (from: StripeFetch): StripeFetch => async (url, init) => {
       const left = startedAt + DEADLINE_MS - clock();
-      if (left <= 0) throw new BudgetError();
+      if (left <= 0) refuse();
       spend();
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {

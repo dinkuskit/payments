@@ -989,3 +989,44 @@ test("authorize.net: cards that were simply declined are never read one by one",
   within(await f.minutes(6));
   assert.deepEqual([f.fake.count("getTransactionDetailsRequest"), f.saved("ledger").length, attempt(f).status], [0, 0, "open"]);
 });
+
+test("authorize.net: a returned payment already marked seen by an older cursor is re-evaluated after upgrade", async () => {
+  const f = await paid("authorize_net");
+  f.fake.settle();
+  await f.minutes(6);
+  assert.equal(attempt(f).status, "paid");
+  const cursorId = `authorize_net:${attempt(f).merchantAccountId}:test`;
+  const saved = await f.storage.cursors.getVersioned(cursorId);
+  assert.ok(saved, `missing cursor ${cursorId}`);
+  const parsed = JSON.parse(saved.value.value);
+  parsed.sweep.seen = [...parsed.sweep.seen, `${f.paymentId}:returnedItem`];
+  delete parsed.sweep.returnedRescanned;
+  parsed.sweep.scan = { at: f.at.now + 10 * DAY, from: null, queue: [], page: 1 };
+  assert.equal((await f.storage.cursors.compareAndSet(cursorId, saved.revision, { ...saved.value, value: JSON.stringify(parsed) })).applied, true);
+  f.payment.status = "returnedItem";
+  within(await f.minutes(6));
+  assert.deepEqual([attempt(f).status, attempt(f).reason], ["review", "payment_returnedItem"]);
+});
+
+test("stripe: a provider failure on the final permitted work call still reports degraded", async () => {
+  const f = await open("stripe");
+  Object.assign(f.rows.attempts.saved.get(id), { dueAt: new Date(f.at.now).toISOString() });
+  f.rows.cursors.saved.set(`stripe:${attempt(f).merchantAccountId}:test`, { value: { value: JSON.stringify({ turn: 1 }), updatedAt: "" }, revision: "x" });
+  let failedOnce = false;
+  let exhaustedAtFailure = null;
+  const budget = createBudget();
+  const wrappedFetch = budget.fetch(async () => {
+    failedOnce = true;
+    budget.reserve(CALL_LIMIT - budget.used());
+    exhaustedAtFailure = budget.exhausted();
+    return new Response(JSON.stringify({ error: { message: "down", type: "api_error" } }), { status: 500, headers: { "content-type": "application/json" } });
+  });
+  const answer = await reconcile({
+    budget, storage: budget.storage(f.storage), fetch: wrappedFetch, ring, keys: f.settings.keys, siteUrl: "", now: f.now,
+    newId: () => "final-call", saveWebhook: async () => true,
+  });
+  assert.equal(failedOnce, true);
+  assert.equal(exhaustedAtFailure, false);
+  assert.equal(answer.status, "degraded");
+  assert.ok(answer.summary.problem);
+});
