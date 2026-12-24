@@ -1,6 +1,6 @@
 ---
 name: payments-cli
-description: Check a site's DinkusKit Payments connection with dinkus-payments, read the result correctly, and know when to stop and hand off to a human.
+description: Check a site's connection to the hosted DinkusKit Payments service (plugins up to v0.6.1) with dinkus-payments, read the result correctly, and know when to stop and hand off to a human.
 ---
 
 # Payments CLI
@@ -9,6 +9,10 @@ The mechanics live in the CLI and [the CLI spec](../../docs/CLI-SPEC.md);
 `dinkus-payments <command> --help` is the reference. This skill covers judgment.
 The CLI runs from a checkout of this repository, so `dinkus-payments` below
 means `node bin/dinkus-payments.mjs`.
+
+It reaches only the hosted service, which stores on plugins up to v0.6.1 use. A
+store on a later plugin has no endpoint or token to give it: read
+**Store > Payment settings** in that store's admin instead.
 
 1. **Check status first.** Run
    `dinkus-payments --site <site-id> status --json`. Pass the endpoint with

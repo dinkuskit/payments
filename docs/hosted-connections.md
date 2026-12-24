@@ -175,6 +175,10 @@ never repository content or Registry plugin input.
 
 ## Remaining delivery work
 
+This list predates [decision 042](CHARTER.md#product-boundary): the plugin has since
+dropped its client for this service (step 2), and what becomes of the service is a
+separate decision.
+
 1. Provide the real shared DinkusKit identity service, authorized site grants,
    sign-in reuse, and the two authenticated Stripe return/refresh pages.
 2. Implement and prove the EmDash 1.0 registry sandbox/Block Kit client using

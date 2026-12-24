@@ -22,6 +22,12 @@ takes your own keys instead and contacts no DinkusKit server. If you used Connec
 read
 [what to do before you update](https://dinkuskit.com/docs/reference/payments#if-you-used-dinkuskit-connect-before).
 
+## Do I need a DinkusKit server, or a self-hosted version?
+
+No. Payments does its work inside your own store and talks straight to Stripe or
+Authorize.net. There is no Payments server to deploy, and this one listing is for
+every store.
+
 ## Does Payments create my storefront or manage shipping?
 
 No. Your site provides the storefront, Commerce owns products and orders, and

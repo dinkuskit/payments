@@ -1,5 +1,11 @@
 # `dinkus-payments` CLI Specification
 
+> **Plugins up to v0.6.1 only.** The plugin no longer has hosted Connect: it takes
+> the store's own keys and calls no DinkusKit.com host
+> ([decision 042](CHARTER.md#product-boundary), [Direct Stripe](direct-stripe.md),
+> [Direct Authorize.net](direct-authorize-net.md)). This page stays for the hosted
+> service and for stores that have not updated.
+
 Status: Locked for the scaffold slice (GrillTrack `payments-cli-scaffold-032`).
 The answers to the questions the draft left open are under
 [Decisions](#decisions).
@@ -18,10 +24,10 @@ Executable: `dinkus-payments`
 
 Package: `@dinkuskit/payments` (public `0.2.8` release preparation, unpublished)
 
-One-liner: inspect one site's Payments connection and checkout state, and start
-or resume provider onboarding, through the same authenticated API that the
-Registry plugin and Commerce use. For a new Stripe Accounts v2 connection,
-start setup in Payment settings; the CLI can resume it but cannot choose the
+One-liner: inspect one site's connection to the hosted service and its checkout
+state, and start or resume provider onboarding, through the authenticated API that
+plugins up to v0.6.1 use. For a new Stripe Accounts v2 connection, start setup in
+such a plugin's Payment settings; the CLI can resume it but cannot choose the
 business country.
 
 `dinkus-payments` is a client, not a second payments engine. It holds no

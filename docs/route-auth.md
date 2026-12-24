@@ -58,7 +58,8 @@ route metadata, and exercises anonymous and insufficient-role denials.
 
 ## Hosted service: separate origin and authentication
 
-These are hosted Worker routes, **not** `/_emdash/api/plugins/...` routes.
+These are hosted Worker routes, **not** `/_emdash/api/plugins/...` routes. They
+serve only stores on plugins up to v0.6.1 and the [playground](playground-tenant.md).
 `src/hosted/manifest.ts` drives dispatch methods and JWT scopes. Browser input
 cannot choose a provider or supply an authoritative quote; only the scoped
 Commerce service is admitted to checkout operations.
