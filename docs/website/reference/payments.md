@@ -94,6 +94,8 @@ A shopper returning to the site is not payment confirmation, and neither is a we
 
 For a test order, use the provider's test cards, then open the order in Commerce and check that it is paid.
 
+For legacy stores still using the retained hosted Payments Worker (plugin versions through `0.6.1`, separate from direct EmDash plugin routes), both public hosted webhook routes (`POST /v1/webhooks/stripe` and `POST /v1/webhooks/authorize-net/{siteId}`) cap request bodies at 256 KiB (`262,144` bytes) before signature verification and reject larger payloads with HTTP `413` (`{ "error": "payload_too_large" }`).
+
 ## Troubleshooting
 
 If an order stays unpaid although the shopper paid, check that your site's scheduler really runs every minute. A schedule in source is not proof that a deployed host has its Cron Trigger configured. Look at the existing order before placing another.

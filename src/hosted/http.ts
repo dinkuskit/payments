@@ -35,6 +35,49 @@ type WakeApi = {
 };
 
 const MAX_CHECKOUT_BODY_BYTES = 128 * 1024;
+const MAX_WEBHOOK_BODY_BYTES = 256 * 1024;
+
+class WebhookBodyTooLargeError extends Error {
+  constructor() {
+    super("payload_too_large");
+  }
+}
+
+async function readRawBodyBounded(request: Request, maxBytes: number): Promise<Uint8Array> {
+  const declared = request.headers.get("content-length")?.trim();
+  if (declared && /^\d+$/.test(declared)) {
+    const declaredBytes = Number(declared);
+    if (!Number.isSafeInteger(declaredBytes) || declaredBytes > maxBytes) {
+      if (request.body) {
+        try { await request.body.cancel(); } catch { /* ignore already-locked or errored streams */ }
+      }
+      throw new WebhookBodyTooLargeError();
+    }
+  }
+  if (request.body === null) return new Uint8Array(0);
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxBytes) throw new WebhookBodyTooLargeError();
+      chunks.push(value);
+    }
+  } finally {
+    await reader.cancel();
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
 
 const PAY_PAGE_SCRIPT = "document.forms[0].submit();";
 const PAY_PAGE_STYLE = `
@@ -214,9 +257,11 @@ export function createHostedHandler(options: {
       if (!signature) return respond({ error: "missing_signature" }, 400);
       try {
         // Verify the original bytes. Do not JSON.parse before signature use.
-        await options.webhook(new Uint8Array(await request.arrayBuffer()), signature, request.headers.get("stripe-account"));
+        const rawBody = await readRawBodyBounded(request, MAX_WEBHOOK_BODY_BYTES);
+        await options.webhook(rawBody, signature, request.headers.get("stripe-account"));
         return respond({ received: true });
       } catch (error) {
+        if (error instanceof WebhookBodyTooLargeError) return respond({ error: "payload_too_large" }, 413);
         if (error instanceof WebhookError) return respond({ error: error.message }, error.message === "raw_payload_required" || error.message === "missing_signature" ? 400 : 409);
         if (error instanceof CheckoutError) return respond({ error: error.message }, 409);
         if (error instanceof Error && /signature/i.test(error.message)) return respond({ error: "invalid_signature" }, 400);
@@ -231,9 +276,11 @@ export function createHostedHandler(options: {
       const eventId = request.headers.get("x-anet-notification-id");
       if (!signature || !eventId) return respond({ error: "missing_signature" }, 400);
       try {
-        const result = await options.authorizeNetWebhook(new Uint8Array(await request.arrayBuffer()), signature, eventId, authorizeNetSite);
+        const rawBody = await readRawBodyBounded(request, MAX_WEBHOOK_BODY_BYTES);
+        const result = await options.authorizeNetWebhook(rawBody, signature, eventId, authorizeNetSite);
         return respond(result?.ignored ? { received: true, ignored: true } : { received: true });
       } catch (error) {
+        if (error instanceof WebhookBodyTooLargeError) return respond({ error: "payload_too_large" }, 413);
         if (error instanceof AuthorizeNetWebhookError || error instanceof WebhookError ||
             (error instanceof Error && (error.message === "site_mismatch" || error.message === "invalid_invoice_reference"))) {
           return respond({ error: error instanceof Error ? error.message : "site_mismatch" }, 400);
