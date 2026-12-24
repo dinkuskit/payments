@@ -138,7 +138,7 @@ export function fakeAnet(now: () => number = Date.now) {
     const account = anet.accounts.get(String(login));
     return account && account.transactionKey === key && account.mode === mode ? account : null;
   };
-  const isTaken = (tx: Transaction) => !["declined", "voided", "expired"].includes(tx.status);
+  const isTaken = (tx: Transaction) => !["declined", "voided", "expired", "settlementError"].includes(tx.status);
   const isVoid = (tx: Transaction) => tx.status === "voided";
   const summary = (tx: Transaction): Item => ({
     transId: tx.transId, submitTimeUTC: utc(tx.submittedAt), transactionStatus: tx.status, ...(tx.invoice ? { invoiceNumber: tx.invoice } : {}),

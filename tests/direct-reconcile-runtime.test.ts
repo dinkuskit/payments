@@ -228,6 +228,24 @@ test("Authorize.net: a checkout paid twice alerts the owner until the extra paym
   trace("4 paid twice", "alert on Payment settings while the extra payment stands, gone once it is given back");
 }, 60_000);
 
+test("Authorize.net: a payment that fails to settle after it was recorded alerts the owner until it settles after all", async () => {
+  const host = await store();
+  const { anet } = host;
+  await host.connectAnet();
+  await host.call("settlement/start", anetInput());
+  const payment = anet.pay();
+  assert.deepEqual((await settle(host, "4 not settled", "a payment is recorded", 3)).told, ["capture 2500"]);
+  assert.doesNotMatch(await page(host), /never reached you/);
+  Object.assign(payment, { status: "settlementError" });
+  assert.deepEqual((await settle(host, "4 not settled", "it fails to settle", 3)).told, []);
+  assert.deepEqual([(await attempt(host)).status, (await attempt(host)).reason], ["review", "payment_settlementError"]);
+  assert.match(await page(host), /"variant":"alert","title":"A payment never reached you","description":"Order order:1001: /);
+  Object.assign(payment, { status: "settledSuccessfully", batchId: "late", settledAt: Date.now() });
+  await settle(host, "4 not settled", "it settles in a later batch", 4);
+  assert.deepEqual([(await attempt(host)).status, (await attempt(host)).reason], ["paid", null]);
+  assert.doesNotMatch(await page(host), /never reached you/);
+}, 60_000);
+
 test("Authorize.net: once a day its webhook is checked, repaired, or said to be broken", async () => {
   const host = await store();
   const { anet } = host;
@@ -310,7 +328,12 @@ test("Payment settings shows new alerts however many old ones are stored, each w
   await add("new-stripe", { reason: "refund_failed", updatedAt: ago(DAY) });
   await add("new-anet", { reason: "refund_voided", provider: "authorize_net", updatedAt: ago(DAY) });
   await add("new-twice", { reason: "paid_twice", provider: "authorize_net", updatedAt: ago(200 * DAY) });
+  await add("old-unsettled", { reason: "payment_declined", provider: "authorize_net", updatedAt: ago(100 * DAY) });
+  await add("new-unsettled", { reason: "payment_returnedItem", provider: "authorize_net", updatedAt: ago(DAY) });
+  await add("new-dispute", { reason: "payment_chargeback", provider: "authorize_net", updatedAt: ago(DAY) });
   const shown = await page(host);
+  assert.match(shown, /Order order:new-unsettled: the card was approved, then the payment failed to settle or was returned/);
+  assert.doesNotMatch(shown, /order:new-dispute/);
   assert.match(shown, /Order order:new-twice: the shopper paid more than once/);
   assert.match(shown, /Order order:new-stripe: the refund was made, then failed or was cancelled at Stripe/);
   assert.match(shown, /Order order:new-anet: the refund was made, then failed or was cancelled at Authorize\.net/);
