@@ -16,6 +16,7 @@ A store built another way needs the same parts:
 
 | Part | Where it comes from |
 | --- | --- |
+| EmDash with its Cloudflare plugin sandbox | The store. See [the versions Payments is tested on](../README.md#emdash-compatibility) |
 | DinkusKit Commerce newer than v0.9.0 | The store. Up to v0.9.0, Commerce starts checkout through the hosted service |
 | Stripe or Authorize.net keys | The owner pastes them on **Store > Payment settings**, where they are encrypted. They are never Wrangler secrets |
 | The provider's webhook | Payments makes it when the keys are saved on a public HTTPS store ([Stripe](direct-stripe.md#saving-a-key), [Authorize.net](direct-authorize-net.md#saving-the-keys)). The store answers it at `/webhooks/payments/stripe` or `/webhooks/payments/authorize-net`, which must be reachable without a sign-in |
@@ -30,7 +31,8 @@ or Authorize.net account.
 
 > **Plugins up to v0.6.1 only.** Everything below is DinkusKit's own hosted
 > service, for stores on those plugins and the [playground](playground-tenant.md).
-> Later plugins never contact it, and no owner deploys it.
+> Later plugins never contact it, and no owner deploys it. The README
+> [compares the two setups](../README.md#own-keys-or-a-connected-account).
 
 The production Worker is `dinkus-payments` in Cloudflare account
 `cddb32366789cab1bdf4c25584dc1920`. Its custom domain is
