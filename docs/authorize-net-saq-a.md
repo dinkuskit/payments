@@ -5,6 +5,11 @@ receiving, framing or forwarding card data. This page lists the checks that
 hold that boundary and the tests that prove them. Store owners still complete
 their own SAQ; this page is not a compliance attestation.
 
+The pay page below is the hosted service's, for plugins up to v0.6.1. After that
+the store renders its own
+([Direct Authorize.net](direct-authorize-net.md#the-pay-page)), and its code has to
+keep the same rules.
+
 ## What holds the boundary
 
 | Boundary | Where it is enforced | Proof |

@@ -1,5 +1,11 @@
 # Optional TEST platform identity diagnostic
 
+> **Plugins up to v0.6.1 only.** The plugin no longer has hosted Connect: it takes
+> the store's own keys and calls no DinkusKit.com host
+> ([decision 042](CHARTER.md#product-boundary), [Direct Stripe](direct-stripe.md),
+> [Direct Authorize.net](direct-authorize-net.md)). This page stays for the hosted
+> service and for stores that have not updated.
+
 This diagnostic is an explicit operator action for investigating a missing
 provider request. It does not create an account, resume onboarding, repair a
 binding or prove what happened during an earlier request.

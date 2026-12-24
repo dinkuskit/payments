@@ -47,9 +47,12 @@ storage.
 ## Extension topology
 
 The public package and EmDash installation are `@dinkuskit/payments` and
-`dinkus-payments`. One internal adapter registry may contain multiple isolated
-processor adapters over time, while each store selects exactly one active
-provider in server-owned configuration.
+`dinkus-payments`. One Registry listing serves every store (`dinkus-payments-beta`
+is its beta channel). The plugin already runs on the owner's own Cloudflare
+account, so there is no separate self-hosted listing ([deployment](DEPLOY.md)).
+One internal adapter registry may contain multiple isolated processor adapters
+over time, while each store selects exactly one active provider in server-owned
+configuration.
 
 For the demo, `stripe` remains the reference adapter and `authorize_net` is the
 second approved provider ID. The 2026-10-07 decision was recorded for
@@ -82,7 +85,7 @@ still depend on it. What becomes of it is a separate decision.
 The service owns store-to-account bindings and processor transport, while
 Commerce keeps its existing authority over checkout, amounts, orders, and
 receipts. DinkusKit subscription pricing and transaction fees are undecided.
-The account identity service remains a separate shared dependency.
+The account identity service is a separate dependency of the hosted service only.
 
 ## Initial delivery boundary and current local slice
 
@@ -92,22 +95,22 @@ and GrillTrack lineage. It includes no Stripe SDK, credentials, webhook
 endpoint, processor calls, Commerce modifications, template-store changes,
 package publication, deployment, or production mutation.
 
-The current locked slice adds the hosted connection backend, a readiness gate
+The hosted slice added the hosted connection backend, a readiness gate
 for new checkout, and a Payments-owned Stripe Checkout Session adapter for
 Commerce `CheckoutPaymentPort`. Session creation, authoritative lookup, and
 raw-byte webhook verification that only wakes reconciliation are implemented
 locally. Commerce still owns attempts, orders, receipts, and reconciliation
 orchestration; this repository does not edit Commerce.
 
-The Worker has no live mode or public deployment configured. See
+The hosted Worker has no live mode. See [its deployment](DEPLOY.md#the-hosted-service),
 [hosted connections](hosted-connections.md) and
 [checkout sessions](checkout-sessions.md).
 
-The plugin's own slice is direct payments: the keys screen, private
+The current slice is direct payments in the plugin: the keys screen, private
 `settlement/*` routes, the settlement ledger, and the schedule that finds what no
 notice told of. It is proven against stand-ins for both providers. Before a store
-relies on it, its own code has to call those routes, and a real sandbox account
-has to confirm what the stand-ins assume
+relies on it, its own code has to call those routes, as the DinkusKit store
+template's does, and a real sandbox account has to confirm what the stand-ins assume
 ([Direct Stripe](direct-stripe.md), [Direct Authorize.net](direct-authorize-net.md)).
 
 ## Narrow WHAT / Unconstrained HOW

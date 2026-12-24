@@ -1,6 +1,12 @@
 # Stripe test mode checkout
 
-This repository is intentionally test-mode-only. The Worker constructs Stripe
+> **Plugins up to v0.6.1 only.** The plugin no longer has hosted Connect: it takes
+> the store's own keys and calls no DinkusKit.com host
+> ([decision 042](CHARTER.md#product-boundary), [Direct Stripe](direct-stripe.md),
+> [Direct Authorize.net](direct-authorize-net.md)). This page stays for the hosted
+> service and for stores that have not updated.
+
+The hosted service is intentionally test-mode-only. Its Worker constructs Stripe
 with `mode: "test"` and rejects any key that does not begin with `sk_test_`.
 `STRIPE_API_KEY` and `STRIPE_WEBHOOK_SECRET` are host secret bindings; neither
 belongs in source, Wrangler vars, Commerce requests, or storefront code.

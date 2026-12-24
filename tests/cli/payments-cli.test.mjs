@@ -126,8 +126,9 @@ test("help works at every depth, ignores other arguments, and never calls the se
 	}
 });
 
-test("help names the token scope each command needs", async () => {
+test("help names the service it talks to and the token scope each command needs", async () => {
 	const root = await run(["--help"]);
+	assert.match(root.stdout, /hosted DinkusKit Payments service \(plugins up to v0\.6\.1\)/);
 	assert.match(root.stdout, /DINKUS_PAYMENTS_TOKEN .*status and connect need payments:admin; binding, checkout and wakes need payments:checkout/);
 	for (const [path, scope] of [[["status"], "payments:admin"], [["connect"], "payments:admin"], [["binding", "show"], "payments:checkout"], [["checkout", "lookup"], "payments:checkout"], [["wakes", "list"], "payments:checkout"]]) {
 		assert.ok((await run([...path, "--help"])).stdout.includes(`Needs a ${scope} token.`), path.join(" "));

@@ -11,7 +11,7 @@ const CHECKOUT = "Needs a payments:checkout token.";
 export const spec = {
 	name: "dinkus-payments",
 	version,
-	description: "Inspect a site's DinkusKit Payments connection and checkout state through its authenticated API.",
+	description: "Inspect a site's connection to the hosted DinkusKit Payments service (plugins up to v0.6.1) and its checkout state.",
 	schema: "dinkuskit.payments.cli/v1",
 	configName: "payments",
 	docs: "https://github.com/dinkuskit/payments/blob/main/docs/CLI-SPEC.md",

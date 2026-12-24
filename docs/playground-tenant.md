@@ -1,7 +1,8 @@
 # Playground tenant
 
 The shared `playground` store lets the public try checkout against Stripe's
-sandbox. It is a hosted-service tenant like any store, with these differences.
+sandbox. It is a tenant of the [hosted service](hosted-connections.md), as stores on
+plugins up to v0.6.1 are, with these differences. Later plugins never contact it.
 
 - **Fixed TEST binding.** Site id and binding ref are `playground`. Sessions go
   to the dedicated sandbox account `acct_1UPn3tAq51efiBsg` using the secret

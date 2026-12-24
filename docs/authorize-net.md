@@ -1,8 +1,9 @@
 # Authorize.net adapter
 
-This page is about the hosted service. For a store with its own Authorize.net
-keys (setup, `E00011`, the pay page, voids and refunds, and the webhook that
-turns itself off), read [Direct Authorize.net](direct-authorize-net.md).
+This page is about the hosted service, for plugins up to v0.6.1. For a store with
+its own Authorize.net keys (setup, `E00011`, the pay page, voids and refunds, and
+the webhook that turns itself off), read
+[Direct Authorize.net](direct-authorize-net.md).
 
 This is an isolated `authorize_net` adapter behind the same server-owned
 provider selection boundary as Stripe. Stripe remains the reference adapter.

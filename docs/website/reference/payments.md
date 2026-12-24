@@ -9,7 +9,7 @@ version_scope: "Payments {{version}}"
 
 ## What Payments owns
 
-Payments connects a store to its processor with the store's own Stripe or Authorize.net keys. Your store talks to that provider directly, the money goes straight to you, and Payments never contacts DinkusKit.com. It owns provider transport, verified webhooks, refunds, and a signed record of every payment. [Commerce](/docs/reference/commerce) owns prices, carts, checkout attempts, receipts, and orders. A payment at the provider and a saved Commerce order are distinct pieces of evidence.
+Payments connects a store to its processor with the store's own Stripe or Authorize.net keys. Your store talks to that provider directly, the money goes straight to you, and Payments never contacts DinkusKit.com. It does its work inside your own store, so there is no Payments server to deploy and no separate self-hosted version to install. It owns provider transport, verified webhooks, refunds, and a signed record of every payment. [Commerce](/docs/reference/commerce) owns prices, carts, checkout attempts, receipts, and orders. A payment at the provider and a saved Commerce order are distinct pieces of evidence.
 
 One provider is active per store. A shopper cannot select a processor in checkout input, and an unknown provider does not trigger fallback to another one. The inspected code includes Stripe and Authorize.net adapters, with USD integer minor units and no currency conversion. An adapter's presence does not qualify its owner setup or release.
 
@@ -23,7 +23,7 @@ The Registry plugin and the hosted Payments service have separate versions. Only
 
 ## Payment setup
 
-Open **Store > Payment settings** in the store admin. Paste either one Stripe key or your three Authorize.net keys; each is described below. This needs a store whose own code supports direct payments, because a saved key does nothing at checkout without it.
+Open **Store > Payment settings** in the store admin. Paste either one Stripe key or your three Authorize.net keys; each is described below. This needs DinkusKit Commerce newer than `0.9.0` and a store whose own code supports direct payments, because a saved key does nothing at checkout without them. The current [DinkusKit store template](https://github.com/dinkuskit/template-store/blob/main/docs/self-hosting.md) has both.
 
 The plugin's settings also list an encrypted **Store proof key** and **Payment provider keys**. Your store and the Payment settings page fill them in, so don't edit them there.
 
@@ -31,7 +31,7 @@ The plugin's settings also list an encrypted **Store proof key** and **Payment p
 
 Versions up to `0.6.1` connected Stripe through your DinkusKit account. That is gone from the plugin: after updating, **Payment settings** asks for your own keys instead.
 
-1. Before you update, let open checkouts finish and check that your store's own code supports direct payments. If it doesn't, stay on `0.6.1`.
+1. Before you update, let open checkouts finish and check that Commerce is newer than `0.9.0` and your store's own code supports direct payments. If not, stay on `0.6.1`.
 2. After the update, save your own Stripe or Authorize.net keys as described below. For Stripe, use a key of the account your customers have been paying.
 3. Refund earlier payments in that Stripe account's Dashboard: Payments knows only the payments made with your own keys.
 4. To cancel the old connection, open **Your stores** at DinkusKit.com and press **Disconnect** for Payments. Uninstalling the plugin no longer does that.
