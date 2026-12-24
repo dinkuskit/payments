@@ -1,6 +1,6 @@
 # AGENTS.md — DinkusKit Payments
 
-Open-source payment-provider plugin (`@dinkuskit/payments`) for EmDash `1.7.1` (Node `24.22.0` per `.nvmrc`). Org guidelines, vision, and security live in [dinkuskit/.github](https://github.com/dinkuskit/.github) ([CONTRIBUTING](https://github.com/dinkuskit/.github/blob/main/CONTRIBUTING.md), [VISION](https://github.com/dinkuskit/.github/blob/main/VISION.md), [SECURITY](https://github.com/dinkuskit/.github/blob/main/SECURITY.md)); feature ownership lives in [FEATURE_MAP.md](FEATURE_MAP.md).
+Open-source payment-provider plugin (`@dinkuskit/payments`) for EmDash `1.8.0` (Node `24.22.0` per `.nvmrc`). Org guidelines, vision, and security live in [dinkuskit/.github](https://github.com/dinkuskit/.github) ([CONTRIBUTING](https://github.com/dinkuskit/.github/blob/main/CONTRIBUTING.md), [VISION](https://github.com/dinkuskit/.github/blob/main/VISION.md), [SECURITY](https://github.com/dinkuskit/.github/blob/main/SECURITY.md)); feature ownership lives in [FEATURE_MAP.md](FEATURE_MAP.md).
 
 ## Boundary
 

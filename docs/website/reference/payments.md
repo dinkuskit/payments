@@ -17,7 +17,7 @@ On Stripe's payment page each item shows its name, with the quantity when there 
 
 ## Release scope
 
-This reference describes Payments `{{version}}`, released on the EmDash Registry as `dinkus-payments` on {{release_date}} (tag `v{{version}}`). It is built and tested on EmDash `1.7.1` and also runs on `1.5.0` and `1.6.0`. Changes merged after that release are not described here until they ship in a stable release.
+This reference describes Payments `{{version}}`, released on the EmDash Registry as `dinkus-payments` on {{release_date}} (tag `v{{version}}`). It is built and tested on EmDash `1.8.0` and also runs on `1.5.0` and `1.6.0`. Changes merged after that release are not described here until they ship in a stable release.
 
 The Registry plugin and the hosted Payments service have separate versions. Only plugins up to `0.6.1` use the hosted service.
 
