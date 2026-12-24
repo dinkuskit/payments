@@ -1,4 +1,36 @@
-# Production deployment
+# Deployment
+
+## A store: no Payments server to deploy
+
+After v0.6.1, Payments does all its work inside the store. EmDash runs the plugin
+in its sandbox, in the store's own Worker on the owner's own Cloudflare account
+(Workers Paid), and the plugin contacts only `api.stripe.com`,
+`api.authorize.net` and `apitest.authorize.net`. To take payments, a store needs
+no second Worker, Durable Object, sign-in service or `*.dinkuskit.com` address.
+So one Registry listing serves every store, and there is no separate self-hosted
+one.
+
+The DinkusKit store template has the owner's steps:
+[Self-hosting this store](https://github.com/dinkuskit/template-store/blob/main/docs/self-hosting.md).
+A store built another way needs the same parts:
+
+| Part | Where it comes from |
+| --- | --- |
+| DinkusKit Commerce newer than v0.9.0 | The store. Up to v0.9.0, Commerce starts checkout through the hosted service |
+| Stripe or Authorize.net keys | The owner pastes them on **Store > Payment settings**, where they are encrypted. They are never Wrangler secrets |
+| The provider's webhook | Payments makes it when the keys are saved on a public HTTPS store ([Stripe](direct-stripe.md#saving-a-key), [Authorize.net](direct-authorize-net.md#saving-the-keys)). The store answers it at `/webhooks/payments/stripe` or `/webhooks/payments/authorize-net`, which must be reachable without a sign-in |
+| `EMDASH_ENCRYPTION_KEY` | A secret of the store's Worker. Back it up: without it the saved keys can't be read |
+| A cron trigger every minute | The store's Worker, for [the schedule](direct-stripe.md#the-schedule-settlementreconcile) |
+| Code that sets the store proof key and calls the [`settlement/*` routes](direct-stripe.md#routes-for-the-stores-own-code) | The store. The template's [`packages/host`](https://github.com/dinkuskit/template-store/tree/main/packages/host) does it for checkout, webhooks and the schedule |
+
+No payment has been made this way yet on a deployed Worker, or with a real Stripe
+or Authorize.net account.
+
+## The hosted service
+
+> **Plugins up to v0.6.1 only.** Everything below is DinkusKit's own hosted
+> service, for stores on those plugins and the [playground](playground-tenant.md).
+> Later plugins never contact it, and no owner deploys it.
 
 The production Worker is `dinkus-payments` in Cloudflare account
 `cddb32366789cab1bdf4c25584dc1920`. Its custom domain is
@@ -8,7 +40,7 @@ The production Worker is `dinkus-payments` in Cloudflare account
 This configuration is Stripe TEST mode only. Authorize.net sandbox credentials
 are intentionally deferred.
 
-## Deploy
+### Deploy
 
 Use the pinned Node version from `.nvmrc` and authenticate Wrangler to the
 account out of band. Never put credentials in this repository:
@@ -44,7 +76,7 @@ a request can change it. A pass without it cannot start a checkout
 (`409 store_origin_missing`), so DinkusKit.com must be deployed with that claim
 before this Worker.
 
-## Stripe webhook (event destination)
+### Stripe webhook (event destination)
 
 Store checkouts run on each store's connected account, so Stripe tells Payments
 about a payment only through an event destination that listens to connected
@@ -99,12 +131,12 @@ or preview API version keeps working today. Move it to `2026-08-26.dahlia`
 the next time anyone edits it, so a future Stripe version change cannot alter
 those fields under Payments.
 
-**Going live**, once Payments supports live mode, needs its own destination: the same settings in live mode
+**Going live**, once the hosted service supports live mode, needs its own destination: the same settings in live mode
 (Connected accounts, `checkout.session.completed`, the URL above) with its own
 signing secret in the live Worker's `STRIPE_WEBHOOK_SECRET`. A TEST
 destination or secret never carries live events.
 
-## Post-deploy checks
+### Post-deploy checks
 
 The unauthenticated health route is:
 
@@ -112,8 +144,8 @@ The unauthenticated health route is:
 GET https://payments.dinkuskit.com/health
 ```
 
-It should return HTTP 200 with `{"status":"ok","mode":"test"}`. The Registry
-setup plugin reads the authenticated status route:
+It should return HTTP 200 with `{"status":"ok","mode":"test"}`. The setup page of
+plugins up to v0.6.1 reads the authenticated status route:
 
 ```text
 GET https://payments.dinkuskit.com/v1/status
@@ -121,8 +153,8 @@ Authorization: Bearer <short-lived DinkusKit payments:admin JWT>
 X-Dinkus-Site: <server-issued-site-id>
 ```
 
-Without those headers, HTTP 401 is expected. The plugin supplies the endpoint
-from its server-owned production configuration; it does not accept a browser
+Without those headers, HTTP 401 is expected. Those plugins supply the endpoint
+from their server-owned production configuration; they do not accept a browser
 or site-provided endpoint. The request is server-to-server, so CORS is not
 needed or enabled. Confirm an owner session reaches the status route and
 receives a valid `{ state, mode: "test" }` response. A configured but
@@ -130,10 +162,9 @@ temporarily unavailable provider should be reported as a status/checking
 state, not treated as ready.
 
 Once a store has a provider-confirmed paid TEST checkout, the status response
-adds `testOrder` ([test order check](test-order-check.md)). The setup page
-built from the same version reads it; an older build rejects the unknown field
-and shows "Checking Payments setup", so deploy this Worker together with the
-matching Registry plugin build.
+adds `testOrder` ([test order check](test-order-check.md)). Plugins from v0.2.9 to
+v0.6.1 read it; an older one rejects the unknown field and shows "Checking
+Payments setup".
 
 Do not register `/health` or `/v1/status` as Stripe webhook URLs. Do not
 deploy live keys, live mode, Authorize.net keys, or coupon changes.

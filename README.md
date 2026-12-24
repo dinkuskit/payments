@@ -14,10 +14,11 @@ set the direction of independently useful tools.
 **Merchant-owned keys are the default.** The plugin takes the store's own Stripe
 key or Authorize.net keys and talks straight to that provider. It needs no
 `*.dinkuskit.com` host to set up, pay, refund or reconcile: its allowed hosts are
-`api.stripe.com`, `api.authorize.net` and `apitest.authorize.net`. Hosted Connect
-was removed from the plugin after v0.6.1. The owner approved this by reopening
-`payments-standalone-direction-042` on December 22, 2026
-([charter](docs/CHARTER.md#product-boundary)).
+`api.stripe.com`, `api.authorize.net` and `apitest.authorize.net`. It does all its
+work inside the store, so there is no Payments server to deploy
+([deployment](docs/DEPLOY.md)). Hosted Connect was removed from the plugin after
+v0.6.1. The owner approved this by reopening `payments-standalone-direction-042`
+on December 22, 2026 ([charter](docs/CHARTER.md#product-boundary)).
 
 The same decision keeps Commerce optional: a small Sales list and Buy button when
 Commerce is absent, off whenever it is connected. That part is **not built**.
@@ -39,10 +40,13 @@ hands Commerce signed evidence of what the provider confirmed
 [Direct Authorize.net](docs/direct-authorize-net.md)).
 
 This is built and tested against stand-ins for both providers, through EmDash's
-real sandbox and middleware on a local database. It has not been run against a
-real Stripe or Authorize.net account, on a deployed Worker or on production D1,
-and no released store calls the routes yet. The hosted service is limited to test
-mode. Deployment and live payment traffic remain separate human approval gates.
+real sandbox and middleware on a local database. No payment has been made with it
+yet on a deployed Worker, on production D1 or with a real Stripe or Authorize.net
+account. On its `main` branch the
+[DinkusKit store template](https://github.com/dinkuskit/template-store/tree/main/packages/host)
+calls the routes for checkout, webhooks and the schedule; no released store does
+yet. The hosted service is limited to test mode. Deployment and live payment
+traffic remain separate human approval gates.
 
 The demo direction is deliberately narrow:
 
@@ -67,8 +71,9 @@ do not include those developer preview controls.
 DinkusKit plugins ship as EmDash Registry plugins: sandboxed and installed
 from the plugin Registry, which is how most EmDash sites add plugins. The
 Registry build is the supported product, and features are designed, tested and
-documented for it first. A native entry (code a site registers in its own
-configuration or Astro routes) is a developer and test setup only. It may not
+documented for it first. One listing serves every store: there is no separate
+self-hosted one. A native entry (code a site registers in its own configuration
+or Astro routes) is a developer and test setup only. It may not
 offer features the Registry build lacks, except temporary gaps listed here with
 the work that closes them. The project owner set this rule on 2026-10-08.
 
@@ -135,9 +140,10 @@ full release flow and required repository secrets/variables.
 ## Command-line client
 
 `dinkus-payments` is a dependency-free command-line client for the hosted
-Payments API. It reads a site's connection status, starts or resumes provider
-onboarding behind a dry run and typed confirmation, shows stored bindings,
-looks up checkout outcomes, and lists pending payment wakes. It does not
+Payments API, so it works only with stores on plugins up to v0.6.1. It reads a
+site's connection status, starts or resumes provider onboarding behind a dry run
+and typed confirmation, shows stored bindings, looks up checkout outcomes, and
+lists pending payment wakes. It does not
 acknowledge wakes or create checkout sessions. The interface is locked for the
 scaffold slice (GrillTrack `payments-cli-scaffold-032`); see
 [the CLI specification](docs/CLI-SPEC.md).

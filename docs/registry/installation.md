@@ -1,6 +1,10 @@
+If your store came with Commerce and Payments built in, **Store > Payment settings**
+is already in your EmDash admin. Don't install them again: start at step 3.
+
 1. Install and set up
    [DinkusKit Commerce](https://plugins.emdashcms.com/plugins/@dinkuskit.com/dinkus-commerce)
-   first, on a store whose own code supports direct payments.
+   first, in a version newer than 0.9.0, on a store whose own code supports direct
+   payments.
 2. Install DinkusKit Payments from the Registry in your EmDash admin. It asks to
    contact three hosts: `api.stripe.com`, `api.authorize.net` and
    `apitest.authorize.net`.

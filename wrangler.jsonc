@@ -1,3 +1,4 @@
+// Local build and tests of the hosted service (for stores on plugins up to v0.6.1 and the playground). No store owner deploys this: docs/DEPLOY.md.
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "dinkus-payments-local",

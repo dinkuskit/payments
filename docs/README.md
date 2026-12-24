@@ -2,27 +2,37 @@
 
 - [Charter](CHARTER.md): ownership, provider topology, demo limits, and initial
   delivery boundary.
-- [Deployment](DEPLOY.md): non-secret Cloudflare Worker deployment settings and
-  Stripe webhook event destination setup.
+- [Feature map](../FEATURE_MAP.md): planned feature ownership and exclusions.
 - [Releasing](RELEASING.md): beta and stable release flow, promotion gates, and
   required secrets/variables.
-- [Feature map](../FEATURE_MAP.md): planned feature ownership and exclusions.
-- [Hosted connections](hosted-connections.md): the hosted service's API contract
-  and tests. Plugins after v0.6.1 don't use it.
-- [Existing Stripe account scope](existing-stripe-account-scope.md): research
-  on attaching an existing Stripe account through Connect OAuth, not adopted;
-  owners who already have Stripe reuse their details through Stripe's networked
-  onboarding instead (`payments-existing-stripe-account-046`).
+
+## For a store
+
+- [Deployment](DEPLOY.md): what a store on its owner's own Cloudflare account
+  needs. There is no Payments server to deploy.
 - [Direct Stripe](direct-stripe.md): the store's own key, its automatic webhook,
   the private `settlement/*` routes for the store's code, the schedule
   (`settlement/reconcile`), and their limits.
 - [Direct Authorize.net](direct-authorize-net.md): the store's own keys, the pay
   page the store renders, voids and refunds, what the schedule reads, and what a
   sandbox run must check.
-- [Checkout sessions](checkout-sessions.md): Commerce port fixture, durable
-  Stripe session mapping, webhook wake rules, and feasibility limits.
 - [Route authentication](route-auth.md): exact installed Registry and hosted paths,
   signature and scoped authorization. The plugin has no public route.
+
+## The hosted service
+
+It serves only stores on plugins up to v0.6.1 and the
+[playground](playground-tenant.md).
+
+- [Its deployment](DEPLOY.md#the-hosted-service): non-secret Cloudflare Worker
+  settings and Stripe webhook event destination setup.
+- [Hosted connections](hosted-connections.md): its API contract and tests.
+- [Checkout sessions](checkout-sessions.md): Commerce port fixture, durable
+  Stripe session mapping, webhook wake rules, and feasibility limits.
+- [Existing Stripe account scope](existing-stripe-account-scope.md): research
+  on attaching an existing Stripe account through Connect OAuth, not adopted;
+  owners who already have Stripe reuse their details through Stripe's networked
+  onboarding instead (`payments-existing-stripe-account-046`).
 - [Store TEST readiness](store-test-readiness.md): approved two-provider launch
   qualification and mandatory per-store TEST-purchase agreement.
 - [Payment setup decision](payment-setup-decision.md): approved one-screen flow,

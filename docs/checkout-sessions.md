@@ -1,5 +1,12 @@
 # Checkout Sessions adapter
 
+> **Plugins up to v0.6.1 only.** The plugin no longer has hosted Connect: it takes
+> the store's own keys and calls no DinkusKit.com host
+> ([decision 042](CHARTER.md#product-boundary), [Direct Stripe](direct-stripe.md),
+> [Direct Authorize.net](direct-authorize-net.md)). This page stays for the hosted
+> service and for stores that have not updated. Direct Stripe shares
+> the charge lines and the `amount_too_small` rule below.
+
 Payments implements Commerce `CheckoutPaymentPort` for Stripe hosted Checkout
 Sessions. Commerce remains authoritative for attempts, orders, and receipts.
 This slice does not edit Commerce.

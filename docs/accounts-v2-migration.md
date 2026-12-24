@@ -1,5 +1,11 @@
 # Accounts v2 lifecycle migration
 
+> **Plugins up to v0.6.1 only.** The plugin no longer has hosted Connect: it takes
+> the store's own keys and calls no DinkusKit.com host
+> ([decision 042](CHARTER.md#product-boundary), [Direct Stripe](direct-stripe.md),
+> [Direct Authorize.net](direct-authorize-net.md)). This page stays for the hosted
+> service and for stores that have not updated.
+
 Payments creates new connected accounts through Accounts v2 while preserving
 the agreed SaaS payment model: independent merchants use the full Stripe
 Dashboard, Stripe collects their payment fees and bears negative balance
