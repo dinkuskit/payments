@@ -1,7 +1,7 @@
 import { AuthorizeNetError } from "../authorize-net/checkout.js";
 import {
-  anetCode, ANET_WEBHOOK_PATH, BATCH_RANGE_MS, CAPTURED, CLOCK_MS, DAY_MS, DEAD, DISPUTED, ensureAnetWebhook, OVERDUE_MS, PAGE, REFUNDED,
-  settlesAt, type createAnetService,
+  anetCode, ANET_WEBHOOK_PATH, BATCH_RANGE_MS, CAPTURED, CLOCK_MS, DAY_MS, DEAD, DISPUTED, ensureAnetWebhook, OVERDUE_MS, PAGE, REFUNDED, RETURNED,
+  settlesAt, UNSETTLED, type createAnetService,
 } from "./anet.js";
 import { BudgetError } from "./budget.js";
 import { backoff, iso } from "./core.js";
@@ -53,6 +53,8 @@ export interface SweepCursor {
   cuts: number;
   /** `transaction:status`, for what needs no second look. */
   seen: string[];
+  /** Whether `:returnedItem` entries saved by older versions have been cleared for one re-evaluation. */
+  returnedRescanned?: boolean;
   /** Transactions still to be recorded. `ref` is that of the checkout, if no payment of it is on record yet: such a one is never let go. */
   waiting: Array<{ id: string; status: string; ref: string; tries: number; at: number }>;
   pass: null | {
@@ -76,7 +78,7 @@ export interface SweepCursor {
 }
 
 export const newSweepCursor = (now: number): SweepCursor => ({
-  since: now - FIRST_DAYS * DAY_MS, settledTo: now - FIRST_DAYS * DAY_MS, cuts: 0, seen: [], waiting: [], pass: null,
+  since: now - FIRST_DAYS * DAY_MS, settledTo: now - FIRST_DAYS * DAY_MS, cuts: 0, seen: [], returnedRescanned: true, waiting: [], pass: null,
   scan: { at: now, from: null, queue: [], page: 1 }, health: null,
 });
 
@@ -94,6 +96,12 @@ interface Run {
 
 export function createSweep(tick: Tick, cursor: SweepCursor, { anet, core, follow }: Pick<ReturnType<typeof createAnetService>, "anet" | "core" | "follow">) {
   const { budget, now, storage: { attempts, ledger } } = tick;
+  if (!cursor.returnedRescanned) {
+    const kept = cursor.seen.filter(entry => !entry.endsWith(`:${RETURNED}`));
+    if (kept.length !== cursor.seen.length && cursor.scan.from === null) cursor.scan.at = Math.min(cursor.scan.at, now());
+    cursor.seen = kept;
+    cursor.returnedRescanned = true;
+  }
   const seen = new Set(cursor.seen);
 
   /** Record what a list just showed, or with `again` what could not be recorded before, oldest first. False when it stopped early. */
@@ -121,14 +129,19 @@ export function createSweep(tick: Tick, cursor: SweepCursor, { anet, core, follo
     return true;
   }
 
-  /** Put everything on a page that is news in `waiting`. False when it had to stop before the end of the page. */
-  async function take(items: JsonRecord[]): Promise<boolean> {
+  /**
+   * Put everything on a page that is news in `waiting`. False when it had to stop before the end of the page.
+   * Most declined cards never were a payment, and the unsettled list shows them again with every pass. So only in a
+   * settled batch, which is read once, is each of them held against the ledger.
+   */
+  async function take(items: JsonRecord[], settled = false): Promise<boolean> {
     const waiting = new Set(cursor.waiting.map(({ id, status }) => `${id}:${status}`));
     const fresh = items.map(item => ({
       id: String(item.transId), status: String(item.transactionStatus), ref: String(item.invoiceNumber ?? ""), at: Date.parse(String(item.submitTimeUTC)),
     }))
       .map(item => ({ ...item, key: `${item.id}:${item.status}`, live: ![...DEAD, ...REFUNDED, ...DISPUTED].includes(item.status), ours: OUR_REFERENCE.test(item.ref) }))
-      .filter(item => !seen.has(item.key) && !waiting.has(item.key) && (item.live ? item.ours : !DEAD.includes(item.status) || item.status === "voided"));
+      .filter(item => !seen.has(item.key) && !waiting.has(item.key) && (item.live && item.status !== RETURNED ? item.ours
+        : settled || !DEAD.includes(item.status) || ["voided", "settlementError"].includes(item.status)));
     for (let start = 0; start < fresh.length; start += QUERY_VALUES) {
       if (!budget.room(2) || cursor.waiting.length >= MAX_WAITING) return false;
       const some = fresh.slice(start, start + QUERY_VALUES);
@@ -141,12 +154,16 @@ export function createSweep(tick: Tick, cursor: SweepCursor, { anet, core, follo
         const row = rows.find(({ invoiceRef }) => invoiceRef === ref);
         // The attempt is asked as well: a call can die between writing the ledger and the attempt.
         const known = row && (row.status === "paid" || row.status === "review" || (row.status === "held" && !CAPTURED.includes(status)));
-        const news = live ? row !== undefined && !(known && (!CAPTURED.includes(status) || has(id, "capture")))
+        // Voided, or never settled: a payment that was recorded, or a refund that was, which then never reached the shopper.
+        const undone = (status === "voided" || UNSETTLED.includes(status)) &&
+          (has(id, "full_refund", "partial_refund") || (has(id, "capture") && !has(id, "void")));
+        // Authorize.net can settle in a later batch what failed to settle in an earlier one.
+        const recovered = CAPTURED.includes(status) && row?.paymentId === id && UNSETTLED.some(failed => row.reason === `payment_${failed}`);
+        const news = undone || recovered || (live ? row !== undefined && !(known && (!CAPTURED.includes(status) || has(id, "capture")))
           : REFUNDED.includes(status) ? !has(id, "full_refund", "partial_refund")
           : status === "chargeback" ? !has(id, "dispute_opened") || (row?.paymentId === id && row.status === "paid")
           : status === "chargebackReversal" ? !has(id, "dispute_won") || (row?.paymentId === id && row.reason === "payment_chargeback")
-          // Voided: a payment that was recorded, or a refund that was, which then never reached the shopper.
-          : has(id, "full_refund", "partial_refund") || (has(id, "capture") && !has(id, "void"));
+          : false);
         // A held payment is no payment yet, and another card may have been used since.
         const unpaid = (live || DISPUTED.includes(status)) && row && (!row.paymentId || row.status === "held") && row.merchantAccountId === core.account.accountId && row.mode === core.account.mode;
         if (news) cursor.waiting.push({ id, status, ref: unpaid ? ref : "", tries: 0, at: now() });
@@ -167,7 +184,7 @@ export function createSweep(tick: Tick, cursor: SweepCursor, { anet, core, follo
     } else {
       const batchId = pass.stage === "batches" ? pass.queue![0] : undefined;
       const { items, total } = await anet.transactions(batchId ? { batchId } : pass.stage === "held" ? { status: "pendingApproval" } : {}, pass.page);
-      if (!await take(items)) { tick.more = true; return; }
+      if (!await take(items, batchId !== undefined)) { tick.more = true; return; }
       const full = items.length === PAGE;
       const short = !full && (pass.page - 1) * PAGE + items.length < total;
       if (short) pass.whole = false;
@@ -216,7 +233,7 @@ export function createSweep(tick: Tick, cursor: SweepCursor, { anet, core, follo
     return true;
   }
 
-  /** One list call further in the daily look for disputes. */
+  /** One list call further in the daily look for disputes and returned payments: both change a batch that was read long ago. */
   async function scanStep(): Promise<void> {
     const { scan } = cursor;
     if (scan.queue.length === 0) {
@@ -226,7 +243,7 @@ export function createSweep(tick: Tick, cursor: SweepCursor, { anet, core, follo
       scan.page = 1;
     } else {
       const { items } = await anet.transactions({ batchId: scan.queue[0] }, scan.page);
-      if (!await take(items.filter(({ transactionStatus }) => DISPUTED.includes(String(transactionStatus))))) { tick.more = true; return; }
+      if (!await take(items.filter(({ transactionStatus }) => [...DISPUTED, RETURNED].includes(String(transactionStatus))))) { tick.more = true; return; }
       if (items.length === PAGE) scan.page += 1;
       else { scan.queue.shift(); scan.page = 1; }
     }

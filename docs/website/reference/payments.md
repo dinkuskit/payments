@@ -53,6 +53,7 @@ The key and signing secret are encrypted, and the page never shows them again. P
 | **Finish your Stripe account** | Open your Stripe Dashboard, finish what it lists, then press **Check Stripe**. Live checkout stays closed until then |
 | **Stripe is connected, but checkout is closed** | Your store hasn't set its proof key yet. It does that by itself |
 | **This key can't read its own Stripe account** | Use your secret key, or give the restricted key that permission. Nothing was saved |
+| **This key can't read your payments** | In your Stripe Dashboard, give the restricted key the read permissions the page names, then try again, or use your secret key. Nothing was saved |
 | **Stripe stopped sending payment updates** | The webhook was turned off, changed or deleted in Stripe, and Payments couldn't make a new one. Press **Check Stripe** to try again. If that doesn't help, give the key write access to Webhook Endpoints |
 | **Some payments aren't finished** | Wait, or press **Disconnect anyway**. Saving the same account's key later picks them up again |
 
@@ -84,7 +85,8 @@ Developers: the [Direct Authorize.net contract](https://github.com/dinkuskit/pay
 | The page says | What to do |
 | --- | --- |
 | **A checkout was paid twice** | A shopper paid one Authorize.net checkout more than once, for example in two browser tabs. Payments records every payment and counts the first, so Commerce makes one order. Refund or void the extra one in the Merchant Interface; Payments never does that by itself. The alert goes away once Payments sees it. Stripe checkouts can't be paid twice |
-| **A refund didn't reach the shopper** | A refund was made, then failed at Stripe or was voided at Authorize.net before it settled. The money is still yours, while Commerce shows it as refunded. Pay the shopper back another way. The alert stays for 90 days |
+| **A payment never reached you** | Authorize.net approved a card, then the payment failed to settle or was returned, so you don't have the money, while Commerce shows the order as paid. Don't ship before the shopper has paid another way. The alert goes away if the payment settles after all, or after 90 days |
+| **A refund didn't reach the shopper** | A refund was made, then failed at Stripe, or was voided or failed to settle at Authorize.net. The money is still yours, while Commerce shows it as refunded. Pay the shopper back another way. The alert stays for 90 days |
 
 Each alert names the orders it is about.
 

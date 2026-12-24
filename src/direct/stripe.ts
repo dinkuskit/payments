@@ -101,6 +101,15 @@ export function readStripeAccount(value: unknown): StripeAccount {
   };
 }
 
+/** Everything Payments reads to see what became of a payment. Refunds have no permission of their own: they are read with Charges. */
+const NEEDED_READS = [
+  ["Checkout Sessions (checkout_session_read)", "/v1/checkout/sessions"],
+  ["PaymentIntents (payment_intent_read)", "/v1/payment_intents"],
+  ["Charges and Refunds (charge_read)", "/v1/refunds"],
+  ["Disputes (dispute_read)", "/v1/disputes"],
+  ["Events (event_read)", "/v1/events"],
+] as const;
+
 export function createStripeClient(fetch: StripeFetch, key: string) {
   const mode = stripeKeyMode(key);
   if (!mode) throw new StripeError("invalid_key");
@@ -153,6 +162,14 @@ export function createStripeClient(fetch: StripeFetch, key: string) {
   return {
     mode,
     account: async () => readStripeAccount(await call("GET", "/v1/account")),
+    /** The read permissions this key lacks, by name. Only a restricted key can lack one. Any answer but a clear yes or no is an error. */
+    missingReads: async (): Promise<string[]> => !key.startsWith("rk_") ? [] : (await Promise.all(NEEDED_READS.map(async ([name, path]) => {
+      try { await list(path, { limit: 1 }); } catch (error) {
+        if (error instanceof StripeError && error.status === 403) return [name];
+        throw error;
+      }
+      return [];
+    }))).flat(),
     createSession: (form: string, idempotencyKey: string) => call("POST", "/v1/checkout/sessions", form, idempotencyKey),
     session: (id: string) =>
       call("GET", byId("/v1/checkout/sessions", id), encodeForm({ expand: ["payment_intent.latest_charge"] })),

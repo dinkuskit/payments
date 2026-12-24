@@ -23,10 +23,13 @@ secret keys work, and the key itself says whether it is for test or live.
 
 1. Payments reads the key's own account (`GET /v1/account`). If the account ID
    can't be read, nothing is saved: the ID is part of every payment record.
-2. On a public HTTPS store it makes a webhook for
+2. It asks for one row of each list a restricted key needs to read. If Stripe
+   refuses any for lack of permission, nothing is saved, and the page names each
+   missing one. **Check Stripe** asks again, and keeps the saved key.
+3. On a public HTTPS store it makes a webhook for
    `<store address>/webhooks/payments/stripe`, or keeps the one it made before if
    that still fits.
-3. It saves the key, account ID and signing secret together in the encrypted
+4. It saves the key, account ID and signing secret together in the encrypted
    `provider_keys` setting, then removes its own older webhooks for that same
    address. Other webhooks are never touched.
 
@@ -36,15 +39,27 @@ secret keys work, and the key itself says whether it is for test or live.
 | The key may not make webhooks | The same, and the page says which permission to give |
 | The webhook Payments made was turned off, changed or deleted in Stripe, and a new one can't be made | The old webhook is forgotten, removed from Stripe if it is still at this address, and the page says updates stopped. **Check Stripe** tries again. If Stripe's list of webhooks can't be read, the saved one is kept |
 | The owner pastes a signing secret, for example from `stripe listen` | That secret is used from then on, no webhook is made, and the one Payments made before is removed |
+| A restricted key can't read something a payment needs | Refused, with the name of each missing permission. A shopper could pay and nothing would record it |
 | The account isn't finished at Stripe | Saved. The page links to the Stripe Dashboard. A test key takes test payments; a live key opens no checkout until **Check Stripe** finds the account ready |
 | The key is for another account or mode than the saved one | Refused. Disconnect first |
 | The saved key or account ID was edited by hand | Refused before Stripe is called; the key has to be pasted again |
 
-A restricted key needs to read its own account, and to write Checkout Sessions,
-Refunds and Webhook Endpoints, and to read PaymentIntents, Charges, Disputes and
-**Events**. Without Events the schedule answers `degraded` with
-`more_permissions_required`: it still settles every checkout one by one, but
-learns of refunds and disputes made in the Dashboard from webhooks only.
+A restricted key needs to read its own account, to write Checkout Sessions,
+Refunds and Webhook Endpoints, and to read:
+
+| Permission | For |
+| --- | --- |
+| `checkout_session_read` | Whether a checkout was paid |
+| `payment_intent_read` | The payment itself |
+| `charge_read` | Charges and refunds. Refunds have no permission of their own to read |
+| `dispute_read` | Disputes |
+| `event_read` | What the schedule looks at every minute |
+
+Only reading is checked. Whether a key may write can't be tried without making
+something at Stripe. If a permission is taken away after the key was saved, the
+schedule answers `degraded` with `more_permissions_required`. Without Events it
+still settles every checkout one by one, but learns of refunds and disputes made in
+the Dashboard from webhooks only.
 Whether Stripe lets a restricted key read its own account still has to be
 confirmed in a Stripe sandbox.
 
@@ -184,8 +199,10 @@ every minute, for either provider. Each call:
   leave the rest to the next minute.
 - `summary.ended` lists checkouts found over and unpaid. It is a hint told once;
   `settlement/verify` answers the same at any time.
-- `degraded`: something failed and is tried again. `summary.problem` is a short
-  code, never a provider's text.
+- `degraded`: something failed and is tried again. `summary.problem` is the first
+  failure's short code, never a provider's text. That includes a payment, refund or
+  dispute the provider wouldn't let Payments read. **Show or log it**: until it is
+  gone, payments may be missing.
 - `not_connected`: no usable key is saved. Events that are still waiting are handed
   out all the same.
 

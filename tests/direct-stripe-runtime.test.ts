@@ -461,6 +461,10 @@ test("a key is saved only with its own readable account, and never replaces anot
   stripe.before = () => { throw new Error(`synthetic outage for ${TEST_KEY}`); };
   await refused(TEST_KEY, /Stripe couldn't be reached/);
   stripe.before = undefined;
+  // It may take a payment, but not see it.
+  stripe.unreadable = ["payment_intents", "refunds"];
+  await refused(RESTRICTED_KEY, /can't read your payments.*read access to: PaymentIntents \(payment_intent_read\), Charges and Refunds \(charge_read\)\. Then/);
+  stripe.unreadable = [];
 
   await saveKey(host, TEST_KEY);
   stripe.requests.length = 0;

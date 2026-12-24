@@ -51,6 +51,9 @@ export const CAPTURED = ["capturedPendingSettlement", "settledSuccessfully"];
 const SETTLING = ["updatingSettlement", "pendingSettlement", "pendingFinalSettlement"];
 /** Took no money and never will. Authorize.net reports a settled amount of 0 for these. */
 export const DEAD = ["voided", "declined", "failed", "errored", "error", "settlementError", "expired", "failedReview", "generalError", "communicationError"];
+/** What a payment or refund that was approved turns into when its money never moves after all, without anyone having voided it. */
+export const RETURNED = "returnedItem";
+export const UNSETTLED = [...DEAD.filter(status => status !== "voided"), RETURNED];
 export const REFUNDED = ["refundPendingSettlement", "refundSettledSuccessfully"];
 
 /**
@@ -213,6 +216,12 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
     ? { sessionId: row.invoiceRef, redirectUrl: null, createdAt: Math.floor(Date.parse(row.createdAt) / 1000), expiresAt: row.requestExpiresAt }
     : null);
   const { attempts, operations, now, claim, holding, assertBinding, record, result, finish, withoutProofs } = core;
+  /** The code of a failed call that is tried again, told to whoever runs the schedule. */
+  const failure = (error: unknown): string => {
+    const code = anetCode(error);
+    options.onFailure?.(code);
+    return code;
+  };
   const ended = (row: DirectAttemptRecord) => now() >= row.requestExpiresAt * 1000;
 
   /**
@@ -311,7 +320,7 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
       // and even with one while an earlier look is unfinished.
       if (search && (settledId ? hints.length === 0 || row.dueAt : !readings().some(({ state }) => state === "paid"))) {
         found ??= await lookup(row.invoiceRef, row.createdAt, undefined, row.scannedTo).catch((error: unknown) => {
-          anetCode(error);
+          failure(error);
           if (!settledId) throw error;
           // What is known about a paid checkout, or just came in a notice, is told all the same.
           unread = true;
@@ -336,7 +345,7 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
       unread ||= rest.some(id => rank(id, matches.get(id)!) < 3);
       if (rest.length > 0 && found) found.complete = false;
     } catch (error) {
-      const reason = anetCode(error);
+      const reason = failure(error);
       // Why it is in review is still needed.
       if (held) await finish(row, now() + RETRY_MS, row.status === "review" ? {} : { reason });
       return result(row, { outcome: "unknown", reason, more: true });
@@ -361,12 +370,12 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
       const amountMinor = taken(tx.id);
       if (state === "voided" && amountMinor) facts.push(fact("void", tx.id, amountMinor));
     }
-    // Commerce was told this money went back, and it did not: Authorize.net takes a refund back until it settles.
+    // Commerce was told this money went back, and it did not: a refund can be voided until it settles, and can fail to settle.
     let bounced = row.reason === "refund_voided";
     for (const tx of seen.values()) {
       const amountMinor = refundedMinor(tx), capturedMinor = taken(tx.refTransId ?? "");
       if (isRefunded(tx) && amountMinor && capturedMinor) facts.push(fact(refundType(amountMinor, capturedMinor), tx.id, amountMinor));
-      bounced ||= isRefund(tx) && isDead(tx) && ["full_refund", "partial_refund"].some(type => known.has(core.ledgerId(type as Fact["operationType"], tx.id)));
+      bounced ||= isRefund(tx) && (isDead(tx) || tx.status === RETURNED) && ["full_refund", "partial_refund"].some(type => known.has(core.ledgerId(type as Fact["operationType"], tx.id)));
       // The dispute is the payment itself with another status, or a transaction of its own that names the payment.
       const disputed = DISPUTED.includes(tx.status ?? "") && (taken(tx.id) ?? (capturedMinor && (amountMinor || capturedMinor)));
       if (disputed) {
@@ -380,7 +389,7 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
     const more = unsaved || unread || Boolean(next);
     const problem = conflict ? "ledger_conflict"
       : !main ? "payment_mismatch"
-      : main.state === "dead" || main.tx.status === "chargeback" || main.tx.status === "returnedItem" ? `payment_${main.tx.status}`
+      : main.state === "dead" || main.tx.status === "chargeback" || main.tx.status === RETURNED ? `payment_${main.tx.status}`
       : (taken(paymentId) ?? row.amountMinor) !== row.amountMinor ? "amount_mismatch"
       : bounced ? "refund_voided"
       // An unclear status is a payment on its way to settling, or in a dispute that already ended.
@@ -598,7 +607,7 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
       return await (held.status === "sending" ? findRefund(held, attempt) : reverseOnce(held, attempt));
     } catch (error) {
       // After `sending` was saved this leaves it so, and the next call looks for the refund instead of repeating it.
-      const reason = anetCode(error);
+      const reason = failure(error);
       return held.status === "sending" && now() - Date.parse(held.sentAt ?? held.createdAt) > GIVE_UP_MS ? review(held, attempt, reason)
         : core.settleReversal(held, attempt.id, now() + RETRY_MS, { reason });
     }
@@ -704,7 +713,7 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
     return holding(attempts, held, async () => {
       let tx: AuthorizeNetTransaction;
       try { tx = await anet.transaction(held.paymentId!); } catch (error) {
-        const reason = anetCode(error);
+        const reason = failure(error);
         await finish(held, now() + backoff(held.attempts), {});
         return result(held, { reason });
       }

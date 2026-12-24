@@ -604,6 +604,65 @@ function page(stripe, siteUrl = "https://shop.example") {
   return { save, check, show, ctx, settings, saved, keys: () => readProviderKeys(settings) };
 }
 
+const READS = {
+  sessions: "Checkout Sessions (checkout_session_read)", payment_intents: "PaymentIntents (payment_intent_read)",
+  refunds: "Charges and Refunds (charge_read)", disputes: "Disputes (dispute_read)", events: "Events (event_read)",
+};
+const deny = (stripe, ...names) => {
+  stripe.unreadable = names;
+  stripe.eventsAllowed = !names.includes("events");
+};
+
+test("a restricted key that can't read payments is refused on Save, and told each permission it lacks", async () => {
+  const all = Object.keys(READS);
+  for (const lacking of [...all.map(name => [name]), ["refunds", "events"], all]) {
+    const stripe = fakeStripe();
+    deny(stripe, ...lacking);
+    const { save, saved, keys } = page(stripe);
+    const shown = JSON.stringify(await save(RESTRICTED_KEY));
+    assert.match(shown, /This key can't read your payments/, lacking.join());
+    assert.match(shown, /Nothing was saved/);
+    assert.doesNotMatch(shown, /Stripe key saved/);
+    for (const name of all) assert.equal(shown.includes(READS[name]), lacking.includes(name), `${lacking}: ${name}`);
+    // Not saved, and nothing was left behind at Stripe.
+    assert.deepEqual([saved.value, stripe.webhooks.length], [null, 0], lacking.join());
+
+    deny(stripe);
+    assert.match(JSON.stringify(await save(RESTRICTED_KEY)), /Stripe key saved/);
+    assert.equal((await keys()).keys.key, RESTRICTED_KEY);
+  }
+});
+
+test("Check Stripe finds a permission taken from a saved restricted key, and keeps the key", async () => {
+  const stripe = fakeStripe();
+  const { save, check, saved } = page(stripe);
+  await save(RESTRICTED_KEY);
+  const before = saved.value;
+  deny(stripe, "refunds");
+  const shown = await check();
+  assert.match(shown, /This key can't read your payments/);
+  assert.ok(shown.includes(READS.refunds));
+  assert.equal(saved.value, before);
+  deny(stripe);
+  assert.doesNotMatch(await check(), /can't read your payments/);
+});
+
+test("a secret key is not asked what it may read, and an outage is not taken for a missing permission", async () => {
+  const stripe = fakeStripe();
+  const { save } = page(stripe);
+  await save(TEST_KEY);
+  for (const path of ["/v1/checkout/sessions", "/v1/payment_intents", "/v1/refunds", "/v1/disputes", "/v1/events"]) assert.equal(stripe.count("GET", path), 0, path);
+
+  for (const answer of [fake => fake.fail(500, { type: "api_error" }), fake => fake.fail(429, { type: "rate_limit_error" }), () => lose()]) {
+    const down = fakeStripe();
+    down.before = request => (request.path === "/v1/disputes" ? answer(down) : undefined);
+    const { save: saveDown, saved } = page(down);
+    const shown = JSON.stringify(await saveDown(RESTRICTED_KEY));
+    assert.doesNotMatch(shown, /can't read your payments|Stripe key saved/);
+    assert.equal(saved.value, null);
+  }
+});
+
 test("a lost answer while making the webhook is asked for once more, with the same key", async () => {
   const stripe = fakeStripe();
   loseOnce(stripe, "POST", "/v1/webhook_endpoints");

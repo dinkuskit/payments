@@ -832,3 +832,201 @@ test("stripe: the end of a dispute is never handed out before its beginning, how
   const order = f.kinds().filter(kind => kind.startsWith("dispute"));
   assert.deepEqual([order[0], order.includes("dispute_lost")], ["dispute_opened", true]);
 });
+
+// ---- a schedule that can't see is not ok, and money that never arrived is not paid ------
+
+test("stripe: a key that reads events but not payments makes the schedule say so, until it may", async () => {
+  const f = await open("stripe");
+  f.fake.pay();
+  f.fake.unreadable = ["sessions", "payment_intents", "refunds", "disputes"];
+  const [first, ...rest] = await f.minutes(4);
+  assert.deepEqual([first.status, first.summary.problem], ["degraded", "more_permissions_required"]);
+  // Said with every try, and nothing is made up meanwhile.
+  assert.ok(rest.some(({ status }) => status === "degraded"));
+  assert.deepEqual([f.kinds(), attempt(f).status, attempt(f).reason], [[], "open", "more_permissions_required"]);
+  f.fake.unreadable = [];
+  const answers = await f.minutes(4);
+  assert.deepEqual([f.kinds(), attempt(f).status, answers.at(-1).status, answers.at(-1).summary.problem], [["capture"], "paid", "ok", null]);
+});
+
+test("stripe: refunds that can't be read are reported, though the payment itself was", async () => {
+  const f = await paid("stripe");
+  f.fake.refundInDashboard(f.paymentId, 700);
+  f.fake.unreadable = ["refunds"];
+  const [answer] = await f.minutes(1);
+  assert.deepEqual([answer.status, answer.summary.problem, f.kinds()], ["degraded", "more_permissions_required", ["capture"]]);
+  f.fake.unreadable = [];
+  assert.equal((await f.minutes(4)).at(-1).status, "ok");
+  assert.deepEqual(f.kinds(), ["capture", "partial_refund"]);
+});
+
+test("stripe: a refund of ours that Stripe can't take right now is reported, and made later", async () => {
+  const f = await paid("stripe");
+  f.fake.before = ({ method, path }) => (method === "POST" && path === "/v1/refunds" ? f.fake.fail(500, { type: "api_error" }) : undefined);
+  assert.equal((await f.service().reverse({ commandId: "refund-1", attemptId: id, amountMinor: 700 })).outcome, "pending");
+  const [answer] = await f.minutes(1);
+  assert.equal(answer.status, "degraded");
+  f.fake.before = undefined;
+  await f.minutes(4);
+  assert.deepEqual([f.saved("operations")[0].status, f.kinds()], ["done", ["capture", "partial_refund"]]);
+});
+
+test("authorize.net: details that can't be read for a held payment are reported", async () => {
+  const f = await open("authorize_net");
+  f.fake.hold();
+  await f.minutes(3);
+  assert.equal(attempt(f).status, "held");
+  f.fake.before = ({ name }) => (name === "getTransactionDetailsRequest" ? f.fake.error("E00011") : undefined);
+  assert.ok((await f.minutes(16)).some(({ status, summary }) => status === "degraded" && summary.problem === "E00011"));
+  f.fake.before = undefined;
+  assert.equal((await f.minutes(20)).at(-1).status, "ok");
+});
+
+test("a tick that runs out of calls has more to do, and nothing has failed", async () => {
+  for (const provider of ["stripe", "authorize_net"]) {
+    // Wherever the calls end, and whichever kind of work goes first.
+    for (let calls = 9; calls <= CALL_LIMIT; calls += 1) {
+      for (let turn = 0; turn < 3; turn += 1) {
+        const f = await open(provider);
+        f.fake.pay();
+        f.at.now += MINUTE;
+        const row = f.rows.attempts.saved.get(id);
+        Object.assign(row, { dueAt: new Date(f.at.now).toISOString() });
+        f.rows.cursors.saved.set(`${provider}:${row.merchantAccountId}:test`, { value: { value: JSON.stringify({ turn }), updatedAt: "" }, revision: "x" });
+        const budget = createBudget();
+        for (let used = calls; used < CALL_LIMIT; used += 1) await budget.counted(async () => {})();
+        const answer = await reconcile({
+          budget, storage: budget.storage(f.storage), fetch: budget.fetch(f.fake.fetch), ring, keys: f.settings.keys, siteUrl: "", now: f.now,
+          newId: () => "short", saveWebhook: async () => true,
+        });
+        assert.deepEqual([answer.status, answer.summary.problem], ["ok", null], `${provider}, ${calls} calls, turn ${turn}`);
+      }
+    }
+  }
+});
+
+test("a provider that keeps a call waiting until the tick is over is reported", async t => {
+  const f = await open("stripe");
+  Object.assign(f.rows.attempts.saved.get(id), { dueAt: new Date(f.at.now).toISOString() });
+  f.rows.cursors.saved.set(`stripe:${attempt(f).merchantAccountId}:test`, { value: { value: JSON.stringify({ turn: 1 }), updatedAt: "" }, revision: "x" });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const budget = createBudget(f.now);
+  const never = () => new Promise(() => { setImmediate(() => { f.at.now += 25_000; t.mock.timers.tick(25_000); }); });
+  const answer = await reconcile({
+    budget, storage: budget.storage(f.storage), fetch: budget.fetch(never), ring, keys: f.settings.keys, siteUrl: "", now: f.now,
+    newId: () => "waiting", saveWebhook: async () => true,
+  });
+  assert.deepEqual([answer.status, answer.summary.problem], ["degraded", "stripe_timeout"]);
+});
+
+/** What becomes of a transaction in the batch it should have settled in. */
+const unsettle = (f, tx, status) => {
+  f.fake.settle();
+  Object.assign(f.fake.find(tx.transId), { status });
+};
+
+test("authorize.net: a recorded payment that then fails to settle or is returned is put in front of the owner", async () => {
+  for (const status of ["settlementError", "declined", "generalError", "returnedItem"]) {
+    const f = await paid("authorize_net");
+    unsettle(f, f.payment, status);
+    within(await f.minutes(6));
+    assert.deepEqual([attempt(f).status, attempt(f).reason], ["review", `payment_${status}`], status);
+    // It stays so whoever looks next, no event is made up for it, and it is not asked about for ever.
+    await f.service().verify(id);
+    assert.deepEqual([attempt(f).status, f.kinds()], ["review", ["capture"]], status);
+    f.fake.requests.length = 0;
+    await f.minutes(30);
+    assert.equal(f.fake.count("getTransactionDetailsRequest"), 0, status);
+  }
+});
+
+test("authorize.net: a settlement error is seen while its payment is still on the unsettled list", async () => {
+  const f = await paid("authorize_net");
+  f.payment.status = "settlementError";
+  within(await f.minutes(4));
+  assert.deepEqual([attempt(f).status, attempt(f).reason], ["review", "payment_settlementError"]);
+  // It settles after all, in a later batch.
+  Object.assign(f.payment, { status: "settledSuccessfully", batchId: "late", settledAt: f.at.now });
+  within(await f.minutes(6));
+  assert.deepEqual([attempt(f).status, attempt(f).reason, f.kinds()], ["paid", null, ["capture"]]);
+});
+
+test("authorize.net: a payment returned weeks after it settled is found by the daily look", async () => {
+  const f = await paid("authorize_net");
+  f.fake.settle();
+  await f.minutes(6);
+  f.at.now += 20 * DAY;
+  await f.minutes(30);
+  assert.equal(attempt(f).status, "paid");
+  f.payment.status = "returnedItem";
+  f.at.now += DAY;
+  within(await f.minutes(30));
+  assert.deepEqual([attempt(f).status, attempt(f).reason], ["review", "payment_returnedItem"]);
+});
+
+test("authorize.net: a recorded refund that then fails to settle is put in front of the owner, whoever made it", async () => {
+  for (const status of ["settlementError", "declined", "returnedItem"]) {
+    for (const how of ["by hand", "ours"]) {
+      const f = await paid("authorize_net");
+      f.fake.settle();
+      if (how === "ours") assert.equal((await f.service().reverse({ commandId: "refund-1", attemptId: id, amountMinor: 2500 })).outcome, "done");
+      else f.fake.refundInInterface(f.paymentId, 2500);
+      await f.minutes(6);
+      assert.deepEqual([f.kinds(), attempt(f).status], [["capture", "full_refund"], "paid"]);
+      unsettle(f, f.fake.transactions.at(-1), status);
+      within(await f.minutes(6));
+      assert.deepEqual([attempt(f).status, attempt(f).reason, f.kinds().length], ["review", "refund_voided", 2], `${status}, ${how}`);
+    }
+  }
+});
+
+test("authorize.net: cards that were simply declined are never read one by one", async () => {
+  const f = await open("authorize_net");
+  for (let number = 0; number < 40; number += 1) f.fake.decline();
+  f.fake.add({ status: "settlementError", invoice: "INV-1" });
+  await f.minutes(6);
+  f.fake.settle();
+  within(await f.minutes(6));
+  assert.deepEqual([f.fake.count("getTransactionDetailsRequest"), f.saved("ledger").length, attempt(f).status], [0, 0, "open"]);
+});
+
+test("authorize.net: a returned payment already marked seen by an older cursor is re-evaluated after upgrade", async () => {
+  const f = await paid("authorize_net");
+  f.fake.settle();
+  await f.minutes(6);
+  assert.equal(attempt(f).status, "paid");
+  const cursorId = `authorize_net:${attempt(f).merchantAccountId}:test`;
+  const saved = await f.storage.cursors.getVersioned(cursorId);
+  assert.ok(saved, `missing cursor ${cursorId}`);
+  const parsed = JSON.parse(saved.value.value);
+  parsed.sweep.seen = [...parsed.sweep.seen, `${f.paymentId}:returnedItem`];
+  delete parsed.sweep.returnedRescanned;
+  parsed.sweep.scan = { at: f.at.now + 10 * DAY, from: null, queue: [], page: 1 };
+  assert.equal((await f.storage.cursors.compareAndSet(cursorId, saved.revision, { ...saved.value, value: JSON.stringify(parsed) })).applied, true);
+  f.payment.status = "returnedItem";
+  within(await f.minutes(6));
+  assert.deepEqual([attempt(f).status, attempt(f).reason], ["review", "payment_returnedItem"]);
+});
+
+test("stripe: a provider failure on the final permitted work call still reports degraded", async () => {
+  const f = await open("stripe");
+  Object.assign(f.rows.attempts.saved.get(id), { dueAt: new Date(f.at.now).toISOString() });
+  f.rows.cursors.saved.set(`stripe:${attempt(f).merchantAccountId}:test`, { value: { value: JSON.stringify({ turn: 1 }), updatedAt: "" }, revision: "x" });
+  let failedOnce = false;
+  let exhaustedAtFailure = null;
+  const budget = createBudget();
+  const wrappedFetch = budget.fetch(async () => {
+    failedOnce = true;
+    budget.reserve(CALL_LIMIT - budget.used());
+    exhaustedAtFailure = budget.exhausted();
+    return new Response(JSON.stringify({ error: { message: "down", type: "api_error" } }), { status: 500, headers: { "content-type": "application/json" } });
+  });
+  const answer = await reconcile({
+    budget, storage: budget.storage(f.storage), fetch: wrappedFetch, ring, keys: f.settings.keys, siteUrl: "", now: f.now,
+    newId: () => "final-call", saveWebhook: async () => true,
+  });
+  assert.equal(failedOnce, true);
+  assert.equal(exhaustedAtFailure, false);
+  assert.equal(answer.status, "degraded");
+  assert.ok(answer.summary.problem);
+});

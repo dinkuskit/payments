@@ -148,7 +148,8 @@ misses none that moves meanwhile. The first round goes back 7 days.
 
 - What a list shows and the ledger doesn't say yet is read in full and recorded: a
   payment, a refund made in the Merchant Interface, a void, a refund that was
-  voided before it settled. It is kept until that worked. A refund or
+  voided before it settled, and a payment or refund that
+  [never settled](#approved-but-never-settled). It is kept until that worked. A refund or
   dispute that Authorize.net itself can't show is let go after about a day of trying; a
   payment of one of this store's checkouts never is.
 - **An open checkout ends as unpaid only after a whole round without a trace of
@@ -158,7 +159,23 @@ misses none that moves meanwhile. The first round goes back 7 days.
 - **Disputes** have no notice. Once a day the batches of the last 210 days are read
   for `chargeback` and `chargebackReversal`: 120 days to dispute a payment, and 90
   more for that to be decided. A `chargeback` puts the attempt in `review` with the
-  reason `payment_chargeback`. Its reversal makes it `paid` again.
+  reason `payment_chargeback`. Its reversal makes it `paid` again. The same look
+  finds what was returned after it had settled (`returnedItem`).
+
+### Approved, but never settled
+
+Commerce hears of a payment or refund when Authorize.net approves it. The money
+moves only when it settles, and that can still fail: `settlementError`,
+`declined`, another error, or `returnedItem`.
+
+| What failed | The attempt | Payment settings |
+| --- | --- | --- |
+| The payment | `review`, with the reason `payment_` and the status, such as `payment_settlementError` | **A payment never reached you**, with the order |
+| A refund | `review`, with the reason `refund_voided`, as for one that was voided | **A refund didn't reach the shopper**, with the order |
+
+The event Commerce already has stands: there is none that takes one back. If the
+payment settles after all, the attempt is `paid` again and its alert goes away.
+Otherwise the alert stays for 90 days.
 
 ## Webhooks
 
@@ -179,11 +196,14 @@ Codes that differ from Stripe's: `AUTHORIZE_NET_UNAVAILABLE`,
 ## Known gaps
 
 - A refund counts as done when Authorize.net approves it. One voided there before
-  it settles puts the attempt in `review` with the reason `refund_voided`, and
+  it settles, or that fails to settle, puts the attempt in `review` with the reason `refund_voided`, and
   Payment settings names the order for 90 days. The refund's event stands, because
   Commerce already has it.
 - `chargeback` and `chargebackReversal` are in Authorize.net's schema but not in its
   guides. How reliably a dispute shows up as one is unproven.
+- What Authorize.net does after a `settlementError`, and whether a declined
+  transaction is listed in its batch, is unproven. If the extra payment of a
+  checkout paid twice is the one that never settles, the alert about it stays.
 - With more than 1,000 unsettled transactions a list has two pages, and a payment
   that moves between them at the wrong moment can make `settlement/verify` call a
   checkout unpaid. The next round finds the payment and records it.

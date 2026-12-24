@@ -133,9 +133,11 @@ export async function reconcile(options: ReconcileOptions): Promise<ReconcileRes
 
   let webhookHealth: ReconcileResult["webhookHealth"];
   if (keys && fetch) {
+    // With no calls left, the one refused here looks like an unreachable provider to whoever made it. Nothing failed: the next tick makes it.
+    const onFailure = (code: string) => { if (!budget.exhausted()) tick.problem ??= code; };
     const service = keys.provider === "stripe"
-      ? { ...createDirectService({ storage, ring, now, newId, keys, stripe: createStripeClient(fetch, keys.key) }), provider: "stripe" as const }
-      : { ...createAnetService({ storage, ring, now, newId, keys, anet: createAnetClient(fetch, keys) }), provider: "authorize_net" as const };
+      ? { ...createDirectService({ storage, ring, now, newId, onFailure, keys, stripe: createStripeClient(fetch, keys.key) }), provider: "stripe" as const }
+      : { ...createAnetService({ storage, ring, now, newId, onFailure, keys, anet: createAnetClient(fetch, keys) }), provider: "authorize_net" as const };
     const { account } = service.core;
     const id = `${account.provider}:${account.accountId}:${account.mode}`;
     const saved = await cursors.getVersioned(id);

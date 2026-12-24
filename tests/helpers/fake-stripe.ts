@@ -65,6 +65,8 @@ export function fakeStripe(now: () => number = Date.now) {
     events: [] as Item[],
     /** False for a restricted key that may not read events. */
     eventsAllowed: true,
+    /** What else a restricted key may not read: `sessions`, `payment_intents`, `refunds` or `disputes`. */
+    unreadable: [] as string[],
     emit(type: string, object: Item) {
       stripe.events.unshift({ object: "event", id: id("evt"), type, created: seconds(), livemode: false, data: { object: structuredClone(object) } });
     },
@@ -165,6 +167,7 @@ export function fakeStripe(now: () => number = Date.now) {
     if (!account) return refuse(401, { type: "invalid_request_error", message: "synthetic private text" });
     const livemode = key.split("_")[1] === "live";
     const [, , resource, one] = path.replace("checkout/sessions", "sessions").split("/");
+    if (method === "GET" && stripe.unreadable.includes(resource)) return refuse(403, { type: "invalid_request_error", code: "more_permissions_required" });
     switch (`${method} ${resource}${one ? "/:id" : ""}`) {
       case "GET account": return ok(account);
       case "POST sessions": {
@@ -191,6 +194,7 @@ export function fakeStripe(now: () => number = Date.now) {
         const intent = stripe.intents.get(String(session.payment_intent)) ?? null;
         return ok({ ...session, payment_intent: query.get("expand[0]") ? intent : session.payment_intent });
       }
+      case "GET payment_intents": return list([...stripe.intents.values()].reverse());
       case "GET payment_intents/:id": {
         const intent = stripe.intents.get(one);
         return intent ? ok(intent) : refuse(404, { type: "invalid_request_error", code: "resource_missing" });
@@ -211,9 +215,9 @@ export function fakeStripe(now: () => number = Date.now) {
       case "GET events": {
         if (!stripe.eventsAllowed) return refuse(403, { type: "invalid_request_error", code: "more_permissions_required" });
         const types = [...query].filter(([name]) => name.startsWith("types[")).map(([, value]) => value);
-        if (types.length === 0 || types.length > 20) return refuse(400, { type: "invalid_request_error", param: "types" });
-        const all = stripe.events.filter(item => types.includes(String(item.type)) &&
-          Number(item.created) >= Number(query.get("created[gte]")) && Number(item.created) <= Number(query.get("created[lte]")));
+        if (types.length > 20) return refuse(400, { type: "invalid_request_error", param: "types" });
+        const all = stripe.events.filter(item => (types.length === 0 || types.includes(String(item.type))) &&
+          Number(item.created) >= Number(query.get("created[gte]")) && Number(item.created) <= Number(query.get("created[lte]") ?? Infinity));
         const after = query.get("starting_after");
         const start = after ? stripe.events.findIndex(item => item.id === after) : -1;
         if (after && start < 0) return refuse(400, { type: "invalid_request_error", code: "resource_missing" });

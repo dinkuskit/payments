@@ -123,6 +123,8 @@ export interface CoreOptions {
   ring: HostProofKeyRing;
   now?: () => number;
   newId?: () => string;
+  /** Told the code of each provider call that failed and is tried again. The answers have it as `reason`, among others that are no failure. */
+  onFailure?: (code: string) => void;
 }
 
 type ReversalWork = (held: ReversalOperationRecord, attempt: DirectAttemptRecord) => Promise<ReversalResult>;

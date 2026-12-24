@@ -43,6 +43,12 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
   const core = createDirectCore(options, keys, ({ sessionId, sessionUrl: redirectUrl, sessionCreatedAt: createdAt, sessionExpiresAt: expiresAt }) =>
     sessionId && createdAt && expiresAt ? { sessionId, redirectUrl, createdAt, expiresAt } : null);
   const { attempts, operations, now, claim, holding, assertBinding, record, result, finish, reread, withoutProofs } = core;
+  /** The code of a failed call that is tried again, told to whoever runs the schedule. */
+  const failure = (error: unknown): string => {
+    const code = stripeCode(error);
+    options.onFailure?.(code);
+    return code;
+  };
   const idempotencyKey = async (kind: "session" | "refund", storeId: string, id: string) =>
     `dinkus-${kind}-${await sha256Hex(`${storeId}\n${id}`)}`;
 
@@ -103,6 +109,7 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
           await finish(held, null, { status: "not_created", reason });
           return null;
         }
+        failure(error);
       }
     }
     // A page opened earlier is either in this list, or nobody ever had its address: it is saved here before
@@ -115,7 +122,7 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
           return null;
         }
       } catch (error) {
-        reason = stripeCode(error);
+        reason = failure(error);
       }
     }
     if (session) return saveSession(held, session);
@@ -129,7 +136,7 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
     try {
       session = read ?? await stripe.session(row.sessionId);
     } catch (error) {
-      const reason = stripeCode(error);
+      const reason = failure(error);
       // Why it is in review is still needed.
       if (held) await finish(row, now() + RETRY_MS, row.status === "review" ? {} : { reason });
       return result(row, { outcome: "unknown", reason });
@@ -164,7 +171,7 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
     ] as const) {
       if (!due) continue;
       // What is certain is recorded, even when the key may not read the rest or Stripe is down.
-      try { facts.push(...await read()); } catch (error) { unread = stripeCode(error); }
+      try { facts.push(...await read()); } catch (error) { unread = failure(error); }
     }
     const { events, more, conflict } = await record(row, facts, known);
     // An amount Commerce did not ask for is still money taken: it gets a proof too, and Commerce holds the order.
@@ -335,7 +342,7 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
         }
       }
     } catch (error) {
-      return settle(now() + RETRY_MS, { reason: stripeCode(error) });
+      return settle(now() + RETRY_MS, { reason: failure(error) });
     }
 
     const { id, status } = refund;

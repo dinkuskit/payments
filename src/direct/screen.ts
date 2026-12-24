@@ -1,7 +1,7 @@
 import type { PluginContext } from "emdash/plugin";
 import { AuthorizeNetError, authorizeNetMode } from "../authorize-net/checkout.js";
 import { checkAuthorizeNetAccount } from "../authorize-net/config.js";
-import { anetCode, ANET_WEBHOOK_PATH, createAnetClient, ensureAnetWebhook } from "./anet.js";
+import { anetCode, ANET_WEBHOOK_PATH, createAnetClient, ensureAnetWebhook, UNSETTLED } from "./anet.js";
 import { HOST_PROOF_KEY_SETTING, parseHostProofKeyRing } from "./evidence.js";
 import {
   anetBinding, keyBinding, PROVIDER_KEYS_SETTING, readProviderKeys, type AnetKeys, type SavedKeys, type StripeKeys,
@@ -101,8 +101,8 @@ const setup = (banners: Block[]): Screen => ({ blocks: [
   anetForm("Save Authorize.net keys"),
 ] });
 
-/** Money problems only the owner can settle. A refund that came back is shown this long, because nothing can tell that it was dealt with. */
-const REFUND_ALERT_MS = 90 * 24 * 60 * 60 * 1000;
+/** Money problems only the owner can settle. Money that never arrived is shown this long, because nothing can tell that it was dealt with. */
+const ALERT_MS = 90 * 24 * 60 * 60 * 1000;
 const orders = (rows: DirectAttemptRecord[]) =>
   `${rows.length > 1 ? "Orders" : "Order"} ${rows.slice(0, 5).map(row => row.orderId).join(", ")}${rows.length > 5 ? " and more" : ""}`;
 async function alerts(ctx: Context): Promise<Block[]> {
@@ -111,11 +111,14 @@ async function alerts(ctx: Context): Promise<Block[]> {
     (await attempts.query({ ...options, limit: 100 })).items.map(item => item.data);
   const twice = await rows({ where: { reason: "paid_twice" } });
   // Newest first, and only these: old ones stay in storage and must not push out new ones.
-  const since = new Date(Date.now() - REFUND_ALERT_MS).toISOString();
+  const since = new Date(Date.now() - ALERT_MS).toISOString();
   const back = await rows({ where: { reason: { in: ["refund_failed", "refund_voided"] }, updatedAt: { gte: since } }, orderBy: { updatedAt: "desc" } });
+  const unsettled = await rows({ where: { reason: { in: UNSETTLED.map(status => `payment_${status}`) }, updatedAt: { gte: since } }, orderBy: { updatedAt: "desc" } });
   return [
     ...(twice.length ? [{ type: "banner", variant: "alert", title: "A checkout was paid twice",
       description: `${orders(twice)}: the shopper paid more than once. Refund the extra payment in the Authorize.net Merchant Interface. Payments never does that by itself. This notice goes away once Payments sees the refund.` }] : []),
+    ...(unsettled.length ? [{ type: "banner", variant: "alert", title: "A payment never reached you",
+      description: `${orders(unsettled)}: the card was approved, then the payment failed to settle or was returned at Authorize.net, so you don't have the money. Commerce still shows it as paid. Don't ship before the shopper has paid another way. This notice goes away if the payment settles after all, or after 90 days.` }] : []),
     ...(["stripe", "authorize_net"] as const).flatMap(provider => {
       const theirs = back.filter(row => row.provider === provider);
       return theirs.length ? [{ type: "banner", variant: "alert", title: "A refund didn't reach the shopper",
@@ -242,6 +245,17 @@ async function connect(ctx: Context, saved: SavedKeys, key: string, pastedSecret
     throw error;
   }
   if (current && current.accountId !== account.id) return otherAccount;
+  let missing: string[];
+  try {
+    missing = await stripe.missingReads();
+  } catch (error) {
+    if (error instanceof StripeError) return describeAccountFailure(error);
+    throw error;
+  }
+  if (missing.length > 0) {
+    return problem("This key can't read your payments",
+      `A shopper could pay and your store would never know. In your Stripe Dashboard, give the restricted key read access to: ${missing.join(", ")}. Then try again, or use your secret key. ${NOT_SAVED}`);
+  }
 
   const url = publicWebhookUrl(ctx.site.url);
   // Keep a webhook that still fits: one the owner pasted, or ours for this same address.
