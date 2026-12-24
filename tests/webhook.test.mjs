@@ -228,3 +228,84 @@ test("HTTP Authorize.net webhooks return 200 ignored for shared-gateway events w
   assert.equal(wrongSite.status, 400);
   assert.deepEqual(await wrongSite.json(), { error: "site_mismatch" });
 });
+
+test("HTTP webhook routes reject oversized streaming and Content-Length payloads before invoking handlers", async () => {
+  let stripeCalls = 0;
+  let anetCalls = 0;
+  const handle = createHostedHandler({
+    authenticate: async () => { throw new Error("unused"); },
+    service: () => { throw new Error("unused"); },
+    webhook: async () => { stripeCalls++; },
+    authorizeNetWebhook: async () => { anetCalls++; },
+  });
+
+  const makeOversizedStream = (totalBytes, chunkSize = 64 * 1024) => {
+    let streamedBytes = 0;
+    const stream = new ReadableStream({
+      pull(controller) {
+        if (streamedBytes >= totalBytes) {
+          controller.close();
+          return;
+        }
+        const size = Math.min(chunkSize, totalBytes - streamedBytes);
+        streamedBytes += size;
+        controller.enqueue(new Uint8Array(size));
+      },
+    });
+    return { stream, getStreamedBytes: () => streamedBytes };
+  };
+
+  for (const [url, headers] of [
+    ["https://service.invalid/v1/webhooks/stripe", { "stripe-signature": "t=1,v1=0" }],
+    ["https://service.invalid/v1/webhooks/authorize-net/store-a", { "x-anet-signature": "sha512=ab", "x-anet-notification-id": "n-big" }],
+  ]) {
+    // 1. Oversized streaming body without Content-Length stops reading early.
+    const streamed = makeOversizedStream(2 * 1024 * 1024);
+    const streamedRes = await handle(new Request(url, {
+      method: "POST",
+      headers,
+      body: streamed.stream,
+      duplex: "half",
+    }));
+    assert.equal(streamedRes.status, 413);
+    assert.deepEqual(await streamedRes.json(), { error: "payload_too_large" });
+    assert.ok(streamed.getStreamedBytes() < 2 * 1024 * 1024, `expected early abort, read ${streamed.getStreamedBytes()} bytes`);
+
+    // 2. Explicit oversized Content-Length rejects immediately.
+    const declaredRes = await handle(new Request(url, {
+      method: "POST",
+      headers: { ...headers, "content-length": String(2 * 1024 * 1024) },
+      body: "{}",
+    }));
+    assert.equal(declaredRes.status, 413);
+    assert.deepEqual(await declaredRes.json(), { error: "payload_too_large" });
+
+    // 3. Spoofed small Content-Length with oversized stream is still enforced.
+    const spoofed = makeOversizedStream(512 * 1024);
+    const spoofedRes = await handle(new Request(url, {
+      method: "POST",
+      headers: { ...headers, "content-length": "16" },
+      body: spoofed.stream,
+      duplex: "half",
+    }));
+    assert.equal(spoofedRes.status, 413);
+    assert.deepEqual(await spoofedRes.json(), { error: "payload_too_large" });
+  }
+
+  assert.equal(stripeCalls, 0);
+  assert.equal(anetCalls, 0);
+
+  // Empty body (request.body === null) still reaches handler cleanly with empty Uint8Array.
+  let seenEmptyLength = -1;
+  const emptyHandle = createHostedHandler({
+    authenticate: async () => { throw new Error("unused"); },
+    service: () => { throw new Error("unused"); },
+    webhook: async (payload) => { seenEmptyLength = payload.byteLength; },
+  });
+  const emptyRes = await emptyHandle(new Request("https://service.invalid/v1/webhooks/stripe", {
+    method: "POST",
+    headers: { "stripe-signature": "t=1,v1=0" },
+  }));
+  assert.equal(emptyRes.status, 200);
+  assert.equal(seenEmptyLength, 0);
+});
