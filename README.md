@@ -11,17 +11,38 @@ The organization [vision](https://github.com/dinkuskit/.github/blob/main/VISION.
 and [scope and planning](https://github.com/dinkuskit/.github/blob/main/ROADMAP.md)
 set the direction of independently useful tools.
 
-**Merchant-owned keys are the default.** The plugin takes the store's own Stripe
-key or Authorize.net keys and talks straight to that provider. It needs no
-`*.dinkuskit.com` host to set up, pay, refund or reconcile: its allowed hosts are
-`api.stripe.com`, `api.authorize.net` and `apitest.authorize.net`. It does all its
-work inside the store, so there is no Payments server to deploy
-([deployment](docs/DEPLOY.md)). Hosted Connect was removed from the plugin after
-v0.6.1. The owner approved this by reopening `payments-standalone-direction-042`
-on December 22, 2026 ([charter](docs/CHARTER.md#product-boundary)).
+**Merchant-owned keys are the default.** The owner approved this by reopening
+`payments-standalone-direction-042` on December 22, 2026
+([charter](docs/CHARTER.md#product-boundary)). The same decision keeps Commerce
+optional: a small Sales list and Buy button when Commerce is absent, off whenever
+it is connected. That part is **not built**.
 
-The same decision keeps Commerce optional: a small Sales list and Buy button when
-Commerce is absent, off whenever it is connected. That part is **not built**.
+## Own keys or a connected account
+
+The plugin's version decides which of the two a store uses; there is no setting for
+it. Hosted Connect was removed from the plugin after v0.6.1.
+
+| | Own keys | Connected account (hosted Connect) |
+| --- | --- | --- |
+| Plugin version | After v0.6.1 | Up to v0.6.1 |
+| Provider | Stripe or Authorize.net, one at a time | Stripe |
+| Provider account | The owner's own | A new Stripe account, also the owner's, connected to DinkusKit's Stripe platform |
+| Setup | The owner pastes one Stripe key or three Authorize.net keys | The owner connects the store through DinkusKit.com, then finishes Stripe's hosted setup |
+| Who calls the provider | The plugin, inside the store | DinkusKit's hosted service |
+| Hosts the plugin may contact | `api.stripe.com`, `api.authorize.net`, `apitest.authorize.net` | `dinkuskit.com`, `payments.dinkuskit.com` |
+| Provider's webhook goes to | The store | The hosted service |
+| Mode | Test or live. No payment with a real account yet ([Status](#status)) | Test only |
+| DinkusKit Commerce | Needs a version newer than v0.9.0 | Up to v0.9.0, Commerce starts checkout through the hosted service |
+
+With own keys, no `*.dinkuskit.com` host is needed to set up, pay, refund or
+reconcile, and there is no Payments server to deploy. A saved key does nothing at
+checkout until the store's own code calls the plugin's private `settlement/*` routes.
+That code also has to run the schedule every minute. [Deployment](docs/DEPLOY.md)
+lists what a store needs.
+
+A store that used Connect saves its own keys after it updates; its old encrypted
+session stays in the database, unread. Read
+[what to do before the update](docs/website/reference/payments.md#if-you-used-dinkuskit-connect-before).
 
 The hosted service stays in this repository for stores on v0.6.1 or older. Its
 [business country](docs/business-country.md) choice and its Stripe setup apply to
@@ -29,6 +50,22 @@ those stores only. Research on attaching existing Stripe accounts through Connec
 is in [issue #89](https://github.com/dinkuskit/payments/issues/89) and
 [PR #90](https://github.com/dinkuskit/payments/pull/90); with own keys the
 question does not come up.
+
+## EmDash compatibility
+
+The plugin is built and tested on EmDash `1.8.0`; v0.6.1, the last version with
+Connect, was on `1.7.1`. [package.json](package.json) pins EmDash together with its
+Cloudflare adapter (`1.8.0`), plugin CLI (`0.13.9`) and plugin test kit (`0.2.16`),
+and [.nvmrc](.nvmrc) pins Node `24.22.0`.
+
+- `npm run test:plugin-runtime` runs the built plugin in EmDash's sandbox, including
+  the update of a v0.6.1 store that used Connect.
+- The same built plugin also passes those tests on EmDash `1.5.0`, `1.6.0` and
+  `1.7.1` (checked December 24, 2026). CI runs only the pinned version.
+- The plugin declares no minimum EmDash version, so EmDash will install it on older
+  ones too. None below `1.5.0` has been tested with own keys.
+- By default EmDash ends a plugin request at its 31st settings, storage or network
+  call, or after 30 seconds. The tests keep every `settlement/*` route within 30 calls.
 
 ## Status
 
@@ -79,9 +116,7 @@ the work that closes them. The project owner set this rule on 2026-10-08.
 
 **Store > Payment settings** opens on the two providers' keys. Once one is
 connected it shows the account, the mode, how payment updates arrive, and an alert
-when a checkout was paid twice or a refund didn't reach the shopper. A store that
-used Connect up to v0.6.1 saves its own keys there; its old encrypted session stays
-in the database, unread.
+when a checkout was paid twice or a refund didn't reach the shopper.
 
 See [exact route authentication](docs/route-auth.md).
 
@@ -100,9 +135,10 @@ field keeps the stored shape extensible after the demo.
 
 DinkusKit Commerce owns authoritative prices and totals, checkout orchestration,
 payment-attempt state, orders, receipts, and the provider contract. Payments
-will own server-side processor selection, Stripe transport, webhook
-verification, and normalized provider outcomes. Inventory, shipping,
-storefront UI, and secret storage remain outside this repository.
+owns server-side processor selection, Stripe and Authorize.net transport, webhook
+verification, refunds, and signed evidence of what the provider confirmed.
+Inventory, shipping, storefront UI, and secret storage remain outside this
+repository.
 
 See [the charter](docs/CHARTER.md) for the complete boundary and
 [hosted connections](docs/hosted-connections.md) for the hosted service.
