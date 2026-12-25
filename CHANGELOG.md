@@ -1,5 +1,35 @@
 # @dinkuskit/payments
 
+## 0.7.0
+
+### Minor Changes
+
+- [#170](https://github.com/dinkuskit/payments/pull/170) [`6049f4b`](https://github.com/dinkuskit/payments/commit/6049f4ba5aba4ff76d8c257fb7debebc0367a6dc) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Pay with the store's own Authorize.net keys. Payment settings now takes the API Login ID, Transaction Key and Signature Key, checks the account and its Transaction Details API (E00011 is explained), and sets up or repairs the webhook on a public HTTPS store. The same private `settlement/*` routes return the Accept Hosted form token for the store's pay page, find payments by their own reference, never count a held payment as paid, and void or refund depending on whether the payment has settled. A refund whose answer was lost is looked for and never sent twice. Direct Stripe works as before. Saved keys take no payments until the store's own code calls these routes, and this has not been run against a real Authorize.net account yet.
+
+- [#171](https://github.com/dinkuskit/payments/pull/171) [`129108c`](https://github.com/dinkuskit/payments/commit/129108c3a11de7db22a1ab82faa609c6e535f71e) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - **Hosted Connect is removed from the plugin.** Payments now takes only the store's own Stripe or Authorize.net keys and contacts only `api.stripe.com`, `api.authorize.net` and `apitest.authorize.net`: no DinkusKit.com host is left. A store that used Connect up to v0.6.1 updates without an error, keeps its old encrypted session untouched and unread, and has to save its own keys. Stay on v0.6.1 until the store runs Commerce newer than v0.9.0 and its own code supports direct payments. The public `store-proof` route is gone, so remove any access rule made for it, and uninstalling no longer cancels the store's key at DinkusKit.com: disconnect Payments there under Your stores.
+  
+  A new private `settlement/reconcile` route, called by the store every minute, finds what no webhook told of from the provider's own lists: payments, expired checkouts, refunds made or failed at the provider, voids, disputes and chargebacks. It finishes interrupted refunds, hands out signed events until Commerce confirms them, checks Authorize.net's webhook once a day and repairs it, and never makes more than 30 calls. Payment settings now warns when a checkout was paid twice or a refund didn't reach the shopper. An expired Stripe or Authorize.net checkout is no longer reported as over before that was saved, and a refund that waited for settlement is not sent if one was made by hand meanwhile. None of this has been run against a real provider account yet.
+
+- [#168](https://github.com/dinkuskit/payments/pull/168) [`a5fb96e`](https://github.com/dinkuskit/payments/commit/a5fb96e4dbda5be2ad19e27f52145f628d0acaa1) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Add the storage and signing that direct provider keys will use: saved payment attempts, refund and void intents, a settlement ledger with expiring claims, and signed payment evidence for Commerce. The plugin now declares four storage collections and an encrypted `host_proof_key` setting. Builds now fail when the plugin is over 120 KiB.
+
+- [#169](https://github.com/dinkuskit/payments/pull/169) [`eb51184`](https://github.com/dinkuskit/payments/commit/eb51184d432814a9eeb953909a95925cc1e6fa0e) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Pay with the store's own Stripe key. Payment settings now takes one secret or restricted key, reads its account, sets up Stripe's webhook on a public HTTPS store, and keeps both encrypted. Private `settlement/*` routes let the store's own code start checkouts, check payments, pass on Stripe webhooks and refund, each safe to repeat, and hand Commerce signed proof of what Stripe confirmed. A saved key takes no payments until the store's own code calls these routes, and this has not been run against a real Stripe account yet.
+
+- [#178](https://github.com/dinkuskit/payments/pull/178) [`63e638b`](https://github.com/dinkuskit/payments/commit/63e638b55227db033e59421493c496ea074a8349) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Update the Payments build and runtime tests to EmDash 1.8.0.
+
+### Patch Changes
+
+- [#167](https://github.com/dinkuskit/payments/pull/167) [`4b13a12`](https://github.com/dinkuskit/payments/commit/4b13a12244f8ee56f4276edf25508966d67a7aae) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Correct the Authorize.net live API host to `api.authorize.net`, select live endpoints only for the exact mode `live`, and refuse redirects on Authorize.net API calls. No shipped path selects live mode: the hosted service stays sandbox-only.
+
+- [#176](https://github.com/dinkuskit/payments/pull/176) [`f6aacb3`](https://github.com/dinkuskit/payments/commit/f6aacb34f7a94ce664d8a6ac8306029af18f2564) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Enforce a bounded 256 KiB streaming body read limit on the hosted Stripe and Authorize.net webhook routes before signature verification, returning HTTP 413 (`payload_too_large`) on oversized payloads.
+
+- [#173](https://github.com/dinkuskit/payments/pull/173) [`c5ae6ea`](https://github.com/dinkuskit/payments/commit/c5ae6ea90e0402a43236d8e421b003a58676346a) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Preserve cryptographic package-content verification on EmDash Registry release retries: when a version is already published and a rebuilt tarball differs only in archive timestamps, fetch the published PDS blob, verify its PDS record checksum and size, and compare every unpacked archive entry bit-for-bit alongside listing media checksums.
+
+- [#180](https://github.com/dinkuskit/payments/pull/180) [`8e2316c`](https://github.com/dinkuskit/payments/commit/8e2316cbf0bec754eb1045c6c1a6a2c922425bb9) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Payment settings now refuses a restricted Stripe key that can't read your payments, and names each permission it lacks. Before, such a key could take money that your store never recorded.
+  
+  The payment schedule no longer answers `ok` when Stripe or Authorize.net refuses to show a payment, refund or dispute: it answers `degraded` with the reason.
+  
+  An Authorize.net payment or refund that was approved and then failed to settle, or was returned, is now marked for review, and Payment settings shows an alert with the order. Before, it was skipped.
+
 ## 0.6.1
 
 ### Patch Changes

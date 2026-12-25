@@ -1,7 +1,0 @@
----
-"@dinkuskit/payments": minor
----
-
-**Hosted Connect is removed from the plugin.** Payments now takes only the store's own Stripe or Authorize.net keys and contacts only `api.stripe.com`, `api.authorize.net` and `apitest.authorize.net`: no DinkusKit.com host is left. A store that used Connect up to v0.6.1 updates without an error, keeps its old encrypted session untouched and unread, and has to save its own keys. Stay on v0.6.1 until the store runs Commerce newer than v0.9.0 and its own code supports direct payments. The public `store-proof` route is gone, so remove any access rule made for it, and uninstalling no longer cancels the store's key at DinkusKit.com: disconnect Payments there under Your stores.
-
-A new private `settlement/reconcile` route, called by the store every minute, finds what no webhook told of from the provider's own lists: payments, expired checkouts, refunds made or failed at the provider, voids, disputes and chargebacks. It finishes interrupted refunds, hands out signed events until Commerce confirms them, checks Authorize.net's webhook once a day and repairs it, and never makes more than 30 calls. Payment settings now warns when a checkout was paid twice or a refund didn't reach the shopper. An expired Stripe or Authorize.net checkout is no longer reported as over before that was saved, and a refund that waited for settlement is not sent if one was made by hand meanwhile. None of this has been run against a real provider account yet.
