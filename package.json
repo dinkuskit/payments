@@ -78,7 +78,7 @@
     "build": "wrangler deploy --dry-run --outdir .tmp/worker-dry-run && npm run plugin:build"
   },
   "peerDependencies": {
-    "emdash": "1.8.0"
+    "emdash": ">=1.5.0 <2"
   },
   "devDependencies": {
     "@astrojs/cloudflare": "14.3.4",

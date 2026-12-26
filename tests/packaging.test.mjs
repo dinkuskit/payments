@@ -36,7 +36,8 @@ test("package.json declares valid ESM/TS entrypoints, peerDependencies, engines,
   });
   assert.deepEqual(pkg.files, ["dist/sandbox", "emdash-plugin.jsonc", "README.md", "LICENSE"]);
   assert.deepEqual(pkg.engines, { node: ">=24.15.0 <25" });
-  assert.deepEqual(pkg.peerDependencies, { emdash: pkg.devDependencies.emdash });
+  assert.deepEqual(pkg.peerDependencies, { emdash: ">=1.5.0 <2" });
+  assert.equal(pkg.devDependencies.emdash, "1.8.0");
   assert.equal(pkg.dependencies, undefined);
   assert.ok(pkg.devDependencies.stripe, "stripe stays available in devDependencies for worker/tests");
   assert.ok(pkg.devDependencies.jose, "jose stays available in devDependencies for worker/tests");
@@ -91,7 +92,7 @@ test("npm pack ships only clean EmDash plugin artifacts plus emdash-plugin.jsonc
   assert.ok(sandboxPlugin?.routes?.["settlement/start"], "sandbox plugin exports settlement routes");
 });
 
-test("README has accurate host link, npm usage instructions, and no stale or internal workflow refs", async () => {
+test("README has accurate host link, npm usage instructions, and no stale refs", async () => {
   const readme = await readFile(join(repositoryRoot, "README.md"), "utf8");
   assert.match(readme, /https:\/\/github\.com\/dinkuskit\/host\b/);
   assert.match(readme, /npm install @dinkuskit\/payments/);
@@ -99,5 +100,5 @@ test("README has accurate host link, npm usage instructions, and no stale or int
   assert.doesNotMatch(readme, /template-store\/tree\/main\/packages\/host/);
   assert.doesNotMatch(readme, /no released store does\s+yet/i);
   assert.doesNotMatch(readme, /node bin\/dinkus-payments\.mjs/);
-  assert.doesNotMatch(readme, /grilltrack/i);
+  assert.doesNotMatch(readme, /payments-standalone-direction-042|payments-cli-scaffold-032/);
 });

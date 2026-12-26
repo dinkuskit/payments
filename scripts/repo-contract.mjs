@@ -167,8 +167,8 @@ export async function auditRepository(root = repositoryRoot) {
   if (manifest.engines?.node !== ">=24.15.0 <25") {
     findings.push("package engines.node must be >=24.15.0 <25");
   }
-  if (!manifest.peerDependencies?.emdash || manifest.peerDependencies.emdash !== manifest.devDependencies?.emdash) {
-    findings.push("package peerDependencies.emdash must match devDependencies.emdash");
+  if (manifest.peerDependencies?.emdash !== ">=1.5.0 <2") {
+    findings.push("package peerDependencies.emdash must be >=1.5.0 <2 to preserve documented EmDash compatibility");
   }
   if (manifest.dependencies && Object.keys(manifest.dependencies).length > 0) {
     findings.push("package must not declare unused runtime dependencies for the prebundled sandbox plugin");
