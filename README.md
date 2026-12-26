@@ -11,11 +11,9 @@ The organization [vision](https://github.com/dinkuskit/.github/blob/main/VISION.
 and [scope and planning](https://github.com/dinkuskit/.github/blob/main/ROADMAP.md)
 set the direction of independently useful tools.
 
-**Merchant-owned keys are the default.** The owner approved this by reopening
-`payments-standalone-direction-042` on December 22, 2026
-([charter](docs/CHARTER.md#product-boundary)). The same decision keeps Commerce
-optional: a small Sales list and Buy button when Commerce is absent, off whenever
-it is connected. That part is **not built**.
+**Merchant-owned keys are the default** ([charter](docs/CHARTER.md#product-boundary)).
+The same decision keeps Commerce optional: a small Sales list and Buy button
+when Commerce is absent, off whenever it is connected. That part is **not built**.
 
 ## Own keys or a connected account
 
@@ -79,11 +77,10 @@ hands Commerce signed evidence of what the provider confirmed
 This is built and tested against stand-ins for both providers, through EmDash's
 real sandbox and middleware on a local database. No payment has been made with it
 yet on a deployed Worker, on production D1 or with a real Stripe or Authorize.net
-account. On its `main` branch the
-[DinkusKit store template](https://github.com/dinkuskit/template-store/tree/main/packages/host)
-calls the routes for checkout, webhooks and the schedule; no released store does
-yet. The hosted service is limited to test mode. Deployment and live payment
-traffic remain separate human approval gates.
+account. [@dinkuskit/host](https://github.com/dinkuskit/host)
+calls the routes for checkout, webhooks and the schedule. The hosted service is
+limited to test mode. Deployment and live payment traffic remain separate human
+approval gates.
 
 The demo direction is deliberately narrow:
 
@@ -97,6 +94,30 @@ The demo direction is deliberately narrow:
 The plugin is adapter-ready rather than permanently Stripe-only. Future
 processors may be added as isolated modules behind the same Commerce-owned
 payment-provider contract. They do not require a second checkout model.
+
+## Install and usage
+
+Most EmDash stores install `dinkus-payments` directly from the EmDash Plugin
+Registry. For local development, testing, or programmatic plugin registration,
+install the npm package alongside `emdash`:
+
+```bash
+npm install @dinkuskit/payments
+```
+
+Pass the default-exported descriptor directly into EmDash's `plugins` or
+`sandboxed` array:
+
+```ts
+import payments from "@dinkuskit/payments";
+
+// Descriptor with entrypoint "@dinkuskit/payments/sandbox"
+export const plugins = [payments];
+```
+
+The prebundled sandboxed plugin module is also exported at
+`@dinkuskit/payments/sandbox` (typed as `SandboxedPlugin` from `emdash/plugin`),
+which EmDash resolves automatically from the descriptor's `entrypoint`.
 
 ## Install type
 
@@ -173,23 +194,12 @@ publish path (`vX.Y.Z` tag on the release branch, GitHub Release, and delegated
 `dinkus-payments` Registry publish). See [docs/RELEASING.md](docs/RELEASING.md) for the
 full release flow and required repository secrets/variables.
 
-## Command-line client
+## Command-line client (source repository, legacy v0.6.1 only)
 
-`dinkus-payments` is a dependency-free command-line client for the hosted
-Payments API, so it works only with stores on plugins up to v0.6.1. It reads a
-site's connection status, starts or resumes provider onboarding behind a dry run
-and typed confirmation, shows stored bindings, looks up checkout outcomes, and
-lists pending payment wakes. It does not
-acknowledge wakes or create checkout sessions. The interface is locked for the
-scaffold slice (GrillTrack `payments-cli-scaffold-032`); see
-[the CLI specification](docs/CLI-SPEC.md).
-
-```bash
-# DINKUS_PAYMENTS_TOKEN must already hold a site token from your secret
-# manager. It is never accepted as a flag or config value.
-node bin/dinkus-payments.mjs --endpoint https://payments.example.invalid \
-  --site site_demo status
-```
+This repository also contains a dependency-free command-line client for the
+legacy hosted Payments API, which works only with stores on plugins up to
+v0.6.1. It is not shipped in the `@dinkuskit/payments` npm package; see
+[the CLI specification](docs/CLI-SPEC.md) in the source repository for usage.
 
 ## Authorize.net sandbox proof
 

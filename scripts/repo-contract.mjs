@@ -140,8 +140,47 @@ export async function auditRepository(root = repositoryRoot) {
   if (manifest.repository?.url !== "git+https://github.com/dinkuskit/payments.git") {
     findings.push("package repository must be dinkuskit/payments");
   }
-  if (JSON.stringify(manifest.files) !== JSON.stringify(["dist"])) {
-    findings.push("package files must contain only dist");
+  const expectedFiles = ["dist/sandbox", "emdash-plugin.jsonc", "README.md", "LICENSE"];
+  if (JSON.stringify(manifest.files) !== JSON.stringify(expectedFiles)) {
+    findings.push(`package files must be ${JSON.stringify(expectedFiles)}`);
+  }
+  if (manifest.main !== "./dist/sandbox/index.mjs") {
+    findings.push("package main must be ./dist/sandbox/index.mjs");
+  }
+  if (manifest.types !== "./dist/sandbox/index.d.mts") {
+    findings.push("package types must be ./dist/sandbox/index.d.mts");
+  }
+  const expectedExports = {
+    ".": {
+      types: "./dist/sandbox/index.d.mts",
+      default: "./dist/sandbox/index.mjs",
+    },
+    "./sandbox": {
+      types: "./dist/sandbox/plugin.d.mts",
+      default: "./dist/sandbox/plugin.mjs",
+    },
+    "./package.json": "./package.json",
+  };
+  if (JSON.stringify(manifest.exports) !== JSON.stringify(expectedExports)) {
+    findings.push("package exports must expose '.', './sandbox' (with types and default), and './package.json'");
+  }
+  if (manifest.engines?.node !== ">=24.15.0 <25") {
+    findings.push("package engines.node must be >=24.15.0 <25");
+  }
+  if (!manifest.peerDependencies?.emdash || manifest.peerDependencies.emdash !== manifest.devDependencies?.emdash) {
+    findings.push("package peerDependencies.emdash must match devDependencies.emdash");
+  }
+  if (manifest.dependencies && Object.keys(manifest.dependencies).length > 0) {
+    findings.push("package must not declare unused runtime dependencies for the prebundled sandbox plugin");
+  }
+  if (manifest.homepage !== "https://github.com/dinkuskit/payments#readme") {
+    findings.push("package homepage must point to https://github.com/dinkuskit/payments#readme");
+  }
+  if (manifest.bugs?.url !== "https://github.com/dinkuskit/payments/issues") {
+    findings.push("package bugs.url must point to https://github.com/dinkuskit/payments/issues");
+  }
+  if (!Array.isArray(manifest.keywords) || manifest.keywords.length === 0) {
+    findings.push("package keywords must be a non-empty array");
   }
 
   const expectedDinkusKit = {
