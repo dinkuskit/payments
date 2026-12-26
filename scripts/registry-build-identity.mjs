@@ -3,10 +3,10 @@ import { readFile } from "node:fs/promises";
 
 const root = new URL("../", import.meta.url);
 const pkg = JSON.parse(await readFile(new URL("package.json", root), "utf8"));
-const manifest = JSON.parse(await readFile(new URL("dist/registry/manifest.json", root), "utf8"));
+const manifest = JSON.parse(await readFile(new URL("dist/sandbox/manifest.json", root), "utf8"));
 const files = {};
 for (const file of ["plugin.mjs", "manifest.json"]) {
-  const bytes = await readFile(new URL(`dist/registry/${file}`, root));
+  const bytes = await readFile(new URL(`dist/sandbox/${file}`, root));
   files[file] = { bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
 }
 const toolchain = {};

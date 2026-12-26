@@ -100,7 +100,7 @@ const ready = { "GET /v1/status": reply(200, { state: "ready", mode: "test", bin
 // Decision 4 in docs/CLI-SPEC.md: npm always packs a manifest's `bin` targets, so a `bin` entry would ship the CLI.
 test("the package manifest does not ship the CLI", () => {
 	assert.equal(Object.hasOwn(manifest, "bin"), false);
-	assert.deepEqual(manifest.files, ["dist"]);
+	assert.deepEqual(manifest.files, ["dist/sandbox", "emdash-plugin.jsonc", "README.md", "LICENSE"]);
 });
 
 test("help works at every depth, ignores other arguments, and never calls the service", async () => {

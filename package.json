@@ -3,10 +3,43 @@
   "version": "0.7.0",
   "description": "The open-source payment-provider plugin for EmDash commerce sites",
   "type": "module",
+  "engines": {
+    "node": ">=24.15.0 <25"
+  },
+  "main": "./dist/sandbox/index.mjs",
+  "types": "./dist/sandbox/index.d.mts",
+  "exports": {
+    ".": {
+      "types": "./dist/sandbox/index.d.mts",
+      "default": "./dist/sandbox/index.mjs"
+    },
+    "./sandbox": {
+      "types": "./dist/sandbox/plugin.d.mts",
+      "default": "./dist/sandbox/plugin.mjs"
+    },
+    "./package.json": "./package.json"
+  },
   "files": [
-    "dist"
+    "dist/sandbox",
+    "emdash-plugin.jsonc",
+    "README.md",
+    "LICENSE"
   ],
   "license": "MIT",
+  "homepage": "https://github.com/dinkuskit/payments#readme",
+  "bugs": {
+    "url": "https://github.com/dinkuskit/payments/issues"
+  },
+  "keywords": [
+    "emdash",
+    "emdash-plugin",
+    "dinkuskit",
+    "payments",
+    "stripe",
+    "authorize.net",
+    "checkout",
+    "ecommerce"
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/dinkuskit/payments.git"
@@ -31,8 +64,8 @@
     "changeset:check": "node .github/scripts/check-changeset.mjs",
     "release:version": "changeset version && node scripts/sync-lock-version.mjs",
     "plugin:validate": "emdash-plugin validate",
-    "plugin:build": "emdash-plugin build --out-dir dist/registry && node scripts/build-plugin.mjs",
-    "plugin:bundle": "emdash-plugin bundle --out-dir dist/registry",
+    "plugin:build": "emdash-plugin build --out-dir dist/sandbox && node scripts/build-plugin.mjs",
+    "plugin:bundle": "emdash-plugin bundle --out-dir .tmp/registry-bundle",
     "test:plugin-runtime": "vitest run --config vitest.plugin.config.ts",
     "verify:quick": "bin/verify-payments quick",
     "verify:full": "bin/verify-payments full",
@@ -42,11 +75,10 @@
     "test:runtime": "vitest run",
     "typecheck": "tsc --noEmit && tsc --noEmit --project tsconfig.plugin.json",
     "types": "wrangler types --include-runtime false",
-    "build": "wrangler deploy --dry-run --outdir dist && npm run plugin:build"
+    "build": "wrangler deploy --dry-run --outdir .tmp/worker-dry-run && npm run plugin:build"
   },
-  "dependencies": {
-    "jose": "6.2.12",
-    "stripe": "23.0.0"
+  "peerDependencies": {
+    "emdash": ">=1.5.0 <2"
   },
   "devDependencies": {
     "@astrojs/cloudflare": "14.3.4",
@@ -60,8 +92,10 @@
     "@emdash-cms/plugin-test": "0.2.16",
     "astro": "7.3.8",
     "emdash": "1.8.0",
+    "jose": "6.2.12",
     "jsonc-parser": "3.3.1",
     "pkg-pr-new": "0.0.91",
+    "stripe": "23.0.0",
     "tsx": "4.23.15",
     "typescript": "7.0.2",
     "vitest": "4.1.11",
