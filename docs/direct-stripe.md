@@ -7,13 +7,15 @@ itself and never calls DinkusKit.com
 [Direct Authorize.net](direct-authorize-net.md) uses the same routes with its own
 rules. A store has one provider at a time.
 
-**Status:** built and tested against a stand-in for Stripe. No payment has been
-made with it yet with a real Stripe account, on a deployed Worker or on production
-D1. Until a store's own server code calls the routes below, a saved key does
+**Status:** automated tests use a Stripe stand-in. A
+[deployed store](DEPLOY.md#check-a-test-order) also took a Stripe test payment
+and recorded a refund made at Stripe. This was not a live charge.
+
+Until a store's own server code calls the routes below, a saved key does
 nothing at checkout. That code also has to call
 [`settlement/reconcile`](#the-schedule-settlementreconcile) every minute: the
 plugin has no timer of its own. The
-[DinkusKit store template](https://github.com/dinkuskit/template-store/tree/main/packages/host)
+[DinkusKit store template](https://github.com/dinkuskit/template-store/blob/main/docs/implementation/host-checkout.md)
 has it for checkout, webhooks and the schedule.
 
 ## Saving a key

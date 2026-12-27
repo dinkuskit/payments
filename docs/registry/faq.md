@@ -11,9 +11,9 @@ provider has fully approved.
 
 ## Can I connect Authorize.net here?
 
-Yes. Paste your API Login ID, Transaction Key and Signature Key on the Payment
-settings page. This has not been run against a real Authorize.net account yet, so
-start with a sandbox account.
+Yes. Start with an Authorize.net sandbox account. On **Store > Payment settings**,
+choose **Test** and paste the sandbox API Login ID, Transaction Key and Signature
+Key. Use a test card and check the paid order in Commerce.
 
 ## What happened to Connect with DinkusKit?
 

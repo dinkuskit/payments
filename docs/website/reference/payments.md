@@ -23,7 +23,7 @@ The Registry plugin and the hosted Payments service have separate versions. Only
 
 ## Payment setup
 
-Open **Store > Payment settings** in the store admin. Paste either one Stripe key or your three Authorize.net keys; each is described below. This needs DinkusKit Commerce newer than `0.9.0` and a store whose own code supports direct payments, because a saved key does nothing at checkout without them. The current [DinkusKit store template](https://github.com/dinkuskit/template-store/blob/main/docs/self-hosting.md) has both.
+Open **Store > Payment settings** in the store admin. Paste either one Stripe key or your three Authorize.net keys; each is described below. This needs DinkusKit Commerce newer than `0.9.0` and a store whose own code supports direct payments, because a saved key does nothing at checkout without them. The current [DinkusKit store template](https://github.com/dinkuskit/template-store/blob/main/starter/docs/self-hosting.md) has both.
 
 The plugin's settings also list an encrypted **Store proof key** and **Payment provider keys**. Your store and the Payment settings page fill them in, so don't edit them there.
 
@@ -94,7 +94,7 @@ Each alert names the orders it is about.
 
 A shopper returning to the site is not payment confirmation, and neither is a webhook. Both only tell Payments to look. It reads the payment from Stripe or Authorize.net, records it, and signs what it found. Your store hands that signed record to Commerce, which checks it and marks the order paid. A record Commerce hasn't confirmed is handed over again until it does.
 
-For a test order, use the provider's test cards, then open the order in Commerce and check that it is paid.
+For a test order, first check that **Payment settings** says **test mode**. Use the provider's test card, then match the paid order in Commerce to the amount at the provider. To check that later updates reach the store, refund the test payment at Stripe or void it at Authorize.net before it settles. Before disconnecting, open the same order in Commerce and check its payment status, not its fulfillment status.
 
 For legacy stores still using the retained hosted Payments Worker (plugin versions through `0.6.1`, separate from direct EmDash plugin routes), both public hosted webhook routes (`POST /v1/webhooks/stripe` and `POST /v1/webhooks/authorize-net/{siteId}`) cap request bodies at 256 KiB (`262,144` bytes) before signature verification and reject larger payloads with HTTP `413` (`{ "error": "payload_too_large" }`).
 

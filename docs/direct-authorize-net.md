@@ -5,12 +5,15 @@ Authorize.net itself and never calls DinkusKit.com
 ([decision 042](CHARTER.md#product-boundary)). The routes and answers are the
 ones in [Direct Stripe](direct-stripe.md); this page says what differs.
 
-**Status:** built and tested against a stand-in for Authorize.net. No payment has
-been made with it yet with a real sandbox or live account, on a deployed Worker or
-on production D1. Until a store's own server code calls the routes, saved keys do
-nothing at checkout. That code also has to call
+**Status:** automated tests use an Authorize.net stand-in. A
+[deployed store](DEPLOY.md#check-a-test-order) also recorded a sandbox payment
+before the shopper returned, then a void made at Authorize.net. This was not a
+live charge.
+
+Until a store's own server code calls the routes, saved keys do nothing at
+checkout. That code also has to call
 [`settlement/reconcile`](direct-stripe.md#the-schedule-settlementreconcile) every
-minute. The [DinkusKit store template](https://github.com/dinkuskit/template-store/tree/main/packages/host)
+minute. The [DinkusKit store template](https://github.com/dinkuskit/template-store/blob/main/docs/implementation/host-checkout.md)
 has it, with the pay page.
 
 ## Saving the keys
