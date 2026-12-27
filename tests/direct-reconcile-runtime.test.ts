@@ -146,11 +146,13 @@ test("Stripe: the schedule alone finds a payment, refunds, one that failed later
   stripe.closeDispute(stripe.dispute(paymentId, "needs_response", 1300), "lost");
   assert.deepEqual((await settle(host, "2 Stripe", "another dispute, lost")).told, ["dispute_opened 1300", "dispute_lost 1300"]);
 
-  assert.doesNotMatch(await page(host), /A refund didn't reach the shopper/);
+  assert.doesNotMatch(await page(host), /A test refund|A refund didn't reach the shopper/);
   stripe.settleRefund(stripe.refunds.at(-1)!, "failed");
   await settle(host, "2 Stripe", "the Dashboard refund failed after it had succeeded");
   assert.deepEqual(await attempt(host), { ...await attempt(host), status: "review", reason: "refund_failed" });
-  assert.match(await page(host), /A refund didn't reach the shopper.*Order order:1001/);
+  const notice = await page(host);
+  assert.match(notice, /A test refund didn't go through.*Order order:1001: the test refund failed or was cancelled at Stripe/);
+  assert.doesNotMatch(notice, /Pay the shopper back/);
   trace("2 Stripe", "attempt is in review (refund_failed), and Payment settings tells the owner which order");
 }, 60_000);
 
@@ -186,7 +188,7 @@ test("Authorize.net: the schedule alone finds payments, refunds, voids and charg
   anet.settle();
   const byHand = anet.refundInInterface(held.transId, 700);
   assert.deepEqual((await settle(host, "3 Authorize.net", "refund made in the Merchant Interface, notice lost", 3)).told, ["partial_refund 700"]);
-  assert.doesNotMatch(await page(host), /A refund didn't reach the shopper/);
+  assert.doesNotMatch(await page(host), /A test refund|A refund didn't reach the shopper/);
 
   // Ours is refused with 54 first. Nothing was sent back, so it may be tried again an hour later.
   const refuse54 = () => Response.json({ transactionResponse: { responseCode: "3", transId: "0", errors: [{ errorCode: "54" }] }, messages: { resultCode: "Error" } });
@@ -202,7 +204,9 @@ test("Authorize.net: the schedule alone finds payments, refunds, voids and charg
   anet.voidInInterface(byHand.transId);
   await settle(host, "3 Authorize.net", "the refund made by hand was voided before it settled", 3);
   assert.deepEqual([(await attempt(host)).status, (await attempt(host)).reason], ["review", "refund_voided"]);
-  assert.match(await page(host), /A refund didn't reach the shopper.*Order order:1001/);
+  const notice = await page(host);
+  assert.match(notice, /A test refund didn't go through.*Order order:1001: the test refund failed or was cancelled at Authorize\.net/);
+  assert.doesNotMatch(notice, /Pay the shopper back/);
 
   // Only the daily look over old batches shows a chargeback.
   held.status = "chargeback";
@@ -220,7 +224,7 @@ test("Authorize.net: a checkout paid twice alerts the owner until the extra paym
   const extra = anet.pay();
   assert.deepEqual((await settle(host, "4 paid twice", "two payments on one checkout", 3)).told, ["capture 2500", "capture 2500"]);
   assert.deepEqual([(await attempt(host)).status, (await attempt(host)).reason], ["paid", "paid_twice"]);
-  assert.match(await page(host), /"variant":"alert","title":"A checkout was paid twice","description":"Order order:1001: the shopper paid more than once\./);
+  assert.match(await page(host), /A test checkout was paid twice.*Order order:1001: .*sandbox/);
   anet.voidInInterface(extra.transId);
   assert.deepEqual((await settle(host, "4 paid twice", "the extra one voided in the Merchant Interface", 3)).told, ["void 2500"]);
   assert.equal((await attempt(host)).reason, null);
@@ -235,15 +239,17 @@ test("Authorize.net: a payment that fails to settle after it was recorded alerts
   await host.call("settlement/start", anetInput());
   const payment = anet.pay();
   assert.deepEqual((await settle(host, "4 not settled", "a payment is recorded", 3)).told, ["capture 2500"]);
-  assert.doesNotMatch(await page(host), /never reached you/);
+  assert.doesNotMatch(await page(host), /never reached you|A test payment failed/);
   Object.assign(payment, { status: "settlementError" });
   assert.deepEqual((await settle(host, "4 not settled", "it fails to settle", 3)).told, []);
   assert.deepEqual([(await attempt(host)).status, (await attempt(host)).reason], ["review", "payment_settlementError"]);
-  assert.match(await page(host), /"variant":"alert","title":"A payment never reached you","description":"Order order:1001: /);
+  const notice = await page(host);
+  assert.match(notice, /A test payment failed or was returned.*Order order:1001: /);
+  assert.doesNotMatch(notice, /shopper has paid another way/);
   Object.assign(payment, { status: "settledSuccessfully", batchId: "late", settledAt: Date.now() });
   await settle(host, "4 not settled", "it settles in a later batch", 4);
   assert.deepEqual([(await attempt(host)).status, (await attempt(host)).reason], ["paid", null]);
-  assert.doesNotMatch(await page(host), /never reached you/);
+  assert.doesNotMatch(await page(host), /never reached you|A test payment failed/);
 }, 60_000);
 
 test("Authorize.net: once a day its webhook is checked, repaired, or said to be broken", async () => {
@@ -317,12 +323,13 @@ for (const provider of ["stripe", "authorize_net"] as const) {
   }, 120_000);
 }
 
-test("Payment settings shows new alerts however many old ones are stored, each with its own provider", async () => {
+test("Payment settings keeps recent alerts separate by provider and payment mode, regardless of the current account", async () => {
   const host = await store();
   await host.connect();
   await host.call("settlement/start", startInput());
   const [row] = (await host.rows()).attempts;
-  const add = (id: string, changes: object) => host.fixtures.plugin.storage("attempts", id, { ...row.data as object, id, invoiceRef: id, orderId: `order:${id}`, status: "review", dueAt: null, ...changes });
+  // These are saved attempts, not a switch to live keys. The connected account is Stripe in test mode.
+  const add = (id: string, changes: object) => host.fixtures.plugin.storage("attempts", id, { ...row.data as object, id, invoiceRef: id, orderId: `order:${id}`, mode: "live", status: "review", dueAt: null, ...changes });
   for (let number = 0; number < 105; number += 1) await add(`old-${number}`, { reason: "refund_failed", updatedAt: ago(100 * DAY) });
   assert.doesNotMatch(await page(host), /"variant":"alert"/);
   await add("new-stripe", { reason: "refund_failed", updatedAt: ago(DAY) });
@@ -331,11 +338,23 @@ test("Payment settings shows new alerts however many old ones are stored, each w
   await add("old-unsettled", { reason: "payment_declined", provider: "authorize_net", updatedAt: ago(100 * DAY) });
   await add("new-unsettled", { reason: "payment_returnedItem", provider: "authorize_net", updatedAt: ago(DAY) });
   await add("new-dispute", { reason: "payment_chargeback", provider: "authorize_net", updatedAt: ago(DAY) });
-  const shown = await page(host);
-  assert.match(shown, /Order order:new-unsettled: the card was approved, then the payment failed to settle or was returned/);
+  for (let i = 0; i < 6; i += 1) await add(`sandbox-${i}`, { mode: "test", reason: "refund_voided", provider: "authorize_net", updatedAt: ago(1000) });
+  const { blocks } = await host.admin.loadPage("/status");
+  const shown = JSON.stringify(blocks);
+  assert.match(shown, /Live order order:new-unsettled: the card was approved, then the payment failed to settle or was returned/);
   assert.doesNotMatch(shown, /order:new-dispute/);
-  assert.match(shown, /Order order:new-twice: the shopper paid more than once/);
-  assert.match(shown, /Order order:new-stripe: the refund was made, then failed or was cancelled at Stripe/);
-  assert.match(shown, /Order order:new-anet: the refund was made, then failed or was cancelled at Authorize\.net/);
+  assert.match(shown, /Live order order:new-twice: the shopper paid more than once/);
+  assert.match(shown, /Live order order:new-stripe: the refund was made, then failed or was cancelled at Stripe/);
+  assert.match(shown, /Live order order:new-anet: the refund was made, then failed or was cancelled at Authorize\.net/);
   assert.doesNotMatch(shown, /order:old-/);
+  const banners = blocks.filter(block => block.type === "banner");
+  const warnings = banners.filter(block => block.variant === "alert");
+  assert.equal(warnings.length, 4);
+  assert.doesNotMatch(JSON.stringify(warnings), /order:sandbox-/);
+  const sandbox = banners.filter(block => block.description?.includes("order:sandbox-"));
+  assert.equal(sandbox.length, 1);
+  assert.ok(banners.indexOf(sandbox[0]) > banners.indexOf(warnings.at(-1)!));
+  assert.equal(sandbox[0].variant, "default");
+  assert.match(sandbox[0].description!, /and more: .*Authorize\.net.*No real money moved/);
+  assert.doesNotMatch(sandbox[0].description!, /order:new-|Pay the shopper back/);
 }, 60_000);

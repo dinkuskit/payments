@@ -82,6 +82,10 @@ Developers: the [Direct Authorize.net contract](https://github.com/dinkuskit/pay
 
 ## Alerts on Payment settings
 
+Check the mode on the notice, even if you've switched accounts or disconnected. Payments lists live orders first and shows test orders separately. No real money moved on a test order. Don't send money to a shopper for a failed test refund.
+
+For live orders:
+
 | The page says | What to do |
 | --- | --- |
 | **A checkout was paid twice** | A shopper paid one Authorize.net checkout more than once, for example in two browser tabs. Payments records every payment and counts the first, so Commerce makes one order. Refund or void the extra one in the Merchant Interface; Payments never does that by itself. The alert goes away once Payments sees it. Stripe checkouts can't be paid twice |
