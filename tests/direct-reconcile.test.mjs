@@ -557,6 +557,25 @@ test("stripe: attempts that other calls keep hold of never stop the list of even
   assert.ok(f.saved("attempts").every(({ status }) => status === "paid"));
 });
 
+test("authorize.net: after a failed payment lookup, check for a refund by hand before retrying", async () => {
+  const command = { commandId: "refund-1", attemptId: id, amountMinor: 700 };
+  for (const manual of [false, true]) {
+    const f = await paid("authorize_net");
+    f.fake.settle();
+    f.fake.before = ({ name }) => { if (name === "getTransactionDetailsRequest") throw new Error("offline"); };
+    assert.equal((await f.service().reverse(command)).outcome, "pending");
+    assert.equal(f.fake.sent("refundTransaction"), 0);
+    f.fake.before = undefined;
+    if (manual) f.fake.refundInInterface(f.paymentId, 700);
+
+    within(await f.minutes(6));
+    assert.equal(f.fake.sent("refundTransaction"), manual ? 0 : 1);
+    const again = await f.service().reverse(command);
+    assert.deepEqual([again.outcome, again.reason], manual ? ["review", "refunded_by_hand"] : ["done", null]);
+    assert.deepEqual(f.fake.transactions.filter(tx => tx.refTransId === f.paymentId).map(tx => tx.amount), [700]);
+  }
+});
+
 test("authorize.net: a refund by hand that nobody has recorded yet still stops ours", async () => {
   const f = await paid("authorize_net");
   const command = { commandId: "refund-1", attemptId: id, amountMinor: 700 };

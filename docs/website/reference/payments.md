@@ -69,7 +69,7 @@ Developers: the [Direct Stripe contract](https://github.com/dinkuskit/payments/b
 
 Payments sets up the webhook for you on a public HTTPS store. Authorize.net turns a webhook off by itself after 10 failed deliveries. Payments looks once a day and turns it back on; **Check Authorize.net** does it right away. Shoppers pay on Authorize.net's own page. It shows its own receipt, then a link back to your store.
 
-A payment Authorize.net holds for review isn't paid until you approve it there. When an order is refunded in full before the payment settles, usually within a day, Payments cancels the payment instead. A partial refund waits until it settles. Payments never repeats a refund it isn't sure about: it marks it for review, and you check the Merchant Interface. If you refund an order there yourself while Payments still waits for it to settle, Payments stops its own refund for review instead of paying twice.
+A payment Authorize.net holds for review isn't paid until you approve it there. When an order is refunded in full before the payment settles, usually within a day, Payments cancels the payment instead. A partial refund waits until it settles. Payments never repeats a refund it isn't sure about: it marks it for review, and you check the Merchant Interface. If you refund an order there yourself while Payments waits for settlement or retries a payment lookup, Payments stops its own refund for review when it finds yours.
 
 | The page says | What to do |
 | --- | --- |

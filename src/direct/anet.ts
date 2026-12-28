@@ -919,7 +919,9 @@ export function createAnetService(options: CoreOptions & {
       // Approved since it was last read as held: Commerce has to hear of the payment before it hears it was given back.
       const known = await core.savedRows(attempt);
       if (!core.captureOf(known, tx.id)) await record(attempt, [fact("capture", tx.id, amountMinor)], known);
-      if (held.status === "waiting_settlement" && status === "settledSuccessfully") {
+      // Each claim increments attempts. A failed payment lookup leaves the command at intent, but the owner
+      // could have refunded by hand during that wait just as while waiting for settlement.
+      if (held.attempts > 1 && status === "settledSuccessfully") {
         const byHand = await refundedByHand(held, tx, known);
         if (byHand !== "no") return byHand === "yes" ? review(held, attempt, "refunded_by_hand") : wait(held, attempt, "refunds_unread");
       }
