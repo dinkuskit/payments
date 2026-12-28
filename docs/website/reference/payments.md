@@ -55,7 +55,7 @@ The key and signing secret are encrypted, and the page never shows them again. P
 | **This key can't read its own Stripe account** | Use your secret key, or give the restricted key that permission. Nothing was saved |
 | **This key can't read your payments** | In your Stripe Dashboard, give the restricted key the read permissions the page names, then try again, or use your secret key. Nothing was saved |
 | **Stripe stopped sending payment updates** | The webhook was turned off, changed or deleted in Stripe, and Payments couldn't make a new one. Press **Check Stripe** to try again. If that doesn't help, give the key write access to Webhook Endpoints |
-| **Some payments aren't finished** | Wait, or press **Disconnect anyway**. Saving the same account's key later picks them up again |
+| **Some payments aren't finished** | Wait for open payments to finish. If you already switched accounts, see [Troubleshooting](#troubleshooting) |
 
 Developers: the [Direct Stripe contract](https://github.com/dinkuskit/payments/blob/v{{version}}/docs/direct-stripe.md) describes the private routes a store calls.
 
@@ -103,6 +103,8 @@ For a test order, first check that **Payment settings** says **test mode**. Use 
 For legacy stores still using the retained hosted Payments Worker (plugin versions through `0.6.1`, separate from direct EmDash plugin routes), both public hosted webhook routes (`POST /v1/webhooks/stripe` and `POST /v1/webhooks/authorize-net/{siteId}`) cap request bodies at 256 KiB (`262,144` bytes) before signature verification and reject larger payloads with HTTP `413` (`{ "error": "payload_too_large" }`).
 
 ## Troubleshooting
+
+**Some payments aren't finished** covers the whole store, including earlier accounts. Disconnecting Stripe or Authorize.net doesn't close a payment page a shopper already opened. If you pressed **Disconnect anyway** and a shopper says they paid, check the original account before asking them to pay again. To let Payments check it, wait for open payments on the current account to finish, then reconnect the original account in the same mode (test or live).
 
 If an order stays unpaid although the shopper paid, check that your site's scheduler really runs every minute. A schedule in source is not proof that a deployed host has its Cron Trigger configured. Look at the existing order before placing another.
 

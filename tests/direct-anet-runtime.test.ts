@@ -401,6 +401,30 @@ test("a closed Transaction Details API, wrong keys and wrong accounts are explai
   trace("8 keys", "another account, mode or provider needs Disconnect first");
 });
 
+test("disconnect guidance covers a payment page still open from an earlier account", async () => {
+  const host = await store();
+  await host.actions.plugin.updateSettings({ host_proof_key: JSON.stringify(await proofRing()) });
+  const connected = await save(host);
+  await host.call("settlement/start", anetInput());
+  assert.match(texts(await press(host, "disconnect_authorize_net")), /Some payments aren't finished/);
+  await press(host, "disconnect_authorize_net_anyway");
+  host.anet.pay();
+
+  // Stripe has no checkouts, but the store-wide warning still covers the Authorize.net payment.
+  await host.admin.submit("/status", "save_stripe_key", { stripeKey: TEST_KEY });
+  const switched = await host.trusted("settlement/verify", { attemptId });
+  assert.equal((switched as { code: string }).code, "ACCOUNT_MISMATCH");
+  const warning = assertNoSecrets(await press(host, "disconnect_stripe"));
+  assert.match(warning, /Some payments aren't finished/);
+  assert.match(warning, /original account in the same mode/);
+  assert.doesNotMatch(warning, /save this account's key again/);
+  assert.match(texts(connected), /may still pay/);
+  await press(host, "disconnect_stripe_anyway");
+  await save(host);
+  assert.equal((await verify(host)).outcome, "paid");
+  assert.equal((await host.rows()).ledger.length, 1);
+});
+
 test("live needs the exact word, and an account in Test Mode opens no checkout", async () => {
   const host = await store();
   const { anet } = host;

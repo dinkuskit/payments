@@ -190,7 +190,7 @@ async function render(ctx: Context, saved: Present, notices: Block[], unfinished
     action_id: unfinished ? anyway : now,
     confirm: {
       title: `Disconnect ${name}?`, confirm: "Disconnect", deny: "Keep it", style: "danger",
-      text: `Payments removes the saved key. Shoppers can't pay until you save one again, and refunds and disputes on earlier payments won't be recorded until then. Your ${name} account isn't changed.`,
+      text: `Payments removes the saved key, not your ${name} account. New checkouts pause, but shoppers may still pay on pages they already opened. Reconnect this account in the same mode to check for refunds and disputes.`,
     },
   };
   if (saved.state !== "saved") {
@@ -455,7 +455,7 @@ export async function directScreen(ctx: Context, input: Record<string, unknown>)
   } else if (saved.state !== "none" && typeof action === "string" && DISCONNECT[providerOf(saved)].includes(action)) {
     unfinished = action === DISCONNECT[providerOf(saved)][0] && await unfinishedWork(ctx);
     notice = unfinished
-      ? { variant: "alert", title: "Some payments aren't finished", description: "A checkout, refund or payment record is still open. If you disconnect now, Payments can't finish it until you save this account's key again. Wait for it, or select Disconnect anyway." }
+      ? { variant: "alert", title: "Some payments aren't finished", description: "A checkout, refund or payment record is still open. Wait, or select Disconnect anyway. If you switched accounts, reconnect the original account in the same mode to check its payments." }
       : await disconnect(ctx, saved);
   }
 
