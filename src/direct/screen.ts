@@ -103,8 +103,8 @@ const setup = (banners: Block[]): Screen => ({ blocks: [
 
 /** Money problems only the owner can settle. Money that never arrived is shown this long, because nothing can tell that it was dealt with. */
 const ALERT_MS = 90 * 24 * 60 * 60 * 1000;
-const orders = (rows: DirectAttemptRecord[]) =>
-  `${rows.length > 1 ? "Orders" : "Order"} ${rows.slice(0, 5).map(row => row.orderId).join(", ")}${rows.length > 5 ? " and more" : ""}`;
+const orders = (rows: DirectAttemptRecord[], label: string) =>
+  `${label}${rows.length > 1 ? "s" : ""} ${rows.slice(0, 5).map(row => row.orderId).join(", ")}${rows.length > 5 ? " and more" : ""}`;
 async function alerts(ctx: Context): Promise<Block[]> {
   const { attempts } = directStorage(ctx.storage);
   const rows = async (options: Pick<Parameters<typeof attempts.query>[0], "where" | "orderBy">) =>
@@ -114,17 +114,41 @@ async function alerts(ctx: Context): Promise<Block[]> {
   const since = new Date(Date.now() - ALERT_MS).toISOString();
   const back = await rows({ where: { reason: { in: ["refund_failed", "refund_voided"] }, updatedAt: { gte: since } }, orderBy: { updatedAt: "desc" } });
   const unsettled = await rows({ where: { reason: { in: UNSETTLED.map(status => `payment_${status}`) }, updatedAt: { gte: since } }, orderBy: { updatedAt: "desc" } });
-  return [
-    ...(twice.length ? [{ type: "banner", variant: "alert", title: "A checkout was paid twice",
-      description: `${orders(twice)}: the shopper paid more than once. Refund the extra payment in the Authorize.net Merchant Interface. Payments never does that by itself. This notice goes away once Payments sees the refund.` }] : []),
-    ...(unsettled.length ? [{ type: "banner", variant: "alert", title: "A payment never reached you",
-      description: `${orders(unsettled)}: the card was approved, then the payment failed to settle or was returned at Authorize.net, so you don't have the money. Commerce still shows it as paid. Don't ship before the shopper has paid another way. This notice goes away if the payment settles after all, or after 90 days.` }] : []),
-    ...(["stripe", "authorize_net"] as const).flatMap(provider => {
-      const theirs = back.filter(row => row.provider === provider);
-      return theirs.length ? [{ type: "banner", variant: "alert", title: "A refund didn't reach the shopper",
-        description: `${orders(theirs)}: the refund was made, then failed or was cancelled at ${NAMES[provider]}, so the money is still yours. Commerce still shows it as refunded. Pay the shopper back another way. This notice stays for 90 days.` }] : [];
-    }),
-  ];
+
+  // The store may have switched accounts since checkout. Group by the attempt's mode before shortening the order list.
+  type Message = Pick<Notice, "title" | "description">;
+  const warnings: Block[] = [], tests: Block[] = [];
+  function add(group: DirectAttemptRecord[], live: Message, test: Message) {
+    const liveRows = group.filter(row => row.mode === "live"), testRows = group.filter(row => row.mode === "test");
+    if (liveRows.length) warnings.push({ type: "banner", variant: "alert", title: live.title,
+      description: `${orders(liveRows, "Live order")}: ${live.description}` });
+    if (testRows.length) tests.push({ type: "banner", variant: "default", title: test.title,
+      description: `${orders(testRows, "Order")}: ${test.description} No real money moved.` });
+  }
+  add(twice, {
+    title: "A checkout was paid twice",
+    description: "the shopper paid more than once. Refund the extra payment in the Authorize.net Merchant Interface. Payments never does that by itself. This notice goes away once Payments sees the refund.",
+  }, {
+    title: "A test checkout was paid twice",
+    description: "void or refund the extra test payment in the Authorize.net sandbox to clear this notice.",
+  });
+  add(unsettled, {
+    title: "A payment never reached you",
+    description: "the card was approved, then the payment failed to settle or was returned at Authorize.net, so you don't have the money. Commerce still shows it as paid. Don't ship before the shopper has paid another way. This notice goes away if the payment settles after all, or after 90 days.",
+  }, {
+    title: "A test payment failed or was returned",
+    description: "Authorize.net approved the test card, but the payment failed to settle or was returned. Commerce still shows it as paid.",
+  });
+  for (const provider of ["stripe", "authorize_net"] as const) {
+    add(back.filter(row => row.provider === provider), {
+      title: "A refund didn't reach the shopper",
+      description: `the refund was made, then failed or was cancelled at ${NAMES[provider]}, so the money is still yours. Commerce still shows it as refunded. Pay the shopper back another way. This notice stays for 90 days.`,
+    }, {
+      title: "A test refund didn't go through",
+      description: `the test refund failed or was cancelled at ${NAMES[provider]}. Commerce still shows the refund.`,
+    });
+  }
+  return [...warnings, ...tests];
 }
 
 const POLLED = "Payment updates: checked every minute, if your store is set up for it.";
