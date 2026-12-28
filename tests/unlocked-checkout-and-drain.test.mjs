@@ -355,7 +355,7 @@ test("D18: switching provider retains outgoing key with open work, auto-retires 
   assert.ok(stripeEvent("checkout.session.expired", { id: "cs_x" }));
 });
 
-// ---- Regression proofs for ClawSweeper findings (reconcile w/ active=null, overflow refusal, truncated scan, cancelled lost-create) ----
+// ---- Regression proofs for review findings (reconcile w/ active=null, overflow refusal, truncated scan, cancelled lost-create) ----
 
 test("D18 regression: reconcile drains retained accounts even when active is null", async () => {
   const stripe = fakeStripe(() => NOW);
