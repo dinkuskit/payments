@@ -229,7 +229,8 @@ export function createDirectCore(
       events: [],
       ...changes,
       // A page whose address was lost never reached a shopper. Expired, it is as if it was never made.
-      outcome: outcome === "expired-unpaid" && !row.sessionUrl ? "not-created" : outcome,
+      // AcceptUI.js attempts have no hosted `sessionUrl` by design and still report `expired-unpaid`.
+      outcome: outcome === "expired-unpaid" && !row.sessionUrl && row.flow !== "accept_ui" ? "not-created" : outcome,
     };
   }
 

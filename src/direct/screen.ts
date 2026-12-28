@@ -1,12 +1,13 @@
 import type { PluginContext } from "emdash/plugin";
 import { AuthorizeNetError, authorizeNetMode } from "../authorize-net/checkout.js";
 import { checkAuthorizeNetAccount } from "../authorize-net/config.js";
-import { anetCode, ANET_WEBHOOK_PATH, createAnetClient, ensureAnetWebhook, UNSETTLED } from "./anet.js";
+import { anetCode, ANET_WEBHOOK_PATH, createAnetClient, ensureAnetWebhook, extractPublicClientKey, UNSETTLED } from "./anet.js";
 import { HOST_PROOF_KEY_SETTING, parseHostProofKeyRing } from "./evidence.js";
 import {
-  anetBinding, keyBinding, PROVIDER_KEYS_SETTING, readProviderKeys, type AnetKeys, type SavedKeys, type StripeKeys,
+  anetBinding, dedupeDraining, keyBinding, keyIdentity, PROVIDER_KEYS_SETTING, readProviderKeys, sameAccountIdentity, serializeProviderKeys, wouldOverflowDraining,
+  type AnetKeys, type DirectKey, type SavedKeys, type StripeKeys,
 } from "./keys.js";
-import { directStorage } from "./ledger.js";
+import { directStorage, unfinishedWorkFor } from "./ledger.js";
 import {
   createStripeClient, ensureStripeWebhook, isWebhookSecret, publicWebhookUrl, StripeError, stripeKeyMode,
   STRIPE_WEBHOOK_PATH, type SavedWebhook, type StripeAccount,
@@ -36,8 +37,44 @@ const DISCONNECT: Record<DirectProvider, readonly [string, string]> = {
   stripe: [ACTIONS.disconnect, ACTIONS.disconnectAnyway],
   authorize_net: [ACTIONS.disconnectAnet, ACTIONS.disconnectAnetAnyway],
 };
+const REMOVE_DRAINING_PREFIX = "remove_draining:";
 type Present = Exclude<SavedKeys, { state: "none" }>;
-const providerOf = (saved: Present): DirectProvider => (saved.state === "saved" ? saved.keys.provider : saved.provider);
+const providerOf = (saved: Exclude<SavedKeys, { state: "none" | "draining" }>): DirectProvider =>
+  (saved.state === "saved" ? saved.keys.provider : saved.provider);
+const drainingOf = (saved: SavedKeys): DirectKey[] =>
+  saved.state === "saved" || saved.state === "draining" ? saved.draining : [];
+
+/** Zero-secret draining account status banners + explicit Remove draining key danger override (D18). */
+function drainingBlocks(draining: DirectKey[]): Block[] {
+  const blocks: Block[] = [];
+  for (const key of draining) {
+    const id = keyIdentity(key);
+    const label = `${id.provider} (${id.merchantAccountId}, ${id.mode})`;
+    blocks.push({
+      type: "banner",
+      variant: "alert",
+      title: `Draining outgoing key: ${label}`,
+      description: "Retained so open checkouts, refunds, voids, and webhooks for this account finish safely. New checkouts use the active account only. It is removed automatically once open work reaches zero.",
+    });
+    blocks.push({
+      type: "actions",
+      elements: [{
+        type: "button",
+        label: "Remove draining key",
+        style: "danger",
+        action_id: `${REMOVE_DRAINING_PREFIX}${key.binding.slice(0, 16)}`,
+        confirm: {
+          title: `Remove draining key for ${label}?`,
+          confirm: "Remove draining key",
+          deny: "Keep draining",
+          style: "danger",
+          text: `Removing ${label} stops webhooks, cancels, refunds, and reconciliation for any remaining open work on this account.`,
+        },
+      }],
+    });
+  }
+  return blocks;
+}
 
 const problem = (title: string, description: string): Notice => ({ title, description, variant: "error" });
 const NOT_SAVED = "Nothing was saved.";
@@ -182,6 +219,9 @@ async function hasProofKey(ctx: Context): Promise<boolean> {
 }
 
 async function render(ctx: Context, saved: Present, notices: Block[], unfinished = false): Promise<Screen> {
+  if (saved.state === "draining") {
+    return setup([...notices, ...drainingBlocks(saved.draining)]);
+  }
   const provider = providerOf(saved);
   const name = NAMES[provider];
   const [now, anyway] = DISCONNECT[provider];
@@ -224,6 +264,7 @@ async function render(ctx: Context, saved: Present, notices: Block[], unfinished
     ] },
     ...(!isAnet && !ready && !live ? [{ type: "section", text: "Test payments work now. Before you go live, finish setting up this account in your Stripe Dashboard." }] : []),
     { type: "section", text: isAnet ? anetUpdatesText(keys.webhook, ctx.site.url) : updatesText(keys.webhook, ctx.site.url) },
+    ...drainingBlocks(saved.draining),
     isAnet ? anetForm("Save changes", keys) : keyForm("Save changes", true),
     { type: "actions", elements: [
       { type: "button", label: `Check ${name}`, action_id: isAnet ? ACTIONS.checkAnet : ACTIONS.check },
@@ -235,16 +276,45 @@ async function render(ctx: Context, saved: Present, notices: Block[], unfinished
   ] };
 }
 
-const SWITCH = (name: string) => `The saved key still works. To change accounts, or to go from test to live, let open checkouts finish, select Disconnect ${name}, then save the new key.`;
 const CHANGED = problem("Someone else changed this page", `Look at the current settings, then try again. ${NOT_SAVED}`);
-const otherProvider = (saved: SavedKeys, wanted: DirectProvider): Notice | null => {
-  const provider = saved.state === "none" ? wanted : providerOf(saved);
-  return provider === wanted ? null : problem(`Disconnect ${NAMES[provider]} first`, `A store takes payments through one provider at a time. ${NOT_SAVED}`);
-};
-const saveKeys = (ctx: Context, revision: string | null, keys: StripeKeys | AnetKeys) =>
-  ctx.settings.compareAndSet(PROVIDER_KEYS_SETTING, revision, JSON.stringify(keys));
+const saveEnvelope = (ctx: Context, revision: string | null, active: DirectKey | null, draining: DirectKey[]) =>
+  ctx.settings.compareAndSet(PROVIDER_KEYS_SETTING, revision, serializeProviderKeys(active, draining));
 
-/** Read the key's account, set up its webhook, then save both in one write. */
+const DRAINING_FULL = problem(
+  "Too many draining accounts",
+  `Four outgoing accounts are already draining unfinished work. Wait for one to finish or select Remove draining key first. ${NOT_SAVED}`,
+);
+
+async function nextDrainingForSwitch(ctx: Context, saved: SavedKeys, nextActive: DirectKey): Promise<{ ok: true; draining: DirectKey[] } | { ok: false; notice: Notice }> {
+  const existing = drainingOf(saved).filter(item =>
+    item.binding !== nextActive.binding && !sameAccountIdentity(keyIdentity(item), keyIdentity(nextActive)));
+  if (saved.state !== "saved") return { ok: true, draining: existing };
+  const cur = saved.active;
+  if (sameAccountIdentity(keyIdentity(cur), keyIdentity(nextActive))) return { ok: true, draining: existing };
+  // D18: retain outgoing key when open attempts, operations, or ledger rows remain for its account.
+  if (await unfinishedWorkFor(directStorage(ctx.storage), keyIdentity(cur))) {
+    if (wouldOverflowDraining(existing, cur, nextActive)) return { ok: false, notice: DRAINING_FULL };
+    return { ok: true, draining: dedupeDraining([cur, ...existing], nextActive) };
+  }
+  return { ok: true, draining: existing };
+}
+
+async function deleteWebhookIfOurs(ctx: Context, key: DirectKey): Promise<boolean> {
+  const ours = (path: string) => key.webhook?.url && key.webhook.url === publicWebhookUrl(ctx.site.url, path);
+  const fetch = (url: string, init?: RequestInit) => ctx.http!.fetch(url, init);
+  try {
+    if (key.provider === "stripe" && key.webhook?.endpointId && ours(STRIPE_WEBHOOK_PATH)) {
+      await createStripeClient(fetch, key.key).deleteWebhook(key.webhook.endpointId);
+    } else if (key.provider === "authorize_net" && key.webhook && ours(ANET_WEBHOOK_PATH)) {
+      await createAnetClient(fetch, key).webhooks("DELETE", key.webhook.webhookId);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Read the key's account, set up its webhook, then save both in one write (draining outgoing account if open work exists). */
 async function connect(ctx: Context, saved: SavedKeys, key: string, pastedSecret: string): Promise<Notice> {
   const mode = stripeKeyMode(key);
   if (!mode) {
@@ -253,12 +323,7 @@ async function connect(ctx: Context, saved: SavedKeys, key: string, pastedSecret
   if (pastedSecret && !isWebhookSecret(pastedSecret)) {
     return problem("That isn't a webhook signing secret", `Copy it from the webhook in your Stripe Dashboard, or from stripe listen. ${NOT_SAVED}`);
   }
-  const other = otherProvider(saved, "stripe");
-  if (other) return other;
   const current = saved.state === "saved" && saved.keys.provider === "stripe" ? saved.keys : null;
-  const otherAccount = problem("This key is for a different Stripe account or mode",
-    SWITCH("Stripe"));
-  if (current && current.mode !== mode) return otherAccount;
 
   const stripe = createStripeClient((url, init) => ctx.http!.fetch(url, init), key);
   let account: StripeAccount;
@@ -268,7 +333,6 @@ async function connect(ctx: Context, saved: SavedKeys, key: string, pastedSecret
     if (error instanceof StripeError) return describeAccountFailure(error);
     throw error;
   }
-  if (current && current.accountId !== account.id) return otherAccount;
   let missing: string[];
   try {
     missing = await stripe.missingReads();
@@ -281,26 +345,28 @@ async function connect(ctx: Context, saved: SavedKeys, key: string, pastedSecret
       `A shopper could pay and your store would never know. In your Stripe Dashboard, give the restricted key read access to: ${missing.join(", ")}. Then try again, or use your secret key. ${NOT_SAVED}`);
   }
 
+  const sameCurrent = current !== null && current.mode === mode && current.accountId === account.id;
+  const matchingDraining = drainingOf(saved).find(
+    (item): item is StripeKeys => item.provider === "stripe" && item.mode === mode && item.accountId === account.id,
+  ) ?? null;
+  const prior = sameCurrent ? current : matchingDraining;
   const url = publicWebhookUrl(ctx.site.url);
   // Keep a webhook that still fits: one the owner pasted, or ours for this same address.
-  let webhook = current?.webhook && (current.webhook.endpointId === null || current.webhook.url === url) ? current.webhook : null;
+  let webhook = prior?.webhook && (prior.webhook.endpointId === null || prior.webhook.url === url) ? prior.webhook : null;
   let made: string | null = null;
   let stale: string[] = [];
   let lost = false;
   if (pastedSecret) {
-    // Ours would go on signing with a secret this store no longer has.
     if (webhook?.endpointId) stale = [webhook.endpointId];
     webhook = { secret: pastedSecret, endpointId: null, url: null };
   } else if (url && webhook?.endpointId !== null) {
     try {
-      // A new key for each save: two saves at once must never share an endpoint.
       const setup = await ensureStripeWebhook(stripe, url, webhook, `dinkus-webhook-${crypto.randomUUID()}`);
       webhook = setup.webhook;
       stale = setup.stale;
       if (setup.created) made = webhook?.endpointId ?? null;
       lost = webhook === null;
     } catch (error) {
-      // Nothing is known against a saved webhook, so it stays. Without one Payments still works, and the page says how.
       if (!(error instanceof StripeError)) throw error;
     }
   }
@@ -308,18 +374,33 @@ async function connect(ctx: Context, saved: SavedKeys, key: string, pastedSecret
   const keys: StripeKeys = {
     provider: "stripe", key, mode, accountId: account.id, binding: await keyBinding(key, account.id), ready: account.ready, webhook,
   };
+  const drainPlan = await nextDrainingForSwitch(ctx, saved, keys);
   const remove = (id: string) => stripe.deleteWebhook(id).catch(() => null);
-  if (!(await saveKeys(ctx, saved.revision, keys)).applied) {
+  if (!drainPlan.ok) {
+    if (made) await remove(made);
+    return drainPlan.notice;
+  }
+  const nextDraining = drainPlan.draining;
+  if (!(await saveEnvelope(ctx, saved.revision, keys, nextDraining)).applied) {
     if (made) await remove(made);
     return CHANGED;
   }
   // Only now is the new secret safe, so only now can the old endpoints go.
   for (const id of stale) await remove(id);
+  if (saved.state === "saved" && !sameAccountIdentity(keyIdentity(saved.active), keyIdentity(keys)) &&
+      !nextDraining.some(item => item.binding === saved.active.binding)) {
+    await deleteWebhookIfOurs(ctx, saved.active);
+  }
   if (lost) {
     return { variant: "alert", title: "Stripe stopped sending payment updates",
       description: "The webhook Payments made was turned off, changed or deleted in Stripe, and a new one couldn't be made. Your key is saved and still works. Select Check Stripe to try again." };
   }
-  return { variant: "default", title: "Stripe key saved", description: `Payments checked it with Stripe: account ${account.id}, ${mode} mode.` };
+  const drained = nextDraining.length > drainingOf(saved).length;
+  return {
+    variant: "default",
+    title: "Stripe key saved",
+    description: `Payments checked it with Stripe: account ${account.id}, ${mode} mode.${drained ? " Previous account retained in draining state until open work finishes." : ""}`,
+  };
 }
 
 function describeAnetFailure(error: unknown): Notice {
@@ -333,18 +414,13 @@ function describeAnetFailure(error: unknown): Notice {
   return problem("Authorize.net couldn't be reached", `Try again in a minute. (${code}) ${NOT_SAVED}`);
 }
 
-/** Read the keys' own account, prove its payments can be looked up, set up its webhook, then save it all in one write. */
+/** Read the keys' own account, discover `publicClientKey`, prove its payments can be looked up, set up its webhook, then save it all in one write. */
 async function connectAnet(ctx: Context, saved: SavedKeys, values: Record<string, unknown>): Promise<Notice> {
-  const other = otherProvider(saved, "authorize_net");
-  if (other) return other;
   const current = saved.state === "saved" && saved.keys.provider === "authorize_net" ? saved.keys : null;
   const mode = authorizeNetMode(values.mode);
-  const apiLoginId = text(values.apiLoginId) || (current?.apiLoginId ?? "");
-  const transactionKey = text(values.transactionKey) || (current?.transactionKey ?? "");
-  const signatureKey = text(values.signatureKey) || (current?.signatureKey ?? "");
-  const otherAccount = problem("These keys are for a different Authorize.net account or mode",
-    SWITCH("Authorize.net"));
-  if (current && current.mode !== mode) return otherAccount;
+  const apiLoginId = text(values.apiLoginId) || (current?.mode === mode ? current.apiLoginId : "");
+  const transactionKey = text(values.transactionKey) || (current?.mode === mode ? current.transactionKey : "");
+  const signatureKey = text(values.signatureKey) || (current?.mode === mode ? current.signatureKey : "");
   if (!apiLoginId || !transactionKey || !signatureKey) {
     return problem("Paste all three keys", NOT_SAVED);
   }
@@ -353,11 +429,12 @@ async function connectAnet(ctx: Context, saved: SavedKeys, values: Record<string
   }
 
   const anet = createAnetClient((url, init) => ctx.http!.fetch(url, init), { mode, apiLoginId, transactionKey });
-  let ready: boolean, gatewayId: string, currencies: unknown;
+  let ready: boolean, gatewayId: string, currencies: unknown, clientKey: string | null;
   try {
     const merchant = await anet.merchant();
     ({ currencies } = merchant);
     gatewayId = String(merchant.gatewayId);
+    clientKey = extractPublicClientKey(merchant);
     ready = merchant.isTestMode !== true && merchant.isTestMode !== "true";
     // It is part of every payment record, so an unreadable one is an error and never a placeholder.
     if (!/^\d{1,20}$/.test(gatewayId)) throw new AuthorizeNetError("account_unreadable");
@@ -368,12 +445,12 @@ async function connectAnet(ctx: Context, saved: SavedKeys, values: Record<string
   const merchantId = text(values.merchantId) || gatewayId;
   if (merchantId !== gatewayId) return problem("That Merchant ID doesn't match", `Authorize.net says these keys belong to account ${gatewayId}. Enter that number, or leave the field empty. ${NOT_SAVED}`);
   if (!Array.isArray(currencies) || !currencies.includes("USD")) return problem("This account doesn't take US dollars", `Checkout is in US dollars only. ${NOT_SAVED}`);
-  if (current && current.merchantId !== merchantId) return otherAccount;
   const facts = { provider: "authorize_net" as const, mode, merchantId, apiLoginId, transactionKey, signatureKey };
   try { checkAuthorizeNetAccount(facts); } catch { return problem("Those keys don't fit together", `Copy each one into its own field again. ${NOT_SAVED}`); }
 
+  const sameCurrent = current !== null && current.mode === mode && current.merchantId === merchantId;
   const url = publicWebhookUrl(ctx.site.url, ANET_WEBHOOK_PATH);
-  let webhook = current?.webhook?.url === url ? current.webhook : null;
+  let webhook = sameCurrent && current?.webhook?.url === url ? current.webhook : null;
   let lost = false;
   if (url) {
     try {
@@ -381,18 +458,31 @@ async function connectAnet(ctx: Context, saved: SavedKeys, values: Record<string
       lost = webhook !== null && working === null;
       webhook = working;
     } catch (error) {
-      // The list can't be read, which says nothing against a saved webhook, so it stays.
       anetCode(error);
     }
   }
-  const keys: AnetKeys = { ...facts, binding: await anetBinding(facts), ready, webhook };
-  // A webhook made just now stays: it is found by its address, and whoever saved meanwhile uses the same one.
-  if (!(await saveKeys(ctx, saved.revision, keys)).applied) return CHANGED;
+  const resolvedClientKey = clientKey ?? (sameCurrent ? current?.clientKey ?? null : null);
+  const keys: AnetKeys = {
+    ...facts, ...(resolvedClientKey ? { clientKey: resolvedClientKey } : {}), binding: await anetBinding(facts), ready, webhook,
+  };
+  const drainPlan = await nextDrainingForSwitch(ctx, saved, keys);
+  if (!drainPlan.ok) return drainPlan.notice;
+  const nextDraining = drainPlan.draining;
+  if (!(await saveEnvelope(ctx, saved.revision, keys, nextDraining)).applied) return CHANGED;
+  if (saved.state === "saved" && !sameAccountIdentity(keyIdentity(saved.active), keyIdentity(keys)) &&
+      !nextDraining.some(item => item.binding === saved.active.binding)) {
+    await deleteWebhookIfOurs(ctx, saved.active);
+  }
   if (lost) {
     return { variant: "alert", title: "Authorize.net stopped sending payment updates",
       description: "Its webhook was turned off, changed or deleted, and couldn't be repaired. Your keys are saved and still work. Select Check Authorize.net to try again." };
   }
-  return { variant: "default", title: "Authorize.net keys saved", description: `Account ${merchantId}, ${mode} mode.` };
+  const drained = nextDraining.length > drainingOf(saved).length;
+  return {
+    variant: "default",
+    title: "Authorize.net keys saved",
+    description: `Account ${merchantId}, ${mode} mode.${drained ? " Previous account retained in draining state until open work finishes." : ""}`,
+  };
 }
 
 /** Is a checkout, refund or payment record still waiting for something? */
@@ -405,27 +495,58 @@ async function unfinishedWork(ctx: Context): Promise<boolean> {
   return false;
 }
 
-async function disconnect(ctx: Context, saved: Present): Promise<Notice> {
-  if (!(await ctx.settings.compareAndDelete(PROVIDER_KEYS_SETTING, saved.revision)).applied) {
-    return problem("Someone else changed this page", "Look at the current settings, then try again. Nothing was disconnected.");
-  }
+async function disconnect(ctx: Context, saved: Exclude<Present, { state: "draining" }>): Promise<Notice> {
   const keys = saved.state === "saved" ? saved.keys : null;
   const name = NAMES[providerOf(saved)];
-  const done: Notice = { variant: "default", title: `${name} disconnected`, description: "The saved key was removed from this store." };
-  // A copy of this store's database must not remove the original store's webhook.
-  const ours = (path: string) => keys?.webhook?.url && keys.webhook.url === publicWebhookUrl(ctx.site.url, path);
-  const fetch = (url: string, init?: RequestInit) => ctx.http!.fetch(url, init);
-  try {
-    if (keys?.provider === "stripe" && keys.webhook?.endpointId && ours(STRIPE_WEBHOOK_PATH)) {
-      await createStripeClient(fetch, keys.key).deleteWebhook(keys.webhook.endpointId);
-    } else if (keys?.provider === "authorize_net" && keys.webhook && ours(ANET_WEBHOOK_PATH)) {
-      await createAnetClient(fetch, keys).webhooks("DELETE", keys.webhook.webhookId);
+  const existingDraining = saved.state === "saved" ? saved.draining : [];
+  const shouldDrain = keys !== null && await unfinishedWorkFor(directStorage(ctx.storage), keyIdentity(keys));
+  if (shouldDrain && keys) {
+    if (wouldOverflowDraining(existingDraining, keys, null)) return DRAINING_FULL;
+    const nextDraining = dedupeDraining([keys, ...existingDraining], null);
+    if (!(await saveEnvelope(ctx, saved.revision, null, nextDraining)).applied) {
+      return problem("Someone else changed this page", "Look at the current settings, then try again. Nothing was disconnected.");
     }
-    return done;
-  } catch {
+    const id = keyIdentity(keys);
+    return {
+      variant: "alert",
+      title: `${name} disconnected (draining open work)`,
+      description: `New checkouts are closed. Key for ${id.provider} (${id.merchantAccountId}, ${id.mode}) and its webhook are retained until open payments, refunds, and records finish.`,
+    };
+  }
+  if (existingDraining.length > 0) {
+    if (!(await saveEnvelope(ctx, saved.revision, null, existingDraining)).applied) {
+      return problem("Someone else changed this page", "Look at the current settings, then try again. Nothing was disconnected.");
+    }
+  } else if (!(await ctx.settings.compareAndDelete(PROVIDER_KEYS_SETTING, saved.revision)).applied) {
+    return problem("Someone else changed this page", "Look at the current settings, then try again. Nothing was disconnected.");
+  }
+  const done: Notice = { variant: "default", title: `${name} disconnected`, description: "The saved key was removed from this store." };
+  if (keys && !(await deleteWebhookIfOurs(ctx, keys))) {
     const where = name === "Stripe" ? "in your Stripe Dashboard; delete it under Developers > Webhooks" : "in the Merchant Interface; delete it under Account > Webhooks";
     return { ...done, variant: "alert", description: `${done.description} Its webhook is still ${where}.` };
   }
+  return done;
+}
+
+async function removeDrainingKey(ctx: Context, saved: SavedKeys, bindingPrefix: string): Promise<Notice> {
+  if (saved.state !== "saved" && saved.state !== "draining") return CHANGED;
+  const target = saved.draining.find(item => item.binding.startsWith(bindingPrefix));
+  if (!target) return CHANGED;
+  const active = saved.state === "saved" ? saved.active : null;
+  const nextDraining = saved.draining.filter(item => item.binding !== target.binding);
+  if (!active && nextDraining.length === 0) {
+    if (!(await ctx.settings.compareAndDelete(PROVIDER_KEYS_SETTING, saved.revision)).applied) return CHANGED;
+  } else if (!(await saveEnvelope(ctx, saved.revision, active, nextDraining)).applied) {
+    return CHANGED;
+  }
+  const sharedWithActive = active !== null && sameAccountIdentity(keyIdentity(active), keyIdentity(target));
+  if (!sharedWithActive) await deleteWebhookIfOurs(ctx, target);
+  const id = keyIdentity(target);
+  return {
+    variant: "default",
+    title: "Draining key removed",
+    description: `Removed ${id.provider} (${id.merchantAccountId}, ${id.mode}) from draining keys.`,
+  };
 }
 
 const text = (value: unknown) => (typeof value === "string" ? value.trim() : "");
@@ -437,9 +558,12 @@ export async function directScreen(ctx: Context, input: Record<string, unknown>)
   const values = typeof input.values === "object" && input.values !== null ? input.values as Record<string, unknown> : {};
   let notice: Notice | undefined;
   let unfinished = false;
-  const handled = Object.values(ACTIONS).some(known => known === action);
+  const isRemoveDraining = typeof action === "string" && action.startsWith(REMOVE_DRAINING_PREFIX);
+  const handled = isRemoveDraining || Object.values(ACTIONS).some(known => known === action);
 
-  if (action === ACTIONS.save) {
+  if (isRemoveDraining) {
+    notice = await removeDrainingKey(ctx, saved, action.slice(REMOVE_DRAINING_PREFIX.length));
+  } else if (action === ACTIONS.save) {
     // With a key saved, the form can add just the signing secret.
     const secret = text(values.webhookSecret);
     const key = text(values.stripeKey) || (secret && saved.state === "saved" && saved.keys.provider === "stripe" ? saved.keys.key : "");
@@ -452,10 +576,10 @@ export async function directScreen(ctx: Context, input: Record<string, unknown>)
   } else if (action === ACTIONS.checkAnet && saved.state === "saved" && saved.keys.provider === "authorize_net") {
     notice = await connectAnet(ctx, saved, { mode: saved.keys.mode });
     if (notice.variant === "default") notice = { ...notice, title: "Authorize.net checked" };
-  } else if (saved.state !== "none" && typeof action === "string" && DISCONNECT[providerOf(saved)].includes(action)) {
+  } else if (saved.state !== "none" && saved.state !== "draining" && typeof action === "string" && DISCONNECT[providerOf(saved)].includes(action)) {
     unfinished = action === DISCONNECT[providerOf(saved)][0] && await unfinishedWork(ctx);
     notice = unfinished
-      ? { variant: "alert", title: "Some payments aren't finished", description: "A checkout, refund or payment record is still open. If you disconnect now, Payments can't finish it until you save this account's key again. Wait for it, or select Disconnect anyway." }
+      ? { variant: "alert", title: "Some payments aren't finished", description: "A checkout, refund or payment record is still open. If you disconnect now, Payments retains this account's key in draining state until open work finishes. Wait for it, or select Disconnect anyway." }
       : await disconnect(ctx, saved);
   }
 

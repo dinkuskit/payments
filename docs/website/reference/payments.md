@@ -55,9 +55,11 @@ The key and signing secret are encrypted, and the page never shows them again. P
 | **This key can't read its own Stripe account** | Use your secret key, or give the restricted key that permission. Nothing was saved |
 | **This key can't read your payments** | In your Stripe Dashboard, give the restricted key the read permissions the page names, then try again, or use your secret key. Nothing was saved |
 | **Stripe stopped sending payment updates** | The webhook was turned off, changed or deleted in Stripe, and Payments couldn't make a new one. Press **Check Stripe** to try again. If that doesn't help, give the key write access to Webhook Endpoints |
-| **Some payments aren't finished** | Wait, or press **Disconnect anyway**. Saving the same account's key later picks them up again |
+| **Some payments aren't finished** | Wait, or press **Disconnect anyway**. Payments retains the outgoing account key and webhook in draining state until open payments, refunds, and records finish |
 
-Developers: the [Direct Stripe contract](https://github.com/dinkuskit/payments/blob/v{{version}}/docs/direct-stripe.md) describes the private routes a store calls.
+When switching accounts, changing test/live mode, or switching between Stripe and Authorize.net while payments, refunds, or records are still open, Payments retains up to four outgoing keys in a draining list so webhooks, cancels, refunds, voids, and reconciliation finish safely while new checkouts use only the active account. Draining keys are removed automatically once open work reaches zero, or immediately with the **Remove draining key** button (danger confirmation).
+
+Developers: the [Direct Stripe contract](https://github.com/dinkuskit/payments/blob/v{{version}}/docs/direct-stripe.md) describes the private routes a store calls, including `settlement/cancel`.
 
 ## Use your own Authorize.net keys
 
@@ -76,9 +78,11 @@ A payment Authorize.net holds for review isn't paid until you approve it there. 
 | **Your Authorize.net account is in Test Mode** | Turn it off under **Account > Test Mode**, then press **Check Authorize.net**. Checkout stays closed until then |
 | **Authorize.net stopped sending payment updates** | Press **Check Authorize.net** to try again |
 
-To change accounts, go from test to live, or switch to Stripe, let open checkouts finish and press **Disconnect Authorize.net** first.
+To change accounts, go from test to live, or switch to Stripe, save the new keys (or press **Disconnect Authorize.net** first); any outgoing account with open work stays retained in draining state until it finishes.
 
-Developers: the [Direct Authorize.net contract](https://github.com/dinkuskit/payments/blob/v{{version}}/docs/direct-authorize-net.md) covers the pay page your store renders.
+Authorize.net checkouts use `AcceptUI.js` (SAQ-A lightbox) with an auto-discovered public Client Key (`getMerchantDetailsRequest`), enabling immediate `0s` cancellation whenever no transaction submission is in flight, held for review, or captured. Pre-upgrade legacy Accept Hosted attempts continue to drain safely under their original expiry window without issuing replacement form tokens.
+
+Developers: the [Direct Authorize.net contract](https://github.com/dinkuskit/payments/blob/v{{version}}/docs/direct-authorize-net.md) covers `settlement/start`, `settlement/submit`, `settlement/cancel`, and legacy drain handling.
 
 ## Alerts on Payment settings
 

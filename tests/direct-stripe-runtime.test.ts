@@ -468,9 +468,10 @@ test("a key is saved only with its own readable account, and never replaces anot
 
   await saveKey(host, TEST_KEY);
   stripe.requests.length = 0;
-  await refused(OTHER_TEST_KEY, /different Stripe account or mode/);
-  await refused(LIVE_KEY, /different Stripe account or mode/);
-  assert.deepEqual(stripe.calls(), ["GET /v1/account"]);
+  // D18 drain-on-switch allows changing accounts or modes without losing webhooks or open work.
+  await saveKey(host, OTHER_TEST_KEY);
+  assert.equal((await host.setting<StripeKeys>("provider_keys"))!.accountId, OTHER_ACCOUNT);
+  await saveKey(host, TEST_KEY);
   // A new key for the same account is a plain rotation.
   await saveKey(host, RESTRICTED_KEY);
   assert.equal((await host.setting<StripeKeys>("provider_keys"))!.key, RESTRICTED_KEY);
@@ -513,15 +514,18 @@ test("disconnecting warns while a payment is open, removes the webhook and offer
   assert.equal(stripe.webhooks.length, 1);
   const gone = texts(await press(host, "disconnect_stripe_anyway"));
   assert.match(gone, /Stripe disconnected/);
+  assert.match(gone, /Draining outgoing key: stripe/);
   assert.match(gone, /"action_id":"save_stripe_key".*"action_id":"save_authorize_net"/);
   assert.doesNotMatch(gone, /"action_id":"connect"/);
-  assert.equal(await host.inspect.settings.raw("provider_keys") ?? null, null);
-  assert.deepEqual(stripe.webhooks, []);
-  assert.equal((await host.trusted("settlement/verify", { attemptId: "attempt-1001" }) as { code: string }).code, "NOT_CONNECTED");
-  // The same account's key picks the open checkout up again.
+  // Under D18, active is cleared (new starts fail NOT_CONNECTED) while draining key + webhook finish the open checkout.
+  assert.equal(await host.setting<StripeKeys>("provider_keys"), null);
+  assert.equal(stripe.webhooks.length, 1);
+  assert.equal((await host.trusted("settlement/start", startInput({}, { attemptId: "attempt-new" })) as { code: string }).code, "NOT_CONNECTED");
   stripe.pay();
-  await saveKey(host, TEST_KEY);
   assert.equal((await host.call<AttemptResult>("settlement/verify", { attemptId: "attempt-1001" })).outcome, "paid");
+  // Reconnecting the same account promotes it back to active cleanly.
+  await saveKey(host, TEST_KEY);
+  assert.equal((await host.setting<StripeKeys>("provider_keys"))!.accountId, ACCOUNT);
 });
 
 test("without the store's proof key no checkout starts, so no payment can go unproven", async () => {

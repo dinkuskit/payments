@@ -13,9 +13,9 @@ stable (`dinkus-payments`, `r_3brsc2on3bu673rn`) and beta (`dinkus-payments-beta
 | `dinkus-payments` | POST | `/_emdash/api/plugins/r_3brsc2on3bu673rn/admin` | Keep protected | `public: false`, `plugins:manage` |
 | `dinkus-payments-beta` | POST | `/_emdash/api/plugins/r_sffx6l4z6mpqliki/admin` | Keep protected | `public: false`, `plugins:manage` |
 
-Both packages also have six private POST routes for the store's own server code:
-`settlement/start`, `settlement/verify`, `settlement/webhook`,
-`settlement/reverse`, `settlement/reconcile` and `settlement/ack`
+Both packages also have eight private POST routes for the store's own server code:
+`settlement/start`, `settlement/verify`, `settlement/cancel`, `settlement/submit`,
+`settlement/webhook`, `settlement/reverse`, `settlement/reconcile` and `settlement/ack`
 (`public: false`, `plugins:manage`).
 EmDash turns away anonymous callers, other roles and narrower API tokens. The
 first line of each route then refuses every signed-in person as well, an
