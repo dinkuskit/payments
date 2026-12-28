@@ -80,7 +80,7 @@ async function anetService(ctx: Context, keys: AnetKeys, saved?: Extract<SavedKe
     const nextDraining = isActive ? saved.draining : saved.draining.map(item => item.binding === keys.binding ? updated : item);
     await ctx.settings.compareAndSet(PROVIDER_KEYS_SETTING, saved.revision, serializeProviderKeys(nextActive, nextDraining));
   } : undefined;
-  return createAnetService({ ...options, keys, anet: createAnetClient(fetch, keys), onSaveClientKey });
+  return createAnetService({ ...options, keys, draining: saved?.active !== keys, anet: createAnetClient(fetch, keys), onSaveClientKey });
 }
 async function serviceFor(ctx: Context, keys: DirectKey, saved?: Extract<SavedKeys, { state: "saved" | "draining" }>) {
   return keys.provider === "authorize_net" ? anetService(ctx, keys, saved) : stripeService(ctx, keys);

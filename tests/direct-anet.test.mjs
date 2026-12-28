@@ -25,9 +25,10 @@ async function store({ mode = "test", ready = true, overrides = {} } = {}) {
   const storage = Object.fromEntries(Object.entries(rows).map(([name, { rows: collection }]) => [name, collection]));
   const facts = { provider: "authorize_net", mode, merchantId: MERCHANT, ...secrets };
   let owners = 0;
-  const make = () => {
+  const make = ({ draining = false } = {}) => {
     const svc = meterService(
       ({ storage: meteredStorage, fetch: meteredFetch }) => createAnetService({
+        draining,
         storage: meteredStorage, ring, now: () => at.now, newId: () => `worker-${++owners}`, anet: createAnetClient(meteredFetch, facts),
         keys: { ...facts, ready, webhook: null, binding: "" },
       }),
@@ -76,6 +77,68 @@ const settled = async options => {
 };
 
 // ---- checkout ------------------------------------------------------------
+
+async function lostForm() {
+  const f = await store();
+  loseOnce(f.anet, "getHostedPaymentPageRequest");
+  const first = await f.service.start(anetInput());
+  assert.deepEqual([first.outcome, first.formToken, f.anet.tokens.length], ["unknown", null, 1]);
+  return f;
+}
+
+test("checking a lost hosted form keeps its retry due; two workers recover one usable form without charging", async () => {
+  const f = await lostForm();
+  const { dueAt, invoiceRef } = f.saved("attempts")[0];
+  f.at.now += MINUTE - 1;
+  assert.equal((await f.service.verify(id)).outcome, "unknown");
+  assert.equal(f.saved("attempts")[0].dueAt, dueAt);
+  assert.equal(f.anet.tokens.length, 1);
+  f.at.now++;
+  const checks = await Promise.all([f.make().verify(id), f.make().verify(id)]);
+  assert.ok(checks.some(answer => answer.outcome === "open" && answer.session.sessionId === invoiceRef));
+  assert.ok(checks.every(answer => !("formToken" in answer) && !answer.events.length));
+  const resumed = await f.make().start(anetInput());
+  assert.equal(f.anet.tokens.length, 2);
+  assert.equal(resumed.formToken, f.anet.tokens[1].token);
+  assert.notEqual(resumed.formToken, f.anet.tokens[0].token);
+  assert.deepEqual(f.anet.tokens[1].body, f.anet.tokens[0].body);
+  assert.equal(f.anet.count("createTransactionRequest"), 0);
+  f.anet.pay();
+  assert.deepEqual(kinds(await f.service.verify(id)), ["capture"]);
+});
+
+test("the schedule can recover an unsaved pre-upgrade form after a second lost answer", async () => {
+  const f = await lostForm();
+  const row = f.rows.attempts.saved.get(id);
+  delete row.flow;
+  // An earlier verify postponed the retry all the way to expiry.
+  row.dueAt = new Date(row.requestExpiresAt * 1000).toISOString();
+  await f.service.verify(id);
+  for (const outcome of ["unknown", "open"]) {
+    f.at.now += MINUTE;
+    assert.equal(f.saved("attempts")[0].dueAt, new Date(f.at.now).toISOString());
+    if (outcome === "unknown") loseOnce(f.anet, "getHostedPaymentPageRequest");
+    const held = await f.service.core.claim(f.storage.attempts, id);
+    const answer = await f.service.resumeAttempt(held);
+    assert.equal(answer.outcome, outcome);
+    assert.equal("formToken" in answer, false);
+  }
+  assert.equal(f.anet.tokens.length, 3);
+  assert.equal((await f.service.start(anetInput())).formToken, f.anet.tokens[2].token);
+});
+
+test("no form retry for draining keys, cancellation, AcceptUI, a refused request or an expired checkout", async () => {
+  for (const { draining, ...changes } of [
+    { draining: true }, { cancelRequested: true }, { flow: "accept_ui" }, { reason: "E00007" }, { requestExpiresAt: NOW / 1000 },
+  ]) {
+    const f = await lostForm();
+    Object.assign(f.rows.attempts.saved.get(id), changes);
+    f.at.now += MINUTE;
+    const answer = await f.make({ draining }).verify(id);
+    assert.equal(answer.outcome, changes.requestExpiresAt ? "not-created" : "unknown");
+    assert.equal(f.anet.tokens.length, 1);
+  }
+});
 
 test("starting with flow=accept_ui saves the attempt first, returns AcceptUI.js config without minting a hosted form token, and keeps session stable", async () => {
   const f = await store();

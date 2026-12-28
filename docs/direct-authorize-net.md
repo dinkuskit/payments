@@ -149,7 +149,7 @@ back.
 
 | Answer lost | What happens |
 | --- | --- |
-| Form token | Asked for again. Nobody was given the lost one, and a token charges nothing |
+| First hosted form token | If the reply was lost before a token was saved, `verify` or the schedule retries the saved form request when due. Only `start` hands out the token. No charge is retried |
 | Void | The status is read first, then it is asked for again. It can happen only once |
 | Refund | **Never sent again.** It is looked for by its own reference. Not found after 15 minutes, it goes to `review`: check the Merchant Interface before refunding by hand |
 

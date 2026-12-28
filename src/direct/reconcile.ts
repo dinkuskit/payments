@@ -149,7 +149,7 @@ export async function reconcile(options: ReconcileOptions): Promise<ReconcileRes
     const onFailure = (code: string) => { if (!budget.exhausted()) tick.problem ??= code; };
     const makeServiceFor = (k: DirectKey) => k.provider === "stripe"
       ? { ...createDirectService({ storage, ring, now, newId, onFailure, keys: k, stripe: createStripeClient(fetch, k.key) }), provider: "stripe" as const }
-      : { ...createAnetService({ storage, ring, now, newId, onFailure, keys: k, anet: createAnetClient(fetch, k) }), provider: "authorize_net" as const };
+      : { ...createAnetService({ storage, ring, now, newId, onFailure, keys: k, draining: k !== keys, anet: createAnetClient(fetch, k) }), provider: "authorize_net" as const };
     const drainingMatch = (row: { provider: string; mode: string; merchantAccountId: string }) =>
       drainingList.find(k => {
         const id = keyIdentity(k);

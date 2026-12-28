@@ -269,6 +269,7 @@ const INCOMPLETE = "lookup_incomplete";
 export function createAnetService(options: CoreOptions & {
   anet: AnetClient;
   keys: AnetKeys;
+  draining?: boolean;
   /** Persists a lazily discovered `publicClientKey` onto `AnetKeys` without changing `binding`. */
   onSaveClientKey?: (clientKey: string) => Promise<void>;
 }) {
@@ -527,6 +528,16 @@ export function createAnetService(options: CoreOptions & {
       // No form token was ever handed out, so nobody can have paid.
       if (!current.sessionId && hints.length === 0) {
         const over = current.status === "creating" && ended(current);
+        // No shopper received the lost form. Retry only that request, under the same lease as start.
+        if (held && held.status === "creating" && !over && keys.ready && !options.draining && !held.cancelRequested &&
+            held.flow !== "accept_ui" && !held.sessionUrl && !held.sentAt && !held.paymentId && !held.inFlightSubmission &&
+            (!held.reason || ["authorize_net_unreachable", "authorize_net_transport", "authorize_net_timeout", "invalid_provider_response"].includes(held.reason))) {
+          // Older checks moved dueAt to expiry. Restore the minute retry without sliding it on each reload.
+          const due = Math.min(held.dueAt ? Date.parse(held.dueAt) : 0, now() + RETRY_MS, held.requestExpiresAt * 1000);
+          if (due <= now()) return (await issueForm(held))?.answer ?? result(held);
+          await finish(held, due, {});
+          return result(held);
+        }
         const progress = over ? { status: "not_created", reason: "never_created" } as const : {};
         if (held) await finish(held, over || current.status !== "creating" ? null : current.requestExpiresAt * 1000, progress);
         return result({ ...current, ...progress });
@@ -627,24 +638,30 @@ export function createAnetService(options: CoreOptions & {
       // Released v0.7.0 Accept Hosted path for consumers that do not pass `flow: "accept_ui"`.
       if (held.sessionId) {
         let found: Found | undefined;
-        try { found = await lookup(held.invoiceRef, held.createdAt); } catch (error) { return tryLater(held, error); }
+        try { found = await lookup(held.invoiceRef, held.createdAt); } catch (error) { return page(null, await tryLater(held, error)); }
         if (found.matches.length > 0 || !found.complete) return page(null, await sync(held, true, [], found));
       }
-      let sessionId: string, sessionUrl: string;
-      try {
-        const { token } = await anet.createHostedPayment(JSON.parse(held.request) as Parameters<AnetClient["createHostedPayment"]>[0]);
-        sessionId = assertAcceptHostedToken(token);
-        sessionUrl = assertAcceptHostedFormUrl(anet.hosted, keys.mode);
-      } catch (error) { return tryLater(held, error); }
-      const sessionCreatedAt = Math.ceil(now() / 1000);
-      const progress = {
-        status: "open", flow: "accept_hosted", sentAt: held.sentAt ?? iso(now()), sessionId, sessionUrl, sessionCreatedAt,
-        sessionExpiresAt: sessionCreatedAt + AUTHORIZE_NET_FORM_TOKEN_SECONDS, reason: null,
-      } as const;
-      const open = { ...held, ...progress };
-      if (!await finish(held, overdueAt(open), progress)) return reread(id);
-      return page(open, result(open));
+      const issued = await issueForm(held);
+      return issued ? page(issued.row, issued.answer) : reread(id);
     });
+  }
+
+  /** Only start may hand out the saved token. A status check gets the stable invoice reference. */
+  async function issueForm(held: DirectAttemptRecord) {
+    let sessionId: string, sessionUrl: string;
+    try {
+      const { token } = await anet.createHostedPayment(JSON.parse(held.request) as Parameters<AnetClient["createHostedPayment"]>[0]);
+      sessionId = assertAcceptHostedToken(token);
+      sessionUrl = assertAcceptHostedFormUrl(anet.hosted, keys.mode);
+    } catch (error) { return { row: null, answer: await tryLater(held, error) }; }
+    const sessionCreatedAt = Math.ceil(now() / 1000);
+    const progress = {
+      status: "open", flow: "accept_hosted", sentAt: held.sentAt ?? iso(now()), sessionId, sessionUrl, sessionCreatedAt,
+      sessionExpiresAt: sessionCreatedAt + AUTHORIZE_NET_FORM_TOKEN_SECONDS, reason: null,
+    } as const;
+    const open = { ...held, ...progress };
+    if (!await finish(held, overdueAt(open), progress)) return null;
+    return { row: open, answer: result(open) };
   }
 
   /**
@@ -790,10 +807,10 @@ export function createAnetService(options: CoreOptions & {
   const current = (row: DirectAttemptRecord) =>
     page(row, result(row, (row.status === "open" && !usable(row)) || (row.status === "creating" && row.leaseUntil >= now()) ? { outcome: "unknown", reason: "busy", more: true } : {}));
   const reread = async (id: string): Promise<AnetStartResult> => current(await core.readAttempt(id));
-  async function tryLater(held: DirectAttemptRecord, error: unknown): Promise<AnetStartResult> {
+  async function tryLater(held: DirectAttemptRecord, error: unknown): Promise<AttemptResult> {
     const reason = error instanceof AuthorizeNetError ? anetCode(error) : "invalid_provider_response";
     await finish(held, now() + RETRY_MS, { reason });
-    return page(null, result(held, { outcome: "unknown", reason, more: true }));
+    return result(held, { outcome: "unknown", reason, more: true });
   }
 
   /** Null for a transaction this account does not have, such as the one in Authorize.net's own test notice. */
