@@ -13,7 +13,21 @@ set the direction of independently useful tools.
 
 **Merchant-owned keys are the default** ([charter](docs/CHARTER.md#product-boundary)).
 The same decision keeps Commerce optional: a small Sales list and Buy button
-when Commerce is absent, off whenever it is connected. That part is **not built**.
+when Commerce is absent, off whenever it is connected. The [standalone
+experiment](tests/standalone.test.mjs) exercises one fixed-price offer with both
+simulated providers. The installed plugin still requires Commerce.
+
+Run `node --import tsx --test tests/standalone.test.mjs` after installing
+dependencies. The [internal helpers](src/direct/standalone.ts) build the button
+and a one-item payment request from a server-owned offer. The list shows gross
+captures before refunds or disputes. An unverified payment never counts as a
+sale. An unreadable capture for a paid attempt makes the list unavailable.
+
+This test supplies the Commerce connection state, the offer and the IDs issued
+for purchases. Before exposing either feature, the host must supply those facts
+from trusted storage, check permissions and recheck Commerce on every request.
+An unknown connection state disables both features. There is no standalone
+route, checkout page or admin screen in this release.
 
 ## Own keys or a connected account
 
