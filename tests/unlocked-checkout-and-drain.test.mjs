@@ -484,3 +484,57 @@ test("D5 regression: cancelled lost-create Stripe attempt recovers read-only via
   const done = await f.service.cancel("attempt-1001");
   assert.equal(done.cancelOutcome, "expired-unpaid");
 });
+
+test("D18 regression: promoting a draining Stripe account preserves its pasted webhook secret", async () => {
+  const stripe = fakeStripe(() => NOW);
+  const rows = { attempts: fakeRows(), ledger: fakeRows(), operations: fakeRows(), cursors: fakeCursors() };
+  const storage = Object.fromEntries(Object.entries(rows).map(([k, v]) => [k, v.rows]));
+  const settings = memorySettings();
+  const pastedSecret = joined("whsec", "localhostdrain01");
+  const ctx = { settings, storage, site: { url: "http://localhost:4321" }, http: { fetch: stripe.fetch } };
+
+  // Connect on localhost with a pasted webhook secret, leave an open attempt, then disconnect so the key drains.
+  await directScreen(ctx, { type: "form_submit", action_id: "save_stripe_key", values: { stripeKey: TEST_KEY, webhookSecret: pastedSecret } });
+  const initial = await readProviderKeys(settings);
+  assert.deepEqual(initial.active.webhook, { secret: pastedSecret, endpointId: null, url: null });
+  const svc = createDirectService({ storage, ring, now: () => NOW, keys: initial.active, stripe: createStripeClient(stripe.fetch, TEST_KEY) });
+  await svc.start(startInput());
+  await directScreen(ctx, { type: "block_action", action_id: "disconnect_stripe_anyway" });
+  const draining = await readProviderKeys(settings);
+  assert.deepEqual([draining.state, draining.active, draining.draining.length], ["draining", null, 1]);
+  assert.equal(draining.draining[0].webhook.secret, pastedSecret);
+
+  // Reconnect the same key WITHOUT repasting the optional secret: promotion must keep the retained webhook secret!
+  await directScreen(ctx, { type: "form_submit", action_id: "save_stripe_key", values: { stripeKey: TEST_KEY } });
+  const promoted = await readProviderKeys(settings);
+  assert.deepEqual([promoted.state, promoted.draining.length], ["saved", 0]);
+  assert.deepEqual(promoted.active.webhook, { secret: pastedSecret, endpointId: null, url: null });
+});
+
+test("D7 regression: AcceptUI submit refuses new charges when keys.ready is false while keeping read-only recovery", async () => {
+  const f = makeAnetFixture();
+  await f.service.start({ ...anetInput(), flow: "accept_ui" });
+  const notReady = f.make({ ready: false });
+  await assert.rejects(
+    notReady.submit({
+      attemptId: "attempt-1001", submissionId: "sub-not-ready",
+      opaqueData: { dataDescriptor: "COMMON.ACCEPT.INAPP.PAYMENT", dataValue: "opaque-token-nr" },
+    }),
+    { code: "ACCOUNT_NOT_READY" },
+  );
+  assert.equal(f.anet.count("createTransactionRequest"), 0);
+  assert.equal(f.saved("attempts")[0].inFlightSubmission ?? null, null);
+
+  // Earlier in-flight submission still reports read-only recovery even after ready flips false.
+  f.anet.before = r => { if (r.name === "createTransactionRequest") throw new Error("timeout"); };
+  await f.service.submit({
+    attemptId: "attempt-1001", submissionId: "sub-before-test-mode",
+    opaqueData: { dataDescriptor: "COMMON.ACCEPT.INAPP.PAYMENT", dataValue: "opaque-token-prior" },
+  });
+  const recovered = await notReady.submit({
+    attemptId: "attempt-1001", submissionId: "sub-before-test-mode",
+    opaqueData: { dataDescriptor: "COMMON.ACCEPT.INAPP.PAYMENT", dataValue: "opaque-token-prior" },
+  });
+  assert.deepEqual([recovered.outcome, recovered.reason], ["unknown", "payment_unclear"]);
+  assert.equal(f.anet.count("createTransactionRequest"), 1);
+});

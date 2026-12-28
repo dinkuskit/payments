@@ -346,9 +346,13 @@ async function connect(ctx: Context, saved: SavedKeys, key: string, pastedSecret
   }
 
   const sameCurrent = current !== null && current.mode === mode && current.accountId === account.id;
+  const matchingDraining = drainingOf(saved).find(
+    (item): item is StripeKeys => item.provider === "stripe" && item.mode === mode && item.accountId === account.id,
+  ) ?? null;
+  const prior = sameCurrent ? current : matchingDraining;
   const url = publicWebhookUrl(ctx.site.url);
   // Keep a webhook that still fits: one the owner pasted, or ours for this same address.
-  let webhook = sameCurrent && current?.webhook && (current.webhook.endpointId === null || current.webhook.url === url) ? current.webhook : null;
+  let webhook = prior?.webhook && (prior.webhook.endpointId === null || prior.webhook.url === url) ? prior.webhook : null;
   let made: string | null = null;
   let stale: string[] = [];
   let lost = false;

@@ -676,6 +676,7 @@ export function createAnetService(options: CoreOptions & {
     }
     if (row.status !== "open") return result(row);
     if (ended(row)) return check(row);
+    if (!keys.ready) refuse("ACCOUNT_NOT_READY");
     const held = await claim(attempts, row.id);
     if (!held) return result(row, { outcome: "unknown", reason: "busy", more: true });
     return holding(attempts, held, async () => {
@@ -690,6 +691,10 @@ export function createAnetService(options: CoreOptions & {
       if (held.inFlightSubmission) {
         await releaseLease(attempts, held, now());
         return result(held, { outcome: "unknown", reason: "payment_in_flight", more: true });
+      }
+      if (!keys.ready) {
+        await releaseLease(attempts, held, now());
+        refuse("ACCOUNT_NOT_READY");
       }
       const lease = { id: submissionId, sentAt: iso(now()) };
       if (!await saveProgress(attempts, held, { sentAt: held.sentAt ?? lease.sentAt, inFlightSubmission: lease }, { now: now(), leaseMs: LEASE_MS })) {
