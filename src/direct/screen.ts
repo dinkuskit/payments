@@ -4,7 +4,7 @@ import { checkAuthorizeNetAccount } from "../authorize-net/config.js";
 import { anetCode, ANET_WEBHOOK_PATH, createAnetClient, ensureAnetWebhook, extractPublicClientKey, UNSETTLED } from "./anet.js";
 import { HOST_PROOF_KEY_SETTING, parseHostProofKeyRing } from "./evidence.js";
 import {
-  anetBinding, dedupeDraining, keyBinding, keyIdentity, PROVIDER_KEYS_SETTING, readProviderKeys, sameAccountIdentity, serializeProviderKeys,
+  anetBinding, dedupeDraining, keyBinding, keyIdentity, PROVIDER_KEYS_SETTING, readProviderKeys, sameAccountIdentity, serializeProviderKeys, wouldOverflowDraining,
   type AnetKeys, type DirectKey, type SavedKeys, type StripeKeys,
 } from "./keys.js";
 import { directStorage, unfinishedWorkFor } from "./ledger.js";
@@ -280,17 +280,23 @@ const CHANGED = problem("Someone else changed this page", `Look at the current s
 const saveEnvelope = (ctx: Context, revision: string | null, active: DirectKey | null, draining: DirectKey[]) =>
   ctx.settings.compareAndSet(PROVIDER_KEYS_SETTING, revision, serializeProviderKeys(active, draining));
 
-async function nextDrainingForSwitch(ctx: Context, saved: SavedKeys, nextActive: DirectKey): Promise<DirectKey[]> {
+const DRAINING_FULL = problem(
+  "Too many draining accounts",
+  `Four outgoing accounts are already draining unfinished work. Wait for one to finish or select Remove draining key first. ${NOT_SAVED}`,
+);
+
+async function nextDrainingForSwitch(ctx: Context, saved: SavedKeys, nextActive: DirectKey): Promise<{ ok: true; draining: DirectKey[] } | { ok: false; notice: Notice }> {
   const existing = drainingOf(saved).filter(item =>
     item.binding !== nextActive.binding && !sameAccountIdentity(keyIdentity(item), keyIdentity(nextActive)));
-  if (saved.state !== "saved") return existing;
+  if (saved.state !== "saved") return { ok: true, draining: existing };
   const cur = saved.active;
-  if (sameAccountIdentity(keyIdentity(cur), keyIdentity(nextActive))) return existing;
+  if (sameAccountIdentity(keyIdentity(cur), keyIdentity(nextActive))) return { ok: true, draining: existing };
   // D18: retain outgoing key when open attempts, operations, or ledger rows remain for its account.
   if (await unfinishedWorkFor(directStorage(ctx.storage), keyIdentity(cur))) {
-    return dedupeDraining([cur, ...existing], nextActive);
+    if (wouldOverflowDraining(existing, cur, nextActive)) return { ok: false, notice: DRAINING_FULL };
+    return { ok: true, draining: dedupeDraining([cur, ...existing], nextActive) };
   }
-  return existing;
+  return { ok: true, draining: existing };
 }
 
 async function deleteWebhookIfOurs(ctx: Context, key: DirectKey): Promise<boolean> {
@@ -364,8 +370,13 @@ async function connect(ctx: Context, saved: SavedKeys, key: string, pastedSecret
   const keys: StripeKeys = {
     provider: "stripe", key, mode, accountId: account.id, binding: await keyBinding(key, account.id), ready: account.ready, webhook,
   };
-  const nextDraining = await nextDrainingForSwitch(ctx, saved, keys);
+  const drainPlan = await nextDrainingForSwitch(ctx, saved, keys);
   const remove = (id: string) => stripe.deleteWebhook(id).catch(() => null);
+  if (!drainPlan.ok) {
+    if (made) await remove(made);
+    return drainPlan.notice;
+  }
+  const nextDraining = drainPlan.draining;
   if (!(await saveEnvelope(ctx, saved.revision, keys, nextDraining)).applied) {
     if (made) await remove(made);
     return CHANGED;
@@ -450,7 +461,9 @@ async function connectAnet(ctx: Context, saved: SavedKeys, values: Record<string
   const keys: AnetKeys = {
     ...facts, ...(resolvedClientKey ? { clientKey: resolvedClientKey } : {}), binding: await anetBinding(facts), ready, webhook,
   };
-  const nextDraining = await nextDrainingForSwitch(ctx, saved, keys);
+  const drainPlan = await nextDrainingForSwitch(ctx, saved, keys);
+  if (!drainPlan.ok) return drainPlan.notice;
+  const nextDraining = drainPlan.draining;
   if (!(await saveEnvelope(ctx, saved.revision, keys, nextDraining)).applied) return CHANGED;
   if (saved.state === "saved" && !sameAccountIdentity(keyIdentity(saved.active), keyIdentity(keys)) &&
       !nextDraining.some(item => item.binding === saved.active.binding)) {
@@ -484,6 +497,7 @@ async function disconnect(ctx: Context, saved: Exclude<Present, { state: "draini
   const existingDraining = saved.state === "saved" ? saved.draining : [];
   const shouldDrain = keys !== null && await unfinishedWorkFor(directStorage(ctx.storage), keyIdentity(keys));
   if (shouldDrain && keys) {
+    if (wouldOverflowDraining(existingDraining, keys, null)) return DRAINING_FULL;
     const nextDraining = dedupeDraining([keys, ...existingDraining], null);
     if (!(await saveEnvelope(ctx, saved.revision, null, nextDraining)).applied) {
       return problem("Someone else changed this page", "Look at the current settings, then try again. Nothing was disconnected.");

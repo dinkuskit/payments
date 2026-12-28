@@ -153,11 +153,11 @@ test("a signed notice arrives byte for byte and becomes a ledger row with a proo
 test("the pay page's AcceptUI.js config, a held payment, and a void, all through the sandbox", async () => {
   const host = await store();
   await host.connectAnet();
-  const first = await host.call<AnetStartResult>("settlement/start", anetInput());
+  const first = await host.call<AnetStartResult>("settlement/start", { ...anetInput(), flow: "accept_ui" });
   assert.deepEqual([first.outcome, first.formToken, first.hostedUrl, first.session!.expiresAt - first.session!.createdAt],
     ["open", null, null, 1845]);
   assert.equal(first.acceptUi?.scriptUrl, "https://jstest.authorize.net/v3/AcceptUI.js");
-  assert.deepEqual(await host.call("settlement/start", anetInput()), first);
+  assert.deepEqual(await host.call("settlement/start", { ...anetInput(), flow: "accept_ui" }), first);
   assert.equal(host.anet.tokens.length, 0);
 
   const payment = host.anet.hold();
@@ -420,7 +420,7 @@ test("live needs the exact word, and an account in Test Mode opens no checkout",
   assert.equal((await host.trusted("settlement/start", anetInput({ mode: "live" })) as { code: string }).code, "ACCOUNT_NOT_READY");
   anet.accounts.get(LIVE_LOGIN)!.isTestMode = false;
   assert.match(texts(await press(host, "check_authorize_net")), /Authorize\.net connected: live mode/);
-  const started = await host.call<AnetStartResult>("settlement/start", anetInput({ mode: "live" }));
+  const started = await host.call<AnetStartResult>("settlement/start", { ...anetInput({ mode: "live" }), flow: "accept_ui" });
   assert.equal(started.acceptUi?.scriptUrl, "https://js.authorize.net/v3/AcceptUI.js");
   const warned = await press(host, "disconnect_authorize_net");
   assert.match(texts(warned), /Some payments aren't finished/);

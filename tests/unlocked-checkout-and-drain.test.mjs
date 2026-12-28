@@ -11,7 +11,7 @@ import { reconcile } from "../src/direct/reconcile.ts";
 import { createBudget } from "../src/direct/budget.ts";
 import { fakeCursors, fakeRows } from "./helpers/fake-rows.mjs";
 import { anetInput, fakeAnet, LOGIN, MERCHANT, OTHER_MERCHANT, SIGNATURE_KEY, TRANSACTION_KEY } from "./helpers/fake-anet.ts";
-import { ACCOUNT, fakeStripe, OTHER_ACCOUNT, OTHER_TEST_KEY, startInput, stripeEvent, TEST_KEY } from "./helpers/fake-stripe.ts";
+import { ACCOUNT, fakeStripe, joined, OTHER_ACCOUNT, OTHER_TEST_KEY, startInput, stripeEvent, TEST_KEY } from "./helpers/fake-stripe.ts";
 
 const NOW = 1_800_000_000_000;
 const MINUTE = 60_000;
@@ -146,8 +146,9 @@ test("D6: Authorize.net start lazily backfills publicClientKey without altering 
   const f = makeAnetFixture({ clientKey: null });
   f.anet.publicClientKey = "discovered-client-key-99";
   assert.equal(extractPublicClientKey({ publicClientKey: "  abc  " }), "abc");
+  // AcceptUI.js opt-in returns `acceptUi` with zero hosted form tokens.
   const svc = f.make({ clientKey: undefined });
-  const answer = await svc.start(anetInput());
+  const answer = await svc.start({ ...anetInput(), flow: "accept_ui" });
   assert.equal(answer.acceptUi?.clientKey, "discovered-client-key-99");
   assert.equal(f.savedClientKey(), "discovered-client-key-99");
   const facts = { provider: "authorize_net", mode: "test", merchantId: MERCHANT, ...anetSecrets };
@@ -161,7 +162,7 @@ test("D6: Authorize.net start lazily backfills publicClientKey without altering 
 test("D7: AcceptUI.js submit supports approved capture, decline retry (duplicateWindow=0), fraud hold lock, and timeout lease", async () => {
   // Approved (responseCode 1)
   const ok = makeAnetFixture();
-  await ok.service.start(anetInput());
+  await ok.service.start({ ...anetInput(), flow: "accept_ui" });
   const paid = await ok.service.submit({
     attemptId: "attempt-1001", submissionId: "sub-1",
     opaqueData: { dataDescriptor: "COMMON.ACCEPT.INAPP.PAYMENT", dataValue: "opaque-token-1" },
@@ -173,7 +174,7 @@ test("D7: AcceptUI.js submit supports approved capture, decline retry (duplicate
 
   // Declined (responseCode 2) clears lease & stays open for immediate retry
   const dec = makeAnetFixture();
-  await dec.service.start(anetInput());
+  await dec.service.start({ ...anetInput(), flow: "accept_ui" });
   dec.anet.nextChargeOutcome = "declined";
   const declined = await dec.service.submit({
     attemptId: "attempt-1001", submissionId: "sub-d1",
@@ -189,7 +190,7 @@ test("D7: AcceptUI.js submit supports approved capture, decline retry (duplicate
 
   // Fraud hold (responseCode 4) locks attempt until approved
   const hld = makeAnetFixture();
-  await hld.service.start(anetInput());
+  await hld.service.start({ ...anetInput(), flow: "accept_ui" });
   hld.anet.nextChargeOutcome = "held";
   const held = await hld.service.submit({
     attemptId: "attempt-1001", submissionId: "sub-h1",
@@ -201,7 +202,7 @@ test("D7: AcceptUI.js submit supports approved capture, decline retry (duplicate
 
   // Timeout keeps inFlightSubmission lease until 3-list reconciliation clears it
   const tmo = makeAnetFixture();
-  await tmo.service.start(anetInput());
+  await tmo.service.start({ ...anetInput(), flow: "accept_ui" });
   tmo.anet.before = r => { if (r.name === "createTransactionRequest") throw new Error("timeout"); };
   const unclear = await tmo.service.submit({
     attemptId: "attempt-1001", submissionId: "sub-t1",
@@ -226,12 +227,20 @@ test("D7: AcceptUI.js submit supports approved capture, decline retry (duplicate
 test("D7/D8/D16: AcceptUI.js cancels in 0s; pre-upgrade legacy Accept Hosted enforces 20m drain with zero void/refund", async () => {
   // AcceptUI.js 0s cancel
   const ui = makeAnetFixture();
-  await ui.service.start(anetInput());
+  await ui.service.start({ ...anetInput(), flow: "accept_ui" });
   const uiCancel = await ui.service.cancel("attempt-1001");
   assert.deepEqual([uiCancel.outcome, uiCancel.cancelOutcome, ui.saved("attempts")[0].status], ["expired-unpaid", "expired-unpaid", "expired"]);
   assert.equal(ui.anet.count("createTransactionRequest"), 0);
 
-  // Legacy Accept Hosted record (no `flow: "accept_ui"`, `sessionUrl` set)
+  // Released v0.7.0 consumer omitting `flow` keeps Accept Hosted `{ formToken, hostedUrl }`!
+  const v7 = makeAnetFixture();
+  const v7Start = await v7.service.start(anetInput());
+  assert.ok(v7Start.formToken);
+  assert.equal(v7Start.hostedUrl, "https://test.authorize.net/payment/payment");
+  assert.equal(v7Start.acceptUi, null);
+  assert.equal(v7.saved("attempts")[0].flow, "accept_hosted");
+
+  // Pre-upgrade legacy Accept Hosted record (no `flow`, `sessionUrl` set)
   const leg = makeAnetFixture();
   await leg.service.start(anetInput());
   const row = leg.rows.attempts.saved.get("attempt-1001");
@@ -246,7 +255,7 @@ test("D7/D8/D16: AcceptUI.js cancels in 0s; pre-upgrade legacy Accept Hosted enf
   // Revisiting start returns existing token WITHOUT minting a replacement.
   const revisit = await leg.service.start(anetInput());
   assert.equal(revisit.formToken, "legacy-token-1234");
-  assert.equal(leg.anet.count("getHostedPaymentPageRequest"), 0);
+  assert.equal(leg.anet.count("getHostedPaymentPageRequest"), 1);
   // Cancel before 20m (900 + 300 = 1200s) refuses with PAYMENT_HELD.
   const early = await leg.service.cancel("attempt-1001");
   assert.deepEqual([early.cancelOutcome, early.reason], ["held", "PAYMENT_HELD"]);
@@ -344,4 +353,97 @@ test("D18: switching provider retains outgoing key with open work, auto-retires 
 
   // Sanity: Stripe event verification unused import avoided cleanly.
   assert.ok(stripeEvent("checkout.session.expired", { id: "cs_x" }));
+});
+
+// ---- Regression proofs for ClawSweeper findings (reconcile w/ active=null, overflow refusal, truncated scan, cancelled lost-create) ----
+
+test("D18 regression: reconcile drains retained accounts even when active is null", async () => {
+  const stripe = fakeStripe(() => NOW);
+  const rows = { attempts: fakeRows(), ledger: fakeRows(), operations: fakeRows(), cursors: fakeCursors() };
+  const storage = Object.fromEntries(Object.entries(rows).map(([k, v]) => [k, v.rows]));
+  const sKey = { provider: "stripe", key: TEST_KEY, mode: "test", accountId: ACCOUNT, ready: true, webhook: null, binding: await keyBinding(TEST_KEY, ACCOUNT) };
+  const svc = createDirectService({ storage, ring, now: () => NOW, keys: sKey, stripe: createStripeClient(stripe.fetch, TEST_KEY) });
+  await svc.start(startInput());
+  stripe.pay();
+  // Force attempt due now while active === null (store disconnected with draining key retained).
+  Object.assign(rows.attempts.saved.get("attempt-1001"), { dueAt: new Date(NOW).toISOString() });
+  const retired = [];
+  const res = await reconcile({
+    budget: createBudget(), storage: createBudget().storage(storage), fetch: createBudget().fetch(stripe.fetch), ring,
+    keys: null, draining: [sKey], retireDraining: async k => { retired.push(k); },
+    siteUrl: "https://shop.example", now: () => NOW, saveWebhook: async () => true,
+  });
+  assert.equal(res.summary.attempts, 1, "draining attempt must be processed even when active is null");
+  assert.equal(rows.attempts.saved.get("attempt-1001").status, "paid");
+  assert.ok(res.proofs.length >= 1, "signed capture proof must be emitted");
+  assert.equal(retired.length, 0, "unacked ledger proof keeps key retained");
+});
+
+test("D18 regression: 5th draining account is refused before dropping any retained key or webhook", async () => {
+  const stripe = fakeStripe(() => NOW);
+  const rows = { attempts: fakeRows(), ledger: fakeRows(), operations: fakeRows(), cursors: fakeCursors() };
+  const storage = Object.fromEntries(Object.entries(rows).map(([k, v]) => [k, v.rows]));
+  const mk = async (n) => {
+    const key = joined("sk", "test", `drain000${n}`);
+    const accountId = `acct_drain00${n}`;
+    stripe.accounts.set(key, { object: "account", id: accountId, charges_enabled: true, payouts_enabled: true, details_submitted: true, capabilities: { card_payments: "active" }, requirements: { currently_due: [], past_due: [], disabled_reason: null } });
+    return { provider: "stripe", key, mode: "test", accountId, ready: true, webhook: null, binding: await keyBinding(key, accountId) };
+  };
+  const [k1, k2, k3, k4, k5, k6] = await Promise.all([1, 2, 3, 4, 5, 6].map(mk));
+  const settings = memorySettings(serializeProviderKeys(k5, [k1, k2, k3, k4]));
+  // Give k5 an open attempt so switching to k6 would require retaining a 5th draining key.
+  const svc5 = createDirectService({ storage, ring, now: () => NOW, keys: k5, stripe: createStripeClient(stripe.fetch, k5.key) });
+  await svc5.start(startInput({ merchantAccountId: k5.accountId }));
+  const ctx = { settings, storage, site: { url: "https://shop.example" }, http: { fetch: stripe.fetch } };
+  const screen = await directScreen(ctx, { type: "form_submit", action_id: "save_stripe_key", values: { stripeKey: k6.key } });
+  assert.match(JSON.stringify(screen), /Too many draining accounts/);
+  const after = await readProviderKeys(settings);
+  assert.equal(after.active.accountId, k5.accountId, "active must stay k5");
+  assert.equal(after.draining.length, 4, "all 4 previously draining keys preserved");
+});
+
+test("D18 regression: truncated unfinishedWorkFor scan fails closed as unfinished", async () => {
+  const { unfinishedWorkFor } = await import("../src/direct/ledger.ts");
+  let page = 0;
+  const fakeTable = {
+    async query() {
+      page += 1;
+      return {
+        items: [{ data: { provider: "stripe", merchantAccountId: "acct_other", mode: "test" } }],
+        cursor: `next-${page}`,
+      };
+    },
+  };
+  const result = await unfinishedWorkFor(
+    { attempts: fakeTable, operations: fakeTable, ledger: fakeTable },
+    { provider: "stripe", merchantAccountId: "acct_target", mode: "test" },
+  );
+  assert.equal(result, true, "remaining cursor past bounded scan must return true");
+});
+
+test("D5 regression: cancelled lost-create Stripe attempt recovers read-only via findSession without re-minting", async () => {
+  const f = makeStripeFixture();
+  // First create succeeds on Stripe's side, then response is lost!
+  f.stripe.after = req => {
+    if (req.method === "POST" && req.path === "/v1/checkout/sessions") {
+      f.stripe.after = undefined;
+      throw new Error("connection dropped");
+    }
+  };
+  await f.service.start(startInput());
+  assert.equal(f.stripe.sessions.size, 1);
+  assert.equal(f.saved("attempts")[0].sessionId, null);
+  assert.ok(f.saved("attempts")[0].sentAt);
+  // Cancel marks cancelRequested=true AND keeps status="creating" (NOT stuck "held").
+  const cancelled = await f.service.cancel("attempt-1001");
+  assert.deepEqual([cancelled.cancelOutcome, f.saved("attempts")[0].status, f.saved("attempts")[0].cancelRequested], ["in_flight", "creating", true]);
+  // Subsequent verify recovers the original session read-only WITHOUT calling POST /v1/checkout/sessions again!
+  const createsBefore = f.stripe.count("POST", "/v1/checkout/sessions");
+  const recovered = await f.service.verify("attempt-1001");
+  assert.equal(f.stripe.count("POST", "/v1/checkout/sessions"), createsBefore, "must NEVER re-mint after cancel");
+  assert.equal(recovered.outcome, "open");
+  assert.ok(f.saved("attempts")[0].sessionId);
+  // Now cancel completes cleanly in 0s!
+  const done = await f.service.cancel("attempt-1001");
+  assert.equal(done.cancelOutcome, "expired-unpaid");
 });

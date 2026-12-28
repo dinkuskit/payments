@@ -59,13 +59,13 @@ or makes a new one. `webhookHealth` says how that went:
 | `none` | This store has no public HTTPS address |
 | `unknown` | The list of webhooks could not be read. Looked at again in an hour |
 
-## The pay page (`AcceptUI.js` SAQ-A lightbox & legacy drain)
+## The pay page (`AcceptUI.js` SAQ-A lightbox & `v0.7.0` compatibility)
 
-New checkouts use Authorize.net `AcceptUI.js` (SAQ-A lightbox). `settlement/start`
-saves the attempt with `flow: "accept_ui"` without minting an external
-`getHostedPaymentPageRequest` form token, auto-discovers `publicClientKey` via
-`getMerchantDetailsRequest` (lazily backfilled for pre-existing keys without
-changing `binding`), and answers:
+Callers that opt in by passing `flow: "accept_ui"` (or `instrument: "accept_ui"`)
+to `settlement/start` use Authorize.net `AcceptUI.js` (SAQ-A lightbox) without
+minting an external `getHostedPaymentPageRequest` form token, auto-discover
+`publicClientKey` via `getMerchantDetailsRequest` (lazily backfilled for
+pre-existing keys without changing `binding`), and receive:
 
 ```ts
 {
@@ -88,7 +88,10 @@ changing `binding`), and answers:
   the lease until full 3-list reconciliation on timeout.
 - `settlement/cancel` on `AcceptUI.js` attempts cancels immediately in `0s` when no submission is
   in-flight, held, or captured.
-- Pre-upgrade legacy Accept Hosted attempts (`sessionUrl` set, no `flow: "accept_ui"`) never mint
+- Existing `v0.7.0` consumers that omit `flow: "accept_ui"` continue to receive
+  `{ formToken, hostedUrl }` from the released Accept Hosted contract so Payments can
+  upgrade ahead of store pay pages safely.
+- Pre-upgrade legacy Accept Hosted attempts (`sessionUrl` set, no `flow`) never mint
   a replacement form token; `settlement/cancel` returns `PAYMENT_HELD` until
   `max(requestExpiresAt, sessionExpiresAt) + 300` seconds (`20m`) and an untruncated 3-list clean scan.
 

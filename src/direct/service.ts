@@ -89,12 +89,29 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
    * Returns the attempt, still claimed, or null once it was given back.
    */
   async function obtainSession(held: DirectAttemptRecord): Promise<DirectAttemptRecord | null> {
-    if (held.cancelRequested) {
-      if (!held.sentAt) await finish(held, null, { status: "not_created", reason: "cancelled_before_send" });
-      return null;
-    }
     // From here on the saved request ends too soon for Stripe to open a page from it.
     const tooLate = now() > (held.requestExpiresAt - STRIPE_MIN_PAGE_SECONDS) * 1000 + RETRY_MS;
+    if (held.cancelRequested) {
+      if (!held.sentAt) {
+        await finish(held, null, { status: "not_created", cancelRequested: true, reason: "cancelled_before_send" });
+        return null;
+      }
+      // Read-only recovery of a lost creation response: NEVER call `createSession` after cancellation.
+      let session: JsonRecord | null = null;
+      let reason = "create_unconfirmed";
+      try {
+        session = await findSession(held, held.sentAt);
+        if (!session && tooLate) {
+          await finish(held, null, { status: "not_created", cancelRequested: true, reason: "never_created" });
+          return null;
+        }
+      } catch (error) {
+        reason = failure(error);
+      }
+      if (session) return saveSession(held, session);
+      await finish(held, now() + RETRY_MS, { cancelRequested: true, reason });
+      return null;
+    }
     if (tooLate && !held.sentAt) {
       await finish(held, null, { status: "not_created", reason: "never_sent" });
       return null;
@@ -389,8 +406,9 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
           await finish(fenced, null, { status: "not_created", cancelRequested: true, reason: "cancelled_before_send" });
           return { ...result({ ...fenced, status: "not_created", reason: "cancelled_before_send" }), cancelOutcome: "not-created" };
         }
-        await finish(fenced, now() + RETRY_MS, { status: "held", cancelRequested: true, reason: "create_unconfirmed" });
-        return { ...result({ ...fenced, status: "held", reason: "create_unconfirmed" }, { outcome: "unknown" }), cancelOutcome: "in_flight" };
+        // Keep `status: "creating"` so verify/reconcile recover via read-only `findSession` while `cancelRequested` blocks any new mint.
+        await finish(fenced, now() + RETRY_MS, { status: "creating", cancelRequested: true, reason: "create_unconfirmed" });
+        return { ...result({ ...fenced, status: "creating", reason: "create_unconfirmed" }, { outcome: "unknown" }), cancelOutcome: "in_flight" };
       }
 
       let session: JsonRecord;

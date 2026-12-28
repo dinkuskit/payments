@@ -400,6 +400,8 @@ export async function unfinishedWorkFor(
       cursor = next;
       if (!cursor) break;
     }
+    // Fail closed: if rows remain past the bounded scan window, treat the account as still having unfinished work.
+    if (cursor) return true;
   }
   return false;
 }

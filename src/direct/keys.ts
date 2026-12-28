@@ -88,6 +88,16 @@ export const dedupeDraining = (keys: DirectKey[], active: DirectKey | null = nul
   return out;
 };
 
+/** True when retaining `outgoing` alongside `existing` (excluding `nextActive`) would exceed `MAX_DRAINING_KEYS`. */
+export const wouldOverflowDraining = (existing: DirectKey[], outgoing: DirectKey, nextActive: DirectKey | null = null): boolean => {
+  const seen = new Set<string>(nextActive ? [nextActive.binding] : []);
+  for (const key of existing) {
+    if (key.binding !== nextActive?.binding) seen.add(key.binding);
+  }
+  if (outgoing.binding !== nextActive?.binding) seen.add(outgoing.binding);
+  return seen.size > MAX_DRAINING_KEYS;
+};
+
 export const serializeProviderKeys = (active: DirectKey | null, draining: DirectKey[] = []): string =>
   JSON.stringify({ active, draining: dedupeDraining(draining, active) });
 

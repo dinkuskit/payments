@@ -556,6 +556,9 @@ export function createAnetService(options: CoreOptions & {
   async function start(input: unknown): Promise<AnetStartResult> {
     const { payment, successUrl: returnUrl, cancelUrl, startedAt, facts } = await core.readStart(input);
     const { id, storeId } = facts;
+    const rawInput = isRecord(input) ? input : {};
+    // Preserve the released v0.7.0 Accept Hosted contract unless the caller opts in to AcceptUI.js.
+    const wantAcceptUi = rawInput.flow === "accept_ui" || rawInput.instrument === "accept_ui";
     // Authorize.net's page sends the shopper back, and this plugin sends it only HTTPS addresses.
     if (![returnUrl, cancelUrl].every(url => url.startsWith("https:") && !url.includes("#"))) refuse("BAD_RETURN_URL");
     if (!keys.ready && !await attempts.get(id)) refuse("ACCOUNT_NOT_READY");
@@ -563,9 +566,9 @@ export function createAnetService(options: CoreOptions & {
     const shortRef = generateAuthorizeNetShortRef();
     const saved = await createAttempt(attempts, {
       ...facts,
-      flow: "accept_ui",
+      flow: wantAcceptUi ? "accept_ui" : "accept_hosted",
       invoiceRef: await buildAuthorizeNetInvoiceReference(storeId, shortRef).catch(() => refuse("BAD_REQUEST")),
-      // Everything the charge needs except the keys, which are added when it is sent.
+      // Everything the charge/form needs except the keys, which are added when it is sent.
       request: JSON.stringify({
         attemptId: id, siteId: storeId, shortRef, total: payment.total, tax: payment.pricing?.tax?.minor, returnUrl, cancelUrl, cardOnly: true,
       }),
@@ -575,8 +578,9 @@ export function createAnetService(options: CoreOptions & {
       assertBinding(row);
       if (saved.conflict) refuse("REQUEST_CHANGED");
     }
-    // D8/D16: pre-upgrade legacy Accept Hosted rows NEVER mint a replacement form token.
-    if (isLegacyHosted(row)) {
+    // D8/D16: pre-upgrade legacy Accept Hosted rows (no `flow`) NEVER mint a replacement form token.
+    const isPreUpgradeLegacy = row.flow === undefined && row.sessionUrl !== null;
+    if (isPreUpgradeLegacy) {
       if (ended(row)) return page(null, await check(row));
       return page(row, result(row));
     }
@@ -594,11 +598,33 @@ export function createAnetService(options: CoreOptions & {
         await releaseLease(attempts, held, now());
         return current(held);
       }
-      await ensureClientKey();
+      if (held.flow === "accept_ui") {
+        await ensureClientKey();
+        const sessionCreatedAt = Math.ceil(now() / 1000);
+        const progress = {
+          status: "open", flow: "accept_ui", sessionId: held.invoiceRef, sessionUrl: null,
+          sessionCreatedAt, sessionExpiresAt: held.requestExpiresAt, reason: null,
+        } as const;
+        const open = { ...held, ...progress };
+        if (!await finish(held, overdueAt(open), progress)) return reread(id);
+        return page(open, result(open));
+      }
+      // Released v0.7.0 Accept Hosted path for consumers that do not pass `flow: "accept_ui"`.
+      if (held.sessionId) {
+        let found: Found | undefined;
+        try { found = await lookup(held.invoiceRef, held.createdAt); } catch (error) { return tryLater(held, error); }
+        if (found.matches.length > 0 || !found.complete) return page(null, await sync(held, true, [], found));
+      }
+      let sessionId: string, sessionUrl: string;
+      try {
+        const { token } = await anet.createHostedPayment(JSON.parse(held.request) as Parameters<AnetClient["createHostedPayment"]>[0]);
+        sessionId = assertAcceptHostedToken(token);
+        sessionUrl = assertAcceptHostedFormUrl(anet.hosted, keys.mode);
+      } catch (error) { return tryLater(held, error); }
       const sessionCreatedAt = Math.ceil(now() / 1000);
       const progress = {
-        status: "open", flow: "accept_ui", sessionId: held.invoiceRef, sessionUrl: null,
-        sessionCreatedAt, sessionExpiresAt: held.requestExpiresAt, reason: null,
+        status: "open", flow: "accept_hosted", sentAt: held.sentAt ?? iso(now()), sessionId, sessionUrl, sessionCreatedAt,
+        sessionExpiresAt: sessionCreatedAt + AUTHORIZE_NET_FORM_TOKEN_SECONDS, reason: null,
       } as const;
       const open = { ...held, ...progress };
       if (!await finish(held, overdueAt(open), progress)) return reread(id);

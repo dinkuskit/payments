@@ -73,11 +73,11 @@ const settled = async options => {
 
 // ---- checkout ------------------------------------------------------------
 
-test("starting saves the attempt first, returns AcceptUI.js config without minting a hosted form token, and keeps session stable", async () => {
+test("starting with flow=accept_ui saves the attempt first, returns AcceptUI.js config without minting a hosted form token, and keeps session stable", async () => {
   const f = await store();
   let savedFirst;
   f.anet.before = request => { if (request.name === "getMerchantDetailsRequest") savedFirst = f.saved("attempts").length; };
-  const answer = await f.service.start(anetInput());
+  const answer = await f.service.start({ ...anetInput(), flow: "accept_ui" });
   assert.equal(savedFirst, 1);
   const [row] = f.saved("attempts");
   assert.match(row.invoiceRef, /^[0-9a-f]{8}\.[0-9A-Za-z]{11}$/);
@@ -94,29 +94,29 @@ test("starting saves the attempt first, returns AcceptUI.js config without minti
   assert.deepEqual(answer.session, { sessionId: row.invoiceRef, redirectUrl: null, createdAt: NOW / 1000, expiresAt: NOW / 1000 + 1845 });
   // The saved request holds no key.
   for (const secret of Object.values(secrets)) assert.equal(JSON.stringify(row).includes(secret), false);
-  assert.deepEqual(await f.service.start(anetInput()), answer);
+  assert.deepEqual(await f.service.start({ ...anetInput(), flow: "accept_ui" }), answer);
   assert.equal(f.anet.tokens.length, 0);
 });
 
 test("live mode uses only the live hosts and live AcceptUI.js script URL, and only the exact word turns it on", async () => {
   const f = await store({ mode: "live" });
   f.anet.accounts.set(LOGIN, { transactionKey: TRANSACTION_KEY, mode: "live", gatewayId: MERCHANT });
-  const answer = await f.service.start(anetInput({ mode: "live" }));
+  const answer = await f.service.start({ ...anetInput({ mode: "live" }), flow: "accept_ui" });
   assert.equal(answer.acceptUi?.scriptUrl, "https://js.authorize.net/v3/AcceptUI.js");
   assert.ok(f.anet.requests.every(request => request.mode === "live"));
   const near = await store({ mode: "Live" });
-  await near.service.start(anetInput({ mode: "Live" })).catch(() => {});
+  await near.service.start({ ...anetInput({ mode: "Live" }), flow: "accept_ui" }).catch(() => {});
   assert.ok(near.anet.requests.every(request => request.mode === "test"));
 });
 
 test("AcceptUI.js start never mints an external hosted form token even across revisits and list failures", async () => {
   const f = await store();
-  const first = await f.service.start(anetInput());
+  const first = await f.service.start({ ...anetInput(), flow: "accept_ui" });
   assert.equal(first.formToken, null);
   assert.ok(first.acceptUi?.clientKey);
 
   f.at.now += 14 * MINUTE;
-  const second = await f.service.start(anetInput());
+  const second = await f.service.start({ ...anetInput(), flow: "accept_ui" });
   assert.deepEqual(second.session, first.session);
   assert.deepEqual(second.acceptUi, first.acceptUi);
   assert.equal(f.anet.count("getHostedPaymentPageRequest"), 0);
@@ -129,17 +129,17 @@ test("once a payment has the reference, expired-window revisit never mints a hos
     ["paid and settled", f => { f.anet.pay(); f.at.now += 1000; f.anet.settle(); }, "paid"],
   ]) {
     const f = await store();
-    await f.service.start(anetInput());
+    await f.service.start({ ...anetInput(), flow: "accept_ui" });
     act(f);
     f.at.now += 31 * MINUTE;
-    const answer = await f.service.start(anetInput());
+    const answer = await f.service.start({ ...anetInput(), flow: "accept_ui" });
     assert.deepEqual([answer.outcome, answer.formToken, answer.events, f.anet.tokens.length], [outcome, null, [], 0], what);
   }
 });
 
 test("an AcceptUI.js checkout nobody paid ends only after the request window and settle margin with every list read to its end", async () => {
   const f = await store();
-  await f.service.start(anetInput());
+  await f.service.start({ ...anetInput(), flow: "accept_ui" });
   f.at.now = NOW + 31 * MINUTE;
   // Still inside the 5-minute settle margin.
   assert.equal((await f.service.verify(id)).outcome, "unknown");
@@ -157,7 +157,7 @@ test("an AcceptUI.js checkout nobody paid ends only after the request window and
 test("an AcceptUI.js attempt whose merchant discovery fails still opens and expires cleanly without minting a hosted token", async () => {
   const f = await store();
   f.anet.before = lose;
-  const first = await f.service.start(anetInput());
+  const first = await f.service.start({ ...anetInput(), flow: "accept_ui" });
   assert.deepEqual([first.outcome, first.formToken, first.acceptUi], ["open", null, null]);
   f.anet.before = undefined;
   f.at.now += 37 * MINUTE;
@@ -210,10 +210,10 @@ test("a payment is found by its reference: unsettled, on a later page, held, or 
 
 test("a list too long to finish never reads as nobody paid", async () => {
   const f = await store();
-  await f.service.start(anetInput());
+  await f.service.start({ ...anetInput(), flow: "accept_ui" });
   for (let index = 0; index < 2100; index += 1) f.anet.add({ invoice: "other", submittedAt: f.at.now + 1000 });
   f.at.now += 20 * MINUTE;
-  assert.deepEqual([(await f.service.start(anetInput())).formToken, f.anet.tokens.length], [null, 0]);
+  assert.deepEqual([(await f.service.start({ ...anetInput(), flow: "accept_ui" })).formToken, f.anet.tokens.length], [null, 0]);
   f.at.now += HOUR;
   const answer = await f.service.verify(id);
   assert.deepEqual([answer.outcome, answer.reason], ["review", "lookup_incomplete"], "a person has to look");
@@ -625,13 +625,13 @@ test("a payment of another amount stays in review once voided, and its refund is
 
 test("a second tab that asks while the first holds a creating attempt is told to ask again", async () => {
   const f = await store();
-  await f.service.start(anetInput());
+  await f.service.start({ ...anetInput(), flow: "accept_ui" });
   // Simulate a `creating` attempt still leased by another worker.
   Object.assign(f.rows.attempts.saved.get(id), { status: "creating", sessionId: null, sessionExpiresAt: null, leaseUntil: f.at.now + 30_000, leaseOwner: "worker-first" });
-  const told = await f.service.start(anetInput());
+  const told = await f.service.start({ ...anetInput(), flow: "accept_ui" });
   assert.deepEqual([told.outcome, told.reason, told.formToken, told.more, f.anet.tokens.length], ["unknown", "busy", null, true, 0]);
   f.at.now += 31_000;
-  assert.ok((await f.service.start(anetInput())).acceptUi?.clientKey);
+  assert.ok((await f.service.start({ ...anetInput(), flow: "accept_ui" })).acceptUi?.clientKey);
 });
 
 test("every list is read, held first, so no payment hides behind another or slips between two lists", async () => {
@@ -933,13 +933,13 @@ test("a list that counts what it does not show is an error, not nobody paid", as
 
 test("an account put in Test Mode hands out no AcceptUI config, not even for an open attempt, and what is open can still be checked", async () => {
   const f = await store();
-  const first = await f.service.start(anetInput());
+  const first = await f.service.start({ ...anetInput(), flow: "accept_ui" });
   assert.ok(first.acceptUi?.clientKey);
   const facts = { provider: "authorize_net", mode: "test", merchantId: MERCHANT, ...secrets };
   const off = createAnetService({ storage: f.storage, ring, now: () => f.at.now, anet: createAnetClient(f.anet.fetch, facts), keys: { ...facts, ready: false, webhook: null, binding: "" } });
-  assert.deepEqual([(await off.start(anetInput())).formToken, (await off.start(anetInput())).acceptUi], [null, null]);
+  assert.deepEqual([(await off.start({ ...anetInput(), flow: "accept_ui" })).formToken, (await off.start({ ...anetInput(), flow: "accept_ui" })).acceptUi], [null, null]);
   f.at.now += 16 * MINUTE;
-  assert.deepEqual([(await off.start(anetInput())).acceptUi, f.anet.tokens.length], [null, 0]);
+  assert.deepEqual([(await off.start({ ...anetInput(), flow: "accept_ui" })).acceptUi, f.anet.tokens.length], [null, 0]);
   f.anet.pay();
   assert.equal((await off.verify(id)).outcome, "paid");
 });

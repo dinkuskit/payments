@@ -143,31 +143,31 @@ export async function reconcile(options: ReconcileOptions): Promise<ReconcileRes
   };
 
   let webhookHealth: ReconcileResult["webhookHealth"];
-  if (keys && fetch) {
+  const drainingList = options.draining ?? [];
+  if ((keys || drainingList.length > 0) && fetch) {
     // With no calls left, the one refused here looks like an unreachable provider to whoever made it. Nothing failed: the next tick makes it.
     const onFailure = (code: string) => { if (!budget.exhausted()) tick.problem ??= code; };
     const makeServiceFor = (k: DirectKey) => k.provider === "stripe"
       ? { ...createDirectService({ storage, ring, now, newId, onFailure, keys: k, stripe: createStripeClient(fetch, k.key) }), provider: "stripe" as const }
       : { ...createAnetService({ storage, ring, now, newId, onFailure, keys: k, anet: createAnetClient(fetch, k) }), provider: "authorize_net" as const };
-    const drainingList = options.draining ?? [];
     const drainingMatch = (row: { provider: string; mode: string; merchantAccountId: string }) =>
       drainingList.find(k => {
         const id = keyIdentity(k);
         return id.provider === row.provider && id.mode === row.mode && id.merchantAccountId === row.merchantAccountId;
       });
-    const service = makeServiceFor(keys);
-    const { account } = service.core;
-    const id = `${account.provider}:${account.accountId}:${account.mode}`;
-    const saved = await cursors.getVersioned(id);
+    const service = keys ? makeServiceFor(keys) : null;
+    const account = service?.core.account ?? null;
+    const cursorKey = account ? `${account.provider}:${account.accountId}:${account.mode}` : `draining:${keyIdentity(drainingList[0]).provider}:${keyIdentity(drainingList[0]).merchantAccountId}:${keyIdentity(drainingList[0]).mode}`;
+    const saved = await cursors.getVersioned(cursorKey);
     const state = readState(saved?.value.value);
 
     /** Work on one claimed row, routing draining rows to their matching draining key (D18). */
     const carefully = async <T extends LeasedRecord & { id: string; provider: string; mode: string; merchantAccountId: string }>(
       rows: RowStore<T>, held: T, work: (svc: ReturnType<typeof makeServiceFor>) => Promise<void>,
     ) => {
-      const sameActive = held.provider === account.provider && held.mode === account.mode && held.merchantAccountId === account.accountId;
+      const sameActive = account !== null && held.provider === account.provider && held.mode === account.mode && held.merchantAccountId === account.accountId;
       const drainKey = sameActive ? undefined : drainingMatch(held);
-      const targetSvc = sameActive ? service : drainKey ? makeServiceFor(drainKey) : null;
+      const targetSvc = sameActive && service ? service : drainKey ? makeServiceFor(drainKey) : null;
       if (!targetSvc) {
         await rescheduleDue(rows, held, now() + HOUR_MS, now());
         return;
@@ -185,6 +185,7 @@ export async function reconcile(options: ReconcileOptions): Promise<ReconcileRes
 
     const lanes: Record<Lane, () => Promise<void>> = {
       async poll() {
+        if (!service) return;
         if (service.provider === "stripe") {
           state.events ??= newEventCursor(now());
           await pollEvents(tick, state.events, service.stripe, service.core);
@@ -222,7 +223,8 @@ export async function reconcile(options: ReconcileOptions): Promise<ReconcileRes
 
     /** Whether a lane there is no room for has work waiting: calling again for nothing would never end. */
     const waits = async (lane: Lane) => {
-      if (lane === "poll" || !budget.room(1)) return true;
+      if (lane === "poll") return service !== null;
+      if (!budget.room(1)) return true;
       const query = { where: { dueAt: { lte: iso(now()) } }, orderBy: { dueAt: "asc" as const }, limit: 5 };
       const { items } = await (lane === "attempts" ? attempts : operations).query(query);
       return items.some(({ data }) => data.leaseUntil < now());
@@ -232,6 +234,7 @@ export async function reconcile(options: ReconcileOptions): Promise<ReconcileRes
     budget.reserve(SAVE_CALLS + (state.turn % 4 === 3 ? 0 : FLUSH_CALLS));
     for (let place = 0; place < LANES.length; place += 1) {
       const lane = LANES[(state.turn + place) % LANES.length];
+      if (lane === "poll" && !service) continue;
       try {
         if (place === 0 || budget.room(NEEDS[lane])) await lanes[lane]();
         else tick.more ||= await waits(lane);
@@ -246,7 +249,7 @@ export async function reconcile(options: ReconcileOptions): Promise<ReconcileRes
     // The slower of two ticks loses this, and with it only its place: what it found is already saved.
     budget.reserve(0);
     try {
-      await cursors.compareAndSet(id, saved?.revision ?? null, { value: JSON.stringify(state), updatedAt: iso(now()) });
+      await cursors.compareAndSet(cursorKey, saved?.revision ?? null, { value: JSON.stringify(state), updatedAt: iso(now()) });
     } catch (error) { tick.problem ??= problemCode(error); }
   }
 
