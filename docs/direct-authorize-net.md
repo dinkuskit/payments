@@ -153,8 +153,9 @@ back.
 | Void | The status is read first, then it is asked for again. It can happen only once |
 | Refund | **Never sent again.** It is looked for by its own reference. Not found after 15 minutes, it goes to `review`: check the Merchant Interface before refunding by hand |
 
-Before a refund that had to wait is sent, Payments looks for one made by hand since
-the command: on record, among what hasn't settled, and in the batches settled since.
+Before retrying a refund that had to wait for settlement or a failed payment
+lookup, Payments looks for one made by hand since the command: on record,
+among what hasn't settled, and in the batches settled since.
 If there is one, ours goes to `review` with the reason `refunded_by_hand` instead of
 giving the money back twice. If that is too much to read in one call, it waits
 another hour (`refunds_unread`).
