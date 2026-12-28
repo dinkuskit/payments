@@ -1,11 +1,15 @@
 import type { PluginContext, UpdateIfArgs, UpdateIfResult } from "emdash/plugin";
 import { financialEventEvidence, settlementIdentity } from "./evidence.js";
 import {
+  DIRECT_ATTEMPT_FLOWS,
   DIRECT_ATTEMPT_STATUSES,
   REVERSAL_OPERATION_STATUSES,
   REVERSAL_OPERATION_TYPES,
   type CursorRecord,
+  type DirectAttemptFlow,
   type DirectAttemptRecord,
+  type DirectMode,
+  type DirectProvider,
   type FinancialEventEvidence,
   type LeasedRecord,
   type ReversalOperationRecord,
@@ -164,6 +168,8 @@ export interface NewAttempt extends SettlementIdentity {
   requestExpiresAt: number;
   /** Epoch ms of the first check with the provider. */
   dueAt: number;
+  /** Optional flow selector (`accept_ui` for AcceptUI.js SAQ-A lightbox attempts). */
+  flow?: DirectAttemptFlow;
 }
 
 /** Save an attempt before asking the provider for anything. Throws `duplicate_reference` if another attempt has its `invoiceRef`. */
@@ -172,12 +178,13 @@ export async function createAttempt(
   facts: NewAttempt,
   now: number,
 ): Promise<CreateResult<DirectAttemptRecord>> {
-  const { id, invoiceRef, fingerprint, request, requestExpiresAt, dueAt } = facts;
+  const { id, invoiceRef, fingerprint, request, requestExpiresAt, dueAt, flow } = facts;
   requireRecord(isId(id) && hasText(invoiceRef) && hasText(fingerprint) && hasText(request) && isCount(requestExpiresAt));
+  requireRecord(flow === undefined || DIRECT_ATTEMPT_FLOWS.includes(flow));
   const record: DirectAttemptRecord = {
     ...chargeIdentity(facts), ...newLease(dueAt, now), id, invoiceRef, fingerprint, request, requestExpiresAt,
     sentAt: null, sessionId: null, sessionUrl: null, sessionCreatedAt: null, sessionExpiresAt: null,
-    paymentId: null, status: "creating", reason: null,
+    paymentId: null, ...(flow ? { flow } : {}), status: "creating", reason: null,
   };
   return createOnce(attempts, record, [...IDENTITY_FIELDS, "fingerprint"], "invoiceRef");
 }
@@ -356,17 +363,46 @@ const unleased = (now: number): Partial<LeasedRecord> => {
 export type Progress<T> =
   T extends ReversalOperationRecord ? Partial<Pick<ReversalOperationRecord, "status" | "providerOpId" | "sentAt" | "reason">>
   : T extends DirectAttemptRecord ? Partial<Pick<DirectAttemptRecord,
-      "status" | "paymentId" | "sentAt" | "sessionId" | "sessionUrl" | "sessionCreatedAt" | "sessionExpiresAt" | "scannedTo" | "reason">>
+      "status" | "paymentId" | "sentAt" | "sessionId" | "sessionUrl" | "sessionCreatedAt" | "sessionExpiresAt" | "scannedTo" | "cancelRequested" | "flow" | "inFlightSubmission" | "reason">>
   : Record<string, never>;
 
 type FieldChecks = Record<string, (value: unknown) => boolean>;
 const isTextOrNull = (value: unknown) => value === null || hasText(value);
 const isStatusIn = (statuses: readonly string[]) => (value: unknown) => hasText(value) && statuses.includes(value);
 const isCountOrNull = (value: unknown) => value === null || isCount(value);
+const isSubmissionOrNull = (value: unknown) => value === null || (
+  typeof value === "object" && hasText((value as { id?: unknown }).id) && hasText((value as { sentAt?: unknown }).sentAt)
+);
 const ATTEMPT_PROGRESS: FieldChecks = {
   status: isStatusIn(DIRECT_ATTEMPT_STATUSES), paymentId: isTextOrNull, sentAt: isTextOrNull, sessionId: isTextOrNull,
-  sessionUrl: isTextOrNull, sessionCreatedAt: isCountOrNull, sessionExpiresAt: isCountOrNull, scannedTo: isCount, reason: isTextOrNull,
+  sessionUrl: isTextOrNull, sessionCreatedAt: isCountOrNull, sessionExpiresAt: isCountOrNull, scannedTo: isCount,
+  cancelRequested: value => typeof value === "boolean",
+  flow: isStatusIn(DIRECT_ATTEMPT_FLOWS),
+  inFlightSubmission: isSubmissionOrNull,
+  reason: isTextOrNull,
 };
+
+/**
+ * Account-scoped check for open attempts, reversal operations, or unacked ledger
+ * rows matching `{ provider, merchantAccountId, mode }` with `dueAt <= "9999"`.
+ */
+export async function unfinishedWorkFor(
+  storage: Pick<DirectStorage, "attempts" | "operations" | "ledger">,
+  identity: { provider: DirectProvider; merchantAccountId: string; mode: DirectMode },
+): Promise<boolean> {
+  const matches = (row: SettlementIdentity) =>
+    row.provider === identity.provider && row.merchantAccountId === identity.merchantAccountId && row.mode === identity.mode;
+  for (const rows of [storage.attempts, storage.operations, storage.ledger] as Array<RowStore<SettlementIdentity & LeasedRecord>>) {
+    let cursor: string | undefined;
+    for (let page = 0; page < 5; page += 1) {
+      const { items, cursor: next } = await rows.query({ where: { dueAt: { lte: "9999" } }, limit: PAGE, ...(cursor ? { cursor } : {}) });
+      if (items.some(({ data }) => matches(data))) return true;
+      cursor = next;
+      if (!cursor) break;
+    }
+  }
+  return false;
+}
 const REVERSAL_PROGRESS: FieldChecks = {
   status: isStatusIn(REVERSAL_OPERATION_STATUSES), providerOpId: isTextOrNull, sentAt: isTextOrNull, reason: isTextOrNull,
 };

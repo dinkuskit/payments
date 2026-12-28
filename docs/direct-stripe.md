@@ -80,6 +80,8 @@ person reach a private route, so a call with nobody is the store's own code.
 | --- | --- | --- |
 | `settlement/start` | `{ lock, successUrl, cancelUrl }` | Saves the attempt, then opens one Stripe page for it |
 | `settlement/verify` | `{ attemptId }` | Reads the payment, its refunds and its disputes from Stripe, and records them |
+| `settlement/cancel` | `{ attemptId }` | CAS-sets `cancelRequested = true`, reads session, expires only when `open` and not `processing`/`requires_action`, and re-reads terminal `expired-unpaid` in `0s` |
+| `settlement/submit` | Authorize.net `AcceptUI.js` only | Refused with `BAD_REQUEST` for Stripe attempts |
 | `settlement/webhook` | The raw request body as bytes, with the `stripe-signature` header | Checks the signature, then does what `verify` does |
 | `settlement/reverse` | `{ commandId, attemptId, amountMinor }` | Refunds once per `commandId` |
 | `settlement/reconcile` | nothing | One tick of the schedule, see [below](#the-schedule-settlementreconcile) |

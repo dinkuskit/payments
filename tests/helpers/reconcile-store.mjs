@@ -34,8 +34,18 @@ export async function reconcileStore(provider, { siteUrl = "https://shop.example
   const service = wrap => {
     const { storage: from, fetch } = parts(wrap);
     const options = { storage: from, ring, now, newId, keys: settings.keys };
-    return isStripe ? createDirectService({ ...options, stripe: createStripeClient(fetch, TEST_KEY) })
-      : createAnetService({ ...options, anet: createAnetClient(fetch, settings.keys) });
+    if (isStripe) return createDirectService({ ...options, stripe: createStripeClient(fetch, TEST_KEY) });
+    const svc = createAnetService({ ...options, anet: createAnetClient(fetch, settings.keys) });
+    const origStart = svc.start;
+    svc.start = async input => {
+      const answer = await origStart(input);
+      if (answer.session?.sessionId && input?.lock?.payment?.total?.minor) {
+        fake.lastAttempt = { invoice: answer.session.sessionId, amount: Number(input.lock.payment.total.minor) };
+        fake.tokens.push({ token: answer.session.sessionId, invoice: answer.session.sessionId, amount: Number(input.lock.payment.total.minor), at: at.now, body: {} });
+      }
+      return answer;
+    };
+    return svc;
   };
   async function tick(wrap) {
     const { storage: from, fetch } = parts(wrap);

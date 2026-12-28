@@ -1,14 +1,21 @@
 import type { PluginContext } from "emdash/plugin";
-import { createAnetClient, createAnetService } from "./anet.js";
+import { createAnetClient, createAnetService, ANET_WEBHOOK_PATH } from "./anet.js";
 import { BudgetError, createBudget, type Budget } from "./budget.js";
 import { afterItsBeginning, backoff, iso, LEASE_MS, signEvent, type AttemptResult, type SignedEvent } from "./core.js";
 import { HOST_PROOF_KEY_SETTING, parseHostProofKeyRing } from "./evidence.js";
-import { PROVIDER_KEYS_SETTING, readProviderKeys, type AnetKeys, type StripeKeys } from "./keys.js";
 import {
-  claimDueAttempts, claimDueLedgerEvents, claimDueOperations, directStorage, QUERY_VALUES, rescheduleDue, type DirectStorage, type RowStore,
+  keyIdentity, PROVIDER_KEYS_SETTING, readProviderKeys, sameAccountIdentity, serializeProviderKeys,
+  type AnetKeys, type DirectKey, type StripeKeys,
+} from "./keys.js";
+import {
+  claimDueAttempts, claimDueLedgerEvents, claimDueOperations, directStorage, QUERY_VALUES, rescheduleDue, unfinishedWorkFor,
+  type DirectStorage, type RowStore,
 } from "./ledger.js";
 import { createDirectService } from "./service.js";
-import { createStripeClient, disputeKinds, isRecord, StripeError, type JsonRecord, type StripeClient, type StripeFetch } from "./stripe.js";
+import {
+  createStripeClient, disputeKinds, isRecord, publicWebhookUrl, StripeError, STRIPE_WEBHOOK_PATH,
+  type JsonRecord, type StripeClient, type StripeFetch,
+} from "./stripe.js";
 import { createSweep, newSweepCursor, problemCode, type SweepCursor, type WebhookHealth } from "./sweep.js";
 import type { DirectAttemptRecord, DirectProvider, HostProofKeyRing, LeasedRecord } from "./types.js";
 
@@ -81,6 +88,10 @@ export interface ReconcileOptions {
   fetch: StripeFetch | null;
   ring: HostProofKeyRing;
   keys: StripeKeys | AnetKeys | null;
+  /** Outgoing keys retained while draining open attempts, operations, or ledger rows (D18). */
+  draining?: DirectKey[];
+  /** Remove a draining key whose open work reached zero (and delete its webhook if owned and not shared with `active`). */
+  retireDraining?: (key: DirectKey) => Promise<void>;
   siteUrl: string;
   /** Save a replaced or lost webhook with the keys. False if the keys were changed meanwhile. */
   saveWebhook: (webhook: AnetKeys["webhook"]) => Promise<boolean>;
@@ -135,24 +146,33 @@ export async function reconcile(options: ReconcileOptions): Promise<ReconcileRes
   if (keys && fetch) {
     // With no calls left, the one refused here looks like an unreachable provider to whoever made it. Nothing failed: the next tick makes it.
     const onFailure = (code: string) => { if (!budget.exhausted()) tick.problem ??= code; };
-    const service = keys.provider === "stripe"
-      ? { ...createDirectService({ storage, ring, now, newId, onFailure, keys, stripe: createStripeClient(fetch, keys.key) }), provider: "stripe" as const }
-      : { ...createAnetService({ storage, ring, now, newId, onFailure, keys, anet: createAnetClient(fetch, keys) }), provider: "authorize_net" as const };
+    const makeServiceFor = (k: DirectKey) => k.provider === "stripe"
+      ? { ...createDirectService({ storage, ring, now, newId, onFailure, keys: k, stripe: createStripeClient(fetch, k.key) }), provider: "stripe" as const }
+      : { ...createAnetService({ storage, ring, now, newId, onFailure, keys: k, anet: createAnetClient(fetch, k) }), provider: "authorize_net" as const };
+    const drainingList = options.draining ?? [];
+    const drainingMatch = (row: { provider: string; mode: string; merchantAccountId: string }) =>
+      drainingList.find(k => {
+        const id = keyIdentity(k);
+        return id.provider === row.provider && id.mode === row.mode && id.merchantAccountId === row.merchantAccountId;
+      });
+    const service = makeServiceFor(keys);
     const { account } = service.core;
     const id = `${account.provider}:${account.accountId}:${account.mode}`;
     const saved = await cursors.getVersioned(id);
     const state = readState(saved?.value.value);
 
-    /** Work on one claimed row. A row that can't be worked on is put off, so it never blocks the ones behind it. */
+    /** Work on one claimed row, routing draining rows to their matching draining key (D18). */
     const carefully = async <T extends LeasedRecord & { id: string; provider: string; mode: string; merchantAccountId: string }>(
-      rows: RowStore<T>, held: T, work: () => Promise<void>,
+      rows: RowStore<T>, held: T, work: (svc: ReturnType<typeof makeServiceFor>) => Promise<void>,
     ) => {
-      // It belongs to an account this store used before, and only that account's key can finish it.
-      if (held.provider !== account.provider || held.mode !== account.mode || held.merchantAccountId !== account.accountId) {
+      const sameActive = held.provider === account.provider && held.mode === account.mode && held.merchantAccountId === account.accountId;
+      const drainKey = sameActive ? undefined : drainingMatch(held);
+      const targetSvc = sameActive ? service : drainKey ? makeServiceFor(drainKey) : null;
+      if (!targetSvc) {
         await rescheduleDue(rows, held, now() + HOUR_MS, now());
         return;
       }
-      try { await work(); } catch (error) {
+      try { await work(targetSvc); } catch (error) {
         if (error instanceof BudgetError) throw error;
         tick.problem ??= problemCode(error);
         // The lease was given back with the error, and the row is still due.
@@ -178,8 +198,8 @@ export async function reconcile(options: ReconcileOptions): Promise<ReconcileRes
         do {
           const [held] = await claimDueAttempts(attempts, claim());
           if (!held) return;
-          await carefully(attempts, held, async () => {
-            const { outcome, attemptId, orderId, lockVersion }: AttemptResult = await service.resumeAttempt(held);
+          await carefully(attempts, held, async svc => {
+            const { outcome, attemptId, orderId, lockVersion }: AttemptResult = await svc.resumeAttempt(held);
             counts.attempts += 1;
             if (outcome === "expired-unpaid" || outcome === "not-created") tick.ended.push({ attemptId, orderId, lockVersion, outcome });
           });
@@ -191,10 +211,10 @@ export async function reconcile(options: ReconcileOptions): Promise<ReconcileRes
         if (!held) return;
         // One a tick; another may be due.
         tick.more = true;
-        await carefully(operations, held, async () => {
+        await carefully(operations, held, async svc => {
           const attempt = await attempts.get(held.attemptId);
           if (!attempt) throw new Error("attempt_missing");
-          await service.resumeReversal(held, attempt);
+          await svc.resumeReversal(held, attempt);
           counts.reversals += 1;
         });
       },
@@ -228,6 +248,21 @@ export async function reconcile(options: ReconcileOptions): Promise<ReconcileRes
     try {
       await cursors.compareAndSet(id, saved?.revision ?? null, { value: JSON.stringify(state), updatedAt: iso(now()) });
     } catch (error) { tick.problem ??= problemCode(error); }
+  }
+
+  // Auto-retire any draining key with zero open work remaining (D18).
+  if (options.draining?.length && options.retireDraining && budget.room(5)) {
+    for (const drainKey of options.draining) {
+      if (!budget.room(5)) { tick.more = true; break; }
+      try {
+        if (!await unfinishedWorkFor(storage, keyIdentity(drainKey))) {
+          await options.retireDraining(drainKey);
+        }
+      } catch (error) {
+        if (error instanceof BudgetError) { tick.more = true; break; }
+        tick.problem ??= problemCode(error);
+      }
+    }
   }
 
   const proofs: SignedEvent[] = [];
@@ -404,12 +439,37 @@ export async function runReconcile(ctx: Pick<PluginContext, "settings" | "storag
   const { settings, http } = ctx;
   const saved = await readProviderKeys({ getVersioned: budget.counted(settings.getVersioned) as typeof settings.getVersioned });
   const ring = parseHostProofKeyRing(await budget.counted((key: string) => settings.get<string>(key))(HOST_PROOF_KEY_SETTING) ?? "");
-  const keys = saved.state === "saved" ? saved.keys : null;
+  const active = saved.state === "saved" ? saved.active : null;
+  const draining = saved.state === "saved" || saved.state === "draining" ? saved.draining : [];
+  const countedFetch = http ? budget.fetch((url, init) => http.fetch(url, init)) : null;
+
+  const retireDraining = async (key: DirectKey) => {
+    if (saved.state !== "saved" && saved.state !== "draining") return;
+    const nextDraining = draining.filter(item => item.binding !== key.binding);
+    const updated = await budget.counted((value: string) =>
+      settings.compareAndSet(PROVIDER_KEYS_SETTING, saved.revision, value))(serializeProviderKeys(active, nextDraining));
+    if (!updated.applied || !countedFetch) return;
+    const sharedWithActive = active !== null && sameAccountIdentity(keyIdentity(active), keyIdentity(key));
+    if (sharedWithActive) return;
+    const ours = (path: string) => key.webhook?.url && key.webhook.url === publicWebhookUrl(ctx.site.url, path);
+    try {
+      if (key.provider === "stripe" && key.webhook?.endpointId && ours(STRIPE_WEBHOOK_PATH)) {
+        await createStripeClient(countedFetch, key.key).deleteWebhook(key.webhook.endpointId);
+      } else if (key.provider === "authorize_net" && key.webhook && ours(ANET_WEBHOOK_PATH)) {
+        await createAnetClient(countedFetch, key).webhooks("DELETE", key.webhook.webhookId);
+      }
+    } catch { /* Webhook cleanup failure never blocks retirement; settings already dropped the draining key. */ }
+  };
+
   return reconcile({
-    budget, ring, keys, siteUrl: ctx.site.url,
+    budget, ring, keys: active, draining, retireDraining, siteUrl: ctx.site.url,
     storage: budget.storage(directStorage(ctx.storage)),
-    fetch: http ? budget.fetch((url, init) => http.fetch(url, init)) : null,
-    saveWebhook: async webhook => (await budget.counted((value: string) =>
-      settings.compareAndSet(PROVIDER_KEYS_SETTING, saved.revision, value))(JSON.stringify({ ...keys, webhook }))).applied,
+    fetch: countedFetch,
+    saveWebhook: async webhook => {
+      if (saved.state !== "saved") return false;
+      const nextActive = { ...saved.active, webhook } as DirectKey;
+      return (await budget.counted((value: string) =>
+        settings.compareAndSet(PROVIDER_KEYS_SETTING, saved.revision, value))(serializeProviderKeys(nextActive, draining))).applied;
+    },
   });
 }

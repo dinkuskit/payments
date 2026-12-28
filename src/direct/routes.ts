@@ -3,7 +3,10 @@ import { AuthorizeNetError } from "../authorize-net/checkout.js";
 import { AuthorizeNetWebhookError } from "../authorize-net/webhook.js";
 import { anetCode, createAnetClient, createAnetService, verifyAnetEvent } from "./anet.js";
 import { HOST_PROOF_KEY_SETTING, HostProofError, parseHostProofKeyRing } from "./evidence.js";
-import { readProviderKeys, type AnetKeys, type StripeKeys } from "./keys.js";
+import {
+  allSavedKeys, findKeyForIdentity, PROVIDER_KEYS_SETTING, readProviderKeys, serializeProviderKeys,
+  type AnetKeys, type DirectKey, type SavedKeys, type StripeKeys,
+} from "./keys.js";
 import { DirectLedgerError, directStorage } from "./ledger.js";
 import { runReconcile } from "./reconcile.js";
 import { acknowledge, createDirectService, SettlementRefusal } from "./service.js";
@@ -43,10 +46,17 @@ const storeOnly = (work: (routeCtx: RouteContext, ctx: Context) => Promise<unkno
     }
   };
 
-async function savedKeys(ctx: Context): Promise<StripeKeys | AnetKeys> {
+async function readSaved(ctx: Context): Promise<Extract<SavedKeys, { state: "saved" | "draining" }>> {
   const saved = await readProviderKeys(ctx.settings);
-  if (saved.state !== "saved") throw new SettlementRefusal(saved.state === "none" ? "NOT_CONNECTED" : "KEYS_UNREADABLE");
-  return saved.keys;
+  if (saved.state === "none") throw new SettlementRefusal("NOT_CONNECTED");
+  if (saved.state === "invalid") throw new SettlementRefusal("KEYS_UNREADABLE");
+  return saved;
+}
+
+async function activeKeys(ctx: Context): Promise<{ saved: Extract<SavedKeys, { state: "saved" }>; keys: DirectKey }> {
+  const saved = await readSaved(ctx);
+  if (saved.state !== "saved") throw new SettlementRefusal("NOT_CONNECTED");
+  return { saved, keys: saved.active };
 }
 
 async function parts(ctx: Context) {
@@ -61,14 +71,36 @@ async function stripeService(ctx: Context, keys: StripeKeys) {
   const { options, fetch } = await parts(ctx);
   return createDirectService({ ...options, keys, stripe: createStripeClient(fetch, keys.key) });
 }
-async function anetService(ctx: Context, keys: AnetKeys) {
+async function anetService(ctx: Context, keys: AnetKeys, saved?: Extract<SavedKeys, { state: "saved" | "draining" }>) {
   const { options, fetch } = await parts(ctx);
-  return createAnetService({ ...options, keys, anet: createAnetClient(fetch, keys) });
+  const onSaveClientKey = saved ? async (clientKey: string) => {
+    const updated: AnetKeys = { ...keys, clientKey };
+    const isActive = saved.state === "saved" && saved.active.binding === keys.binding;
+    const nextActive = isActive ? updated : saved.active;
+    const nextDraining = isActive ? saved.draining : saved.draining.map(item => item.binding === keys.binding ? updated : item);
+    await ctx.settings.compareAndSet(PROVIDER_KEYS_SETTING, saved.revision, serializeProviderKeys(nextActive, nextDraining));
+  } : undefined;
+  return createAnetService({ ...options, keys, anet: createAnetClient(fetch, keys), onSaveClientKey });
 }
-/** The one provider this store saved keys for. A request never chooses it. */
-async function service(ctx: Context) {
-  const keys = await savedKeys(ctx);
-  return keys.provider === "authorize_net" ? anetService(ctx, keys) : stripeService(ctx, keys);
+async function serviceFor(ctx: Context, keys: DirectKey, saved?: Extract<SavedKeys, { state: "saved" | "draining" }>) {
+  return keys.provider === "authorize_net" ? anetService(ctx, keys, saved) : stripeService(ctx, keys);
+}
+
+/** Resolve key across `active` and `draining` matching the target attempt/operation identity (D18). */
+async function serviceForAttempt(ctx: Context, attemptId: unknown) {
+  const saved = await readSaved(ctx);
+  if (typeof attemptId !== "string" || !attemptId.trim()) {
+    if (saved.state !== "saved") throw new SettlementRefusal("NOT_CONNECTED");
+    return serviceFor(ctx, saved.active, saved);
+  }
+  const attempt = await directStorage(ctx.storage).attempts.get(attemptId);
+  if (!attempt) {
+    if (saved.state !== "saved") throw new SettlementRefusal("UNKNOWN_ATTEMPT");
+    return serviceFor(ctx, saved.active, saved);
+  }
+  const matched = findKeyForIdentity(saved, attempt);
+  if (!matched) throw new SettlementRefusal(saved.state === "saved" ? "ACCOUNT_MISMATCH" : "NOT_CONNECTED");
+  return serviceFor(ctx, matched, saved);
 }
 
 const inputField = (input: unknown, field: string) =>
@@ -79,27 +111,73 @@ const privatePost = (handler: RouteHandler) =>
 
 /** Private routes for the store's own server code (docs/direct-stripe.md, docs/direct-authorize-net.md). */
 export const settlementRoutes = {
-  "settlement/start": privatePost(storeOnly(async (routeCtx, ctx) => (await service(ctx)).start(routeCtx.input))),
-  "settlement/verify": privatePost(storeOnly(async (routeCtx, ctx) =>
-    (await service(ctx)).verify(inputField(routeCtx.input, "attemptId")))),
+  "settlement/start": privatePost(storeOnly(async (routeCtx, ctx) => {
+    const { saved, keys } = await activeKeys(ctx);
+    return (await serviceFor(ctx, keys, saved)).start(routeCtx.input);
+  })),
+  "settlement/verify": privatePost(storeOnly(async (routeCtx, ctx) => {
+    const attemptId = inputField(routeCtx.input, "attemptId");
+    return (await serviceForAttempt(ctx, attemptId)).verify(attemptId);
+  })),
+  "settlement/cancel": privatePost(storeOnly(async (routeCtx, ctx) => {
+    const attemptId = inputField(routeCtx.input, "attemptId");
+    return (await serviceForAttempt(ctx, attemptId)).cancel(attemptId);
+  })),
+  "settlement/submit": privatePost(storeOnly(async (routeCtx, ctx) => {
+    const attemptId = inputField(routeCtx.input, "attemptId");
+    const svc = await serviceForAttempt(ctx, attemptId);
+    if (!("submit" in svc)) throw new SettlementRefusal("BAD_REQUEST");
+    return svc.submit(routeCtx.input);
+  })),
   "settlement/webhook": {
     ...privatePost(storeOnly(async (routeCtx, ctx) => {
-      const keys = await savedKeys(ctx);
+      const saved = await readSaved(ctx);
       const { input, request: { headers } } = routeCtx;
       // The signature comes first: nothing else is read, asked or written for bytes the provider did not sign.
-      if (keys.provider === "authorize_net") {
-        if (!(input instanceof Uint8Array)) throw new SettlementRefusal("BAD_REQUEST");
-        const event = await verifyAnetEvent(input, headers, keys.signatureKey);
-        return (await anetService(ctx, keys)).webhook(event);
-      }
-      if (!keys.webhook) throw new SettlementRefusal("WEBHOOK_NOT_SET_UP");
       if (!(input instanceof Uint8Array)) throw new SettlementRefusal("BAD_REQUEST");
-      const event = await verifyStripeEvent(input, headers["stripe-signature"], keys.webhook.secret, Date.now());
-      return (await stripeService(ctx, keys)).webhook(event);
+      const candidates = allSavedKeys(saved);
+      const hasAnetSig = Boolean(headers["x-anet-signature"]);
+      const hasStripeSig = Boolean(headers["stripe-signature"]);
+      const wantProvider = hasAnetSig && !hasStripeSig ? "authorize_net"
+        : hasStripeSig && !hasAnetSig ? "stripe"
+        : saved.state === "saved" ? saved.active.provider : candidates[0]?.provider;
+      const pool = candidates.filter(key => key.provider === wantProvider);
+      if (pool.length === 0) throw new SettlementRefusal("BAD_SIGNATURE");
+
+      if (wantProvider === "authorize_net") {
+        let lastError: unknown;
+        for (const keys of pool as AnetKeys[]) {
+          try {
+            const event = await verifyAnetEvent(input, headers, keys.signatureKey);
+            return (await anetService(ctx, keys, saved)).webhook(event);
+          } catch (error) {
+            lastError = error;
+            if (!(error instanceof AuthorizeNetWebhookError)) throw error;
+          }
+        }
+        throw lastError ?? new SettlementRefusal("BAD_SIGNATURE");
+      }
+
+      const withHook = (pool as StripeKeys[]).filter(key => key.webhook !== null);
+      if (withHook.length === 0) throw new SettlementRefusal("WEBHOOK_NOT_SET_UP");
+      let lastError: unknown;
+      for (const keys of withHook) {
+        try {
+          const event = await verifyStripeEvent(input, headers["stripe-signature"], keys.webhook!.secret, Date.now());
+          return (await stripeService(ctx, keys)).webhook(event);
+        } catch (error) {
+          lastError = error;
+          if (!(error instanceof StripeError && (error.code === "bad_signature" || error.code === "bad_event"))) throw error;
+        }
+      }
+      throw lastError ?? new SettlementRefusal("BAD_SIGNATURE");
     })),
     request: { body: "bytes" as const, headers: [...WEBHOOK_HEADERS] },
   },
-  "settlement/reverse": privatePost(storeOnly(async (routeCtx, ctx) => (await service(ctx)).reverse(routeCtx.input))),
+  "settlement/reverse": privatePost(storeOnly(async (routeCtx, ctx) => {
+    const attemptId = inputField(routeCtx.input, "attemptId");
+    return (await serviceForAttempt(ctx, attemptId)).reverse(routeCtx.input);
+  })),
   "settlement/reconcile": privatePost(storeOnly((_routeCtx, ctx) => runReconcile(ctx))),
   "settlement/ack": privatePost(storeOnly((routeCtx, ctx) => acknowledge(directStorage(ctx.storage), routeCtx.input))),
 } satisfies Routes;

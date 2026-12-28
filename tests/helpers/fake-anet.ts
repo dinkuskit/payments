@@ -65,6 +65,12 @@ export function fakeAnet(now: () => number = Date.now) {
     /** Calls to another address. They fail, but a page could hide that, so they are kept. */
     elsewhere: [] as string[],
     tokens: [] as Array<{ token: string; invoice: string; amount: number; at: number; body: Item }>,
+    /** Most recent AcceptUI.js attempt started against this fake (fallback for `pay()` when no hosted token is minted). */
+    lastAttempt: null as null | { invoice: string; amount: number },
+    /** Optional scripted outcome for `createTransactionRequest` with `payment.opaqueData`. */
+    nextChargeOutcome: "approved" as "approved" | "declined" | "held" | "error",
+    /** Optional `publicClientKey` returned by `getMerchantDetailsRequest`. */
+    publicClientKey: "demo-public-client-key-01" as string | null,
     /** Oldest first. */
     transactions: [] as Transaction[],
     webhooks: [] as Item[],
@@ -90,9 +96,9 @@ export function fakeAnet(now: () => number = Date.now) {
       anet.transactions.push(tx);
       return tx;
     },
-    /** The shopper submits a card on the newest form. */
+    /** The shopper submits a card on the newest form or AcceptUI.js attempt. */
     pay(changes: Partial<Transaction> = {}): Transaction {
-      const form = anet.tokens.at(-1);
+      const form = anet.tokens.at(-1) ?? anet.lastAttempt;
       if (!form) throw new Error("no form token");
       return anet.add({ invoice: form.invoice, amount: form.amount, ...changes });
     },
@@ -163,7 +169,11 @@ export function fakeAnet(now: () => number = Date.now) {
     if (reports.includes(name) && !anet.detailsApi) return anet.error("E00011", "Access denied. You do not have the appropriate permissions.");
     switch (name) {
       case "getMerchantDetailsRequest":
-        return ok({ isTestMode: false, merchantName: "Demo", currencies: ["USD"], ...account, transactionKey: undefined, mode: undefined });
+        return ok({
+          isTestMode: false, merchantName: "Demo", currencies: ["USD"],
+          ...(anet.publicClientKey ? { publicClientKey: anet.publicClientKey } : {}),
+          ...account, transactionKey: undefined, mode: undefined,
+        });
       case "getHostedPaymentPageRequest": {
         const { order, amount } = payment as { order: Item; amount: string };
         const token = `demo-form-token-${String(++serial).padStart(4, "0")}`;
@@ -200,6 +210,25 @@ export function fakeAnet(now: () => number = Date.now) {
         const approve = (transId: string, refTransID: string) =>
           ok({ transactionResponse: { responseCode: "1", transId, refTransID, messages: [{ code: "1", description: "Approved." }] }, refId: body.refId });
         const { transactionType, refTransId, amount, payment: card, order } = payment as Item;
+        // AcceptUI.js SAQ-A tokenized authCaptureTransaction
+        if (transactionType === "authCaptureTransaction" && (card as Item)?.opaqueData) {
+          const invoice = String((order as Item)?.invoiceNumber ?? "");
+          const minor = Math.round(Number(amount) * 100);
+          if (anet.nextChargeOutcome === "error") return refuse("6");
+          if (anet.nextChargeOutcome === "declined") {
+            const tx = anet.add({ type: "authCaptureTransaction", status: "declined", code: 2, amount: minor, invoice });
+            return reply({
+              transactionResponse: { responseCode: "2", transId: tx.transId, errors: [{ errorCode: "2", errorText: "Declined" }] },
+              messages: { resultCode: "Ok", message: [{ code: "I00001", text: "Successful." }] },
+            });
+          }
+          if (anet.nextChargeOutcome === "held") {
+            const tx = anet.add({ type: "authCaptureTransaction", status: "FDSPendingReview", code: 4, amount: minor, invoice });
+            return ok({ transactionResponse: { responseCode: "4", transId: tx.transId, messages: [{ code: "253", description: "Held for review." }] }, refId: body.refId });
+          }
+          const tx = anet.add({ type: "authCaptureTransaction", status: "capturedPendingSettlement", code: 1, amount: minor, invoice });
+          return approve(tx.transId, "0");
+        }
         const original = anet.find(String(refTransId));
         if (!original) return refuse("16");
         if (transactionType === "voidTransaction") {

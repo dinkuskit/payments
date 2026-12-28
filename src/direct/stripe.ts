@@ -171,6 +171,7 @@ export function createStripeClient(fetch: StripeFetch, key: string) {
       return [];
     }))).flat(),
     createSession: (form: string, idempotencyKey: string) => call("POST", "/v1/checkout/sessions", form, idempotencyKey),
+    expireSession: (id: string, idempotencyKey?: string) => call("POST", `${byId("/v1/checkout/sessions", id)}/expire`, "", idempotencyKey),
     session: (id: string) =>
       call("GET", byId("/v1/checkout/sessions", id), encodeForm({ expand: ["payment_intent.latest_charge"] })),
     sessions: (params: JsonRecord) => list("/v1/checkout/sessions", params),
@@ -211,6 +212,12 @@ export type CheckoutReading =
  * The rules are the hosted checkout's: only a succeeded PaymentIntent is paid,
  * and an expired page is unpaid only once no card try can still go through.
  */
+/** True when a Stripe PaymentIntent is actively processing or awaiting shopper authentication. */
+export function hasInFlightIntent(session: JsonRecord): boolean {
+  const intent = session.payment_intent;
+  return isRecord(intent) && (intent.status === "processing" || intent.status === "requires_action");
+}
+
 export function readCheckout(session: JsonRecord): CheckoutReading {
   const intent = session.payment_intent;
   const charge = isRecord(intent) && isRecord(intent.latest_charge) ? intent.latest_charge : null;

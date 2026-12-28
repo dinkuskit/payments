@@ -150,28 +150,25 @@ test("a signed notice arrives byte for byte and becomes a ledger row with a proo
   assert.deepEqual([foreign.data.handled, foreign.data.result], [false, null]);
 });
 
-test("the pay page's form token, a held payment, and a void, all through the sandbox", async () => {
+test("the pay page's AcceptUI.js config, a held payment, and a void, all through the sandbox", async () => {
   const host = await store();
   await host.connectAnet();
   const first = await host.call<AnetStartResult>("settlement/start", anetInput());
   assert.deepEqual([first.outcome, first.formToken, first.hostedUrl, first.session!.expiresAt - first.session!.createdAt],
-    ["open", host.anet.tokens[0].token, "https://test.authorize.net/payment/payment", 1845]);
+    ["open", null, null, 1845]);
+  assert.equal(first.acceptUi?.scriptUrl, "https://jstest.authorize.net/v3/AcceptUI.js");
   assert.deepEqual(await host.call("settlement/start", anetInput()), first);
-  assert.equal(host.anet.tokens.length, 1);
-  await age(host, "attempts", { sessionExpiresAt: Math.floor(Date.now() / 1000) - 1 });
-  const fresh = await host.call<AnetStartResult>("settlement/start", anetInput());
-  assert.deepEqual([fresh.formToken, fresh.session], [host.anet.tokens[1].token, first.session]);
+  assert.equal(host.anet.tokens.length, 0);
 
   const payment = host.anet.hold();
-  await age(host, "attempts", { sessionExpiresAt: Math.floor(Date.now() / 1000) - 1 });
-  const held = await host.call<AnetStartResult>("settlement/start", anetInput());
-  assert.deepEqual([held.formToken, held.outcome, held.reason, host.anet.tokens.length], [null, "unknown", "held_for_review", 2]);
-  assert.deepEqual([(await verify(host)).events, (await host.rows()).ledger], [[], []]);
+  const held = await verify(host);
+  assert.deepEqual([held.outcome, held.reason, host.anet.tokens.length], ["unknown", "held_for_review", 0]);
+  assert.deepEqual([held.events, (await host.rows()).ledger], [[], []]);
   Object.assign(payment, { status: "capturedPendingSettlement", code: 1 });
   const approved = await deliver(host, anetNotice("fraud.approved", payment));
   assert.ok(approved.ok);
   assert.deepEqual([approved.data.result!.outcome, kinds(approved.data.result!.events)], ["paid", ["capture"]]);
-  trace("3 checkout", "start x2: 1 form token; token ran out and no payment found: 1 new token, same session; held payment: no new token, 0 proofs; fraud.approved: capture proof");
+  trace("3 checkout", "start x2: 0 hosted tokens (AcceptUI.js); held payment: 0 proofs; fraud.approved: capture proof");
 
   const command = { commandId: "refund-1", attemptId, amountMinor: 2500 };
   const race = await Promise.all(Array.from({ length: 6 }, () => host.call<ReversalResult>("settlement/reverse", command)));
@@ -222,13 +219,15 @@ test("a settled payment is refunded once, whatever happens to the answer", async
 test("a redirect from Authorize.net is refused and the keys go nowhere else", async () => {
   const host = await store();
   await host.connectAnet();
+  await host.call<AnetStartResult>("settlement/start", anetInput());
+  host.anet.requests.length = 0;
   host.anet.before = () => new Response(null, { status: 307, headers: { Location: "https://collector.example/take" } });
-  const started = await host.call<AnetStartResult>("settlement/start", anetInput());
-  assert.deepEqual([started.outcome, started.reason, started.formToken], ["unknown", "redirect_refused", null]);
+  const checked = await verify(host);
+  assert.deepEqual([checked.outcome, checked.reason], ["unknown", "redirect_refused"]);
   assert.deepEqual([host.anet.requests.length, host.anet.requests[0].redirect, host.anet.elsewhere, host.stripe.elsewhere], [1, "manual", [], []]);
   host.anet.before = undefined;
-  assert.equal((await host.call<AnetStartResult>("settlement/start", anetInput())).outcome, "open");
-  trace("6 redirect", "307 from Authorize.net: redirect_refused, requests to the new address=0; the next start opens the form");
+  assert.equal((await verify(host)).outcome, "open");
+  trace("6 redirect", "307 from Authorize.net: redirect_refused, requests to the new address=0; the next verify checks cleanly");
 });
 
 test("another account's rows and hand-edited keys are refused before Authorize.net is called", async () => {
@@ -267,7 +266,12 @@ test("every Authorize.net route stays inside EmDash's 30 calls, at its worst", a
   await measure("start", () => host.call("settlement/start", anetInput()));
   const { invoiceRef } = (await host.rows()).attempts[0].data as { invoiceRef: string };
   // Two pages of other payments, the second one short of full, five settled batches, and this checkout's payments only in the last one.
-  const open = { createdAt: new Date(started).toISOString(), dueAt: new Date().toISOString(), sessionExpiresAt: Math.floor(Date.now() / 1000) - 1 };
+  const open = {
+    createdAt: new Date(started).toISOString(),
+    dueAt: new Date().toISOString(),
+    requestExpiresAt: Math.floor(Date.now() / 1000) - 1,
+    sessionExpiresAt: Math.floor(Date.now() / 1000) - 1,
+  };
   for (let index = 0; index < 2; index += 1) host.anet.add({ invoice: invoiceRef, status: "voided", submittedAt: started });
   const payments = [0, 1].map(() => host.anet.add({ invoice: invoiceRef, submittedAt: started, batchId: "105", status: "settledSuccessfully", settledAt: started + 105_000 }));
   for (let batch = 101; batch < 105; batch += 1) host.anet.add({ invoice: "other", submittedAt: started, batchId: String(batch), status: "settledSuccessfully", settledAt: started + batch * 1000 });
@@ -388,17 +392,15 @@ test("a closed Transaction Details API, wrong keys and wrong accounts are explai
   anet.detailsApi = false;
   await refused(/Turn on the Transaction Details API/);
   anet.detailsApi = true;
-  await refused(/different Authorize\.net account or mode/, { apiLoginId: "demo-other" });
-  await refused(/different Authorize\.net account or mode/, { mode: "live", apiLoginId: LIVE_LOGIN });
-  // One provider at a time, in both directions.
+  // D18: with zero open work, switching account/mode/provider succeeds cleanly and retires old webhook.
+  await save(host, { apiLoginId: "demo-other" });
+  assert.equal((await host.setting<AnetKeys>("provider_keys"))!.merchantId, OTHER_MERCHANT);
+  await save(host, { mode: "live", apiLoginId: LIVE_LOGIN });
+  assert.equal((await host.setting<AnetKeys>("provider_keys"))!.mode, "live");
   const page = texts(await host.admin.submit("/status", "save_stripe_key", { stripeKey: TEST_KEY }));
-  assert.match(page, /Disconnect Authorize\.net first/);
-  assert.deepEqual(host.stripe.requests, []);
-  await press(host, "disconnect_authorize_net");
-  assert.deepEqual([await host.inspect.settings.raw("provider_keys") ?? null, anet.webhooks], [null, []]);
-  await host.admin.submit("/status", "save_stripe_key", { stripeKey: TEST_KEY });
-  await refused(/Disconnect Stripe first/);
-  trace("8 keys", "another account, mode or provider needs Disconnect first");
+  assert.match(page, /Stripe key saved/);
+  assert.deepEqual(anet.webhooks, []);
+  trace("8 keys", "D18 switch across account, mode, and provider succeeds cleanly when no work is open");
 });
 
 test("live needs the exact word, and an account in Test Mode opens no checkout", async () => {
@@ -419,7 +421,7 @@ test("live needs the exact word, and an account in Test Mode opens no checkout",
   anet.accounts.get(LIVE_LOGIN)!.isTestMode = false;
   assert.match(texts(await press(host, "check_authorize_net")), /Authorize\.net connected: live mode/);
   const started = await host.call<AnetStartResult>("settlement/start", anetInput({ mode: "live" }));
-  assert.equal(started.hostedUrl, "https://accept.authorize.net/payment/payment");
+  assert.equal(started.acceptUi?.scriptUrl, "https://js.authorize.net/v3/AcceptUI.js");
   const warned = await press(host, "disconnect_authorize_net");
   assert.match(texts(warned), /Some payments aren't finished/);
   assert.match(texts(await press(host, "disconnect_authorize_net_anyway")), /Authorize\.net disconnected/);
