@@ -74,8 +74,9 @@ export async function loadReserveException(root) {
 }
 
 const PLACEHOLDERS = new Set(["*", "any", "all", "none", "n/a", "na", "tbd", "todo"]);
+const EXACT_RELEASE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const APPROVAL_FIELDS = new Set([
-  "plugin", "release", "artifact", "artifactSha256", "extraBytes", "emergencyCapacityLeftBytes",
+  "plugin", "release", "scopes", "artifact", "artifactSha256", "extraBytes", "emergencyCapacityLeftBytes",
   "merchantBenefit", "alternativesTried", "approvedBy", "approvedAt", "recoveryOwner", "recoveryBy",
 ]);
 
@@ -83,6 +84,25 @@ function requireText(value, field) {
   if (typeof value !== "string" || !value.trim() || PLACEHOLDERS.has(value.trim().toLowerCase())) {
     throw new Error(`Reserve exception field "${field}" must be a concrete non-empty value.`);
   }
+}
+
+function validateScopeEntry(entry, field) {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    throw new Error(`Reserve exception ${field} must be a { plugin, release } object.`);
+  }
+  for (const key of Object.keys(entry)) {
+    if (key !== "plugin" && key !== "release") {
+      throw new Error(`Unknown reserve exception ${field} field "${key}".`);
+    }
+  }
+  requireText(entry.plugin, `${field}.plugin`);
+  if (/[\s*?]/.test(entry.plugin)) {
+    throw new Error(`Reserve exception field "${field}.plugin" must be an exact plugin slug without wildcards.`);
+  }
+  if (typeof entry.release !== "string" || !EXACT_RELEASE.test(entry.release)) {
+    throw new Error(`Reserve exception field "${field}.release" must be an exact release version without wildcards.`);
+  }
+  return entry;
 }
 
 function calendarDate(value, field) {
@@ -100,11 +120,42 @@ function validateReserveException(record, report, now) {
   const { plugin, release, artifact, sha256 } = report;
   requireText(plugin, "measured plugin");
   requireText(release, "measured release");
-  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(release) || !/^[0-9a-f]{64}$/.test(sha256)) {
+  if (!EXACT_RELEASE.test(release) || !/^[0-9a-f]{64}$/.test(sha256)) {
     throw new Error("A reserve exception requires the exact release and measured SHA-256.");
   }
+  const hasScopes = Object.hasOwn(record, "scopes");
+  const hasSingle = Object.hasOwn(record, "plugin") || Object.hasOwn(record, "release");
+  if (hasScopes && hasSingle) {
+    throw new Error("Reserve exception must specify either top-level plugin/release or scopes, not both.");
+  }
+  if (hasScopes) {
+    if (!Array.isArray(record.scopes) || !record.scopes.length) {
+      throw new Error("Reserve exception scopes must be a non-empty array of exact { plugin, release } entries.");
+    }
+    const seen = new Set();
+    let matched = false;
+    for (const [index, entry] of record.scopes.entries()) {
+      const valid = validateScopeEntry(entry, `scopes[${index}]`);
+      const key = `${valid.plugin}@${valid.release}`;
+      if (seen.has(key)) {
+        throw new Error(`Duplicate reserve exception scope "${key}".`);
+      }
+      seen.add(key);
+      if (valid.plugin === plugin && valid.release === release) matched = true;
+    }
+    if (!matched) {
+      throw new Error(`Reserve exception scope mismatch: ${plugin}@${release} is not approved; fresh maintainer review required.`);
+    }
+  } else {
+    if (record.plugin !== plugin) {
+      throw new Error(`Reserve exception plugin mismatch: expected ${plugin}; fresh review required.`);
+    }
+    if (record.release !== release) {
+      throw new Error(`Reserve exception release mismatch: expected ${release}; fresh review required.`);
+    }
+  }
   const expected = {
-    plugin, release, artifact,
+    artifact,
     extraBytes: -report.remainingInternalBudgetBytes,
     emergencyCapacityLeftBytes: report.remainingRegistryFileBytes,
   };

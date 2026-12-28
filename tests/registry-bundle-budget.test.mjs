@@ -322,6 +322,114 @@ test("beta tag binds the actual build, release checks and prepared backend to on
   }
 });
 
+test("scoped approval carries one 124000-byte artifact across main, beta and stable without editing the record", async (t) => {
+  const { root, builtPluginPath } = await fixture(t);
+  const beta = "dinkus-payments-beta";
+  const betaVersion = "0.8.0-beta.2";
+  const stableVersion = "0.8.0";
+  const bytes = await buildSyntheticPlugin(root, version, 124_000);
+  const sha = sha256Hex(bytes);
+  const { plugin: _plugin, release: _release, ...base } = approval(bytes, {
+    approvedAt: date(-2),
+    recoveryBy: date(1),
+  });
+  const scopes = [
+    { plugin, release: version },
+    { plugin: beta, release: betaVersion },
+    { plugin, release: stableVersion },
+  ];
+  const record = { ...base, scopes };
+  const path = join(root, "registry-reserve-exception.json");
+  await writeFile(path, JSON.stringify(record));
+
+  const buildJson = [buildScript, "--json"];
+  const check = [releaseScript, "check-bundle-size"];
+
+  // Phase 1: main-branch build and checks before Cut beta.
+  for (const args of [buildJson, check, checkPackage]) {
+    const res = cli(root, args, "refs/heads/main");
+    assert.equal(res.status, 0, res.stderr);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.plugin, plugin);
+    assert.equal(report.release, version);
+    assert.equal(report.sha256, sha);
+    assert.equal(report.status, "approved_reserve_exception");
+  }
+
+  // Phase 2: tagged beta build, prepare and verify.
+  const betaRef = `refs/tags/v${betaVersion}`;
+  const betaPrepare = [prepareScript, "--slug", beta, "--version", betaVersion];
+  const betaTarball = `.emdash-release/${beta}-${betaVersion}.tar.gz`;
+  assert.equal(cli(root, betaPrepare, betaRef).status, 0);
+  for (const args of [buildJson, check, checkPackage, [...check, "--tarball", betaTarball]]) {
+    const res = cli(root, args, betaRef);
+    assert.equal(res.status, 0, res.stderr);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.plugin, beta);
+    assert.equal(report.release, betaVersion);
+    assert.equal(report.sha256, sha);
+    assert.equal(report.status, "approved_reserve_exception");
+  }
+
+  // Phase 3: stable promotion bumps package.json/manifest version without editing the exception file.
+  async function rebuildVersion(nextVersion) {
+    const pkg = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
+    await writeFile(join(root, "package.json"), JSON.stringify({ ...pkg, version: nextVersion }));
+    execFileSync(process.execPath, ["node_modules/@emdash-cms/plugin-cli/dist/index.mjs", "build", "--out-dir", "dist/sandbox"], {
+      cwd: root, env: { ...process.env, GITHUB_OUTPUT: "", GITHUB_REF: "" },
+    });
+    return readFile(builtPluginPath);
+  }
+  const stableBytes = await rebuildVersion(stableVersion);
+  assert.deepEqual(stableBytes, bytes);
+  assert.deepEqual(await readFile(builtPluginPath), bytes);
+  const stableRef = `refs/tags/v${stableVersion}`;
+  const stablePrepare = [prepareScript, "--slug", plugin, "--version", stableVersion];
+  const stableTarball = `.emdash-release/${plugin}-${stableVersion}.tar.gz`;
+  assert.equal(cli(root, stablePrepare, stableRef).status, 0);
+  for (const args of [buildJson, check, checkPackage, [...check, "--tarball", stableTarball]]) {
+    const res = cli(root, args, stableRef);
+    assert.equal(res.status, 0, res.stderr);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.plugin, plugin);
+    assert.equal(report.release, stableVersion);
+    assert.equal(report.sha256, sha);
+    assert.equal(report.status, "approved_reserve_exception");
+  }
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), record);
+
+  // Unapproved phases fail closed (and release selection stays independent of scopes).
+  assert.match(cli(root, buildJson, "refs/tags/v0.8.0-beta.3").stderr, /scope mismatch.*0\.8\.0-beta\.3 is not approved/);
+  assert.match(cli(root, buildJson, "refs/tags/v0.8.1").stderr, /Stable tag v0\.8\.1 does not match package\.json/);
+  await rebuildVersion("0.8.1");
+  assert.match(cli(root, buildJson, "refs/tags/v0.8.1").stderr, /scope mismatch.*0\.8\.1 is not approved/);
+  // Restore 0.8.0 bytes for validation tests below.
+  await rebuildVersion(stableVersion);
+  for (const [invalid, pattern] of [
+    [{ ...record, artifactSha256: "0".repeat(64) }, /artifact sha256 mismatch/],
+    [{ ...record, scopes: [] }, /non-empty array/],
+    [{ ...record, scopes: scopes[0] }, /non-empty array/],
+    [{ ...record, scopes: [scopes[2], scopes[2]] }, /Duplicate reserve exception scope/],
+    [{ ...record, scopes: [{ plugin: "dinkus-*", release: stableVersion }] }, /without wildcards/],
+    [{ ...record, scopes: [{ plugin: "dinkus-payments-?", release: stableVersion }] }, /without wildcards/],
+    [{ ...record, scopes: [{ plugin: "*", release: stableVersion }] }, /concrete non-empty/],
+    [{ ...record, scopes: [{ plugin, release: "0.8.*" }] }, /exact release version without wildcards/],
+    [{ ...record, scopes: [{ plugin, release: "0.8.0-beta.*" }] }, /exact release version without wildcards/],
+    [{ ...record, scopes: [{ plugin, release: stableVersion, extra: true }] }, /Unknown reserve exception scopes\[0\] field/],
+    [{ ...record, scopes: [null] }, /must be a \{ plugin, release \} object/],
+    [{ ...record, plugin, release: stableVersion }, /either top-level plugin\/release or scopes, not both/],
+    [{ ...record, plugin }, /either top-level plugin\/release or scopes, not both/],
+    [{ ...record, release: stableVersion }, /either top-level plugin\/release or scopes, not both/],
+    [base, /plugin mismatch/],
+    [{ ...record, scopes: [{ plugin: beta, release: betaVersion }] }, /scope mismatch.*dinkus-payments@0\.8\.0 is not approved/],
+  ]) {
+    await writeFile(path, JSON.stringify(invalid));
+    const denied = cli(root, buildJson, stableRef);
+    assert.notEqual(denied.status, 0);
+    assert.match(denied.stderr, pattern);
+  }
+});
+
 async function realBackend() {
   if (!existsSync(join(repositoryRoot, bundle))) {
     execFileSync("npm", ["run", "plugin:build"], { cwd: repositoryRoot, stdio: "inherit" });
