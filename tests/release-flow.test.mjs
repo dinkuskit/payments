@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { tmpdir } from "node:os";
@@ -10,6 +10,7 @@ import test from "node:test";
 import { ReleaseServiceClient } from "@emdash-cms/registry-client/release-service";
 import { NSID } from "@emdash-cms/registry-lexicons";
 import { validatePluginBundle } from "@emdash-cms/registry-verification/bundle";
+import { buildSyntheticPlugin } from "./helpers/registry-build.mjs";
 import {
   fetchGithubOidcToken,
   parseWorkflowConnectionArgs,
@@ -386,8 +387,13 @@ test("changeset parsing remains available before dependencies are installed", as
   try {
     await mkdir(join(root, "scripts"), { recursive: true });
     await mkdir(join(root, ".github/scripts"), { recursive: true });
-    await writeFile(join(root, "scripts/release-flow.mjs"), await readFile(join(repositoryRoot, "scripts/release-flow.mjs")));
-    await writeFile(join(root, ".github/scripts/verify-registry-release.mjs"), await readFile(join(repositoryRoot, ".github/scripts/verify-registry-release.mjs")));
+    for (const path of [
+      "scripts/release-flow.mjs",
+      "scripts/registry-bundle-budget.mjs",
+      ".github/scripts/verify-registry-release.mjs",
+    ]) {
+      await copyFile(join(repositoryRoot, path), join(root, path));
+    }
     execFileSync(process.execPath, ["--input-type=module", "-e", `
       import { parseChangesetFrontmatter } from ${JSON.stringify(`file://${join(root, "scripts/release-flow.mjs")}`)};
       if (!parseChangesetFrontmatter('---\\n---\\n').empty) process.exit(1);
@@ -1138,28 +1144,21 @@ test("prepareRegistryWorkspace stages isolated beta and stable manifests without
   }
 });
 
-test("prepare-emdash-release.mjs builds official emdash-plugin release prepare tarballs and verify-registry-release.mjs validates PDS multihash records", async () => {
-  if (!existsSync(join(repositoryRoot, "dist/sandbox/plugin.mjs"))) {
-    execFileSync("npm", ["run", "plugin:build"], { cwd: repositoryRoot, stdio: "inherit" });
-  }
+async function prepareBetaFixture(root, outDir, githubOutput = "") {
+  await buildSyntheticPlugin(root, "0.2.8");
+  execFileSync(process.execPath, [
+    ".github/scripts/prepare-emdash-release.mjs", "--version", "0.2.9-beta.1", "--out-dir", outDir,
+  ], {
+    cwd: root, env: { ...process.env, GITHUB_REF: "refs/tags/v0.2.9-beta.1", GITHUB_OUTPUT: githubOutput },
+  });
+}
 
+test("prepare-emdash-release.mjs builds official emdash-plugin release prepare tarballs and verify-registry-release.mjs validates PDS multihash records", async () => {
   const tempDir = await mkdtemp(join(tmpdir(), "payments-oidc-prepare-"));
   try {
     const betaDir = join(tempDir, "beta");
     const betaOut = join(tempDir, "beta-output.txt");
-    execFileSync(
-      process.execPath,
-      [
-        join(repositoryRoot, ".github/scripts/prepare-emdash-release.mjs"),
-        "--version",
-        "0.2.9-beta.1",
-        "--out-dir",
-        betaDir,
-        "--github-output",
-        betaOut,
-      ],
-      { cwd: repositoryRoot, stdio: "pipe" },
-    );
+    await prepareBetaFixture(tempDir, betaDir, betaOut);
 
     const betaTarballPath = join(betaDir, "dinkus-payments-beta-0.2.9-beta.1.tar.gz");
     const betaTarStat = await stat(betaTarballPath);
@@ -1245,13 +1244,13 @@ test("extractChangelogSection extracts the matching version notes", () => {
   assert.equal(extractChangelogSection(changelog, "0.9.9"), null);
 });
 
-test("built sandbox plugin bundle exists and stays under the 128 KB limit", async () => {
+test("built sandbox plugin bundle exists and respects the inclusive Registry file ceiling", async () => {
   if (!existsSync(join(repositoryRoot, "dist/sandbox/plugin.mjs"))) {
     execFileSync("npm", ["run", "plugin:build"], { cwd: repositoryRoot, stdio: "inherit" });
   }
   const result = await verifyBuiltPluginBundleSize(repositoryRoot);
   assert.ok(result.bytes > 0);
-  assert.ok(result.bytes < MAX_PLUGIN_BUNDLE_BYTES);
+  assert.ok(result.bytes <= MAX_PLUGIN_BUNDLE_BYTES);
 });
 
 test("release-authority-proof harness passes all 15 release-authority scenarios (a)-(o)", async () => {
@@ -2163,10 +2162,6 @@ test("ensure-emdash-workflow-connection completes pending approval waits before 
     /GitHub OIDC is unavailable/,
   );
 
-  if (!existsSync(join(repositoryRoot, "dist/sandbox/plugin.mjs"))) {
-    execFileSync("npm", ["run", "plugin:build"], { cwd: repositoryRoot, stdio: "inherit" });
-  }
-
   const sandboxDir = await mkdtemp(join(tmpdir(), "payments-delegated-wait-"));
   let server = null;
   try {
@@ -2197,17 +2192,7 @@ test("ensure-emdash-workflow-connection completes pending approval waits before 
     );
 
     const preparedDir = join(sandboxDir, "prepared-beta");
-    execFileSync(
-      process.execPath,
-      [
-        join(repositoryRoot, ".github/scripts/prepare-emdash-release.mjs"),
-        "--version",
-        "0.2.9-beta.1",
-        "--out-dir",
-        preparedDir,
-      ],
-      { cwd: repositoryRoot, stdio: "pipe" },
-    );
+    await prepareBetaFixture(sandboxDir, preparedDir);
     const packageBytes = new Uint8Array(
       await readFile(join(preparedDir, "dinkus-payments-beta-0.2.9-beta.1.tar.gz")),
     );

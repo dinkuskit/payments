@@ -7,13 +7,13 @@ Open-source payment-provider plugin (`@dinkuskit/payments`) for EmDash `1.8.0` (
 - **Direct self-hosted only:** Stripe and Authorize.net using merchant-owned keys over plain `fetch` (`allowedHosts`: `api.stripe.com`, `api.authorize.net`, `apitest.authorize.net` only); **zero `dinkuskit.com`** calls in the plugin (hosted Connect is retired).
 - **Single active provider:** exactly one server-selected provider per store (`stripe` or `authorize_net`), USD integer minor units only; unknown providers and non-USD requests fail closed with zero silent fallback.
 - **Proof, webhooks & reconciler:** signs payment evidence on demand with D10 `host_proof_key` HMAC; verifies `settlement/webhook` against raw request bytes using a strict signature-header allowlist (`stripe-signature` / `x-anet-signature`, `x-anet-notification-id`); runs bounded `settlement/reconcile` ticks (30-call / 30s cap).
-- **Sandbox cap:** prebundled `plugin.mjs` (`backend.js`) must stay `<= 122,880 B` (`scripts/build-plugin.mjs`).
+- **Sandbox cap & reserve:** prebundled `plugin.mjs` (`backend.js`) targets `<= 122,880 B` (`120 KiB`), leaving an `8,192 B` (`8 KiB`) emergency reserve below the EmDash Registry's `131,072 B` (`128 KiB`) decompressed per-file ceiling (`262,144 B` aggregate, `20`-file max). Build (`scripts/build-plugin.mjs`), release (`scripts/release-flow.mjs`), and packaging (`.github/scripts/prepare-emdash-release.mjs`) share `scripts/registry-bundle-budget.mjs`, verify packaged `backend.js` byte-for-byte against `dist/sandbox/plugin.mjs`, and report both margins separately. Using part of the reserve requires an explicit maintainer-approved exception bound to the plugin, release, measured `backend.js` SHA-256, exact extra bytes, emergency capacity left, merchant benefit, alternatives tried, approving maintainer, and dated recovery owner (never permanent, never above `131,072 B`, fresh review on any artifact change).
 - **Non-goals:** does **not** own catalog prices, carts, checkout orchestration, orders, stock, shipping, or marking orders paid (Commerce is authoritative).
 
 ## Verify before pushing
 
 - `bin/verify-payments quick` (`npm run verify:quick`) — `npm test`, `npm run typecheck`, `npm run audit:repo`.
-- `bin/verify-payments full` (`npm run verify:full`) — `quick`, `npm run test:runtime`, `npm run build` (worker dry-run + `plugin:build` budget check), `npm run plugin:validate`, `node scripts/registry-build-identity.mjs`, `npm run test:plugin-runtime`.
+- `bin/verify-payments full` (`npm run verify:full`) — `quick`, `npm run test:runtime`, `npm run build` (worker dry-run + `plugin:build` budget check), `npm run plugin:validate`, `node scripts/registry-build-identity.mjs`, `node scripts/release-flow.mjs check-bundle-size --package` (offline packaged `backend.js` verification), `npm run test:plugin-runtime`.
 - `npm run changeset:check` — verifies `.changeset/*.md` against the base branch.
 
 ## Hard traps

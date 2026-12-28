@@ -1,12 +1,21 @@
 import { rm, stat } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import { BASELINE_OPTIONS, formatBudgetSummaryLine, inspectPluginBytes, loadBaselineBytes } from "./registry-bundle-budget.mjs";
+import { verifyBuiltPluginBundleSize } from "./release-flow.mjs";
 
-/**
- * 120 KiB. EmDash's Registry refuses `backend.js` at 131,072 bytes, so this
- * leaves 8 KiB of room. `plugin.mjs` is packed as `backend.js` byte for byte.
- */
-export const PLUGIN_BYTE_BUDGET = 122_880;
+export {
+  DEFAULT_REGISTRY_ARTIFACT,
+  EMERGENCY_RESERVE_BYTES,
+  FIRST_PILOT_BASELINE,
+  INTERNAL_PLUGIN_BYTE_TARGET,
+  PLUGIN_BYTE_BUDGET,
+  REGISTRY_MAX_BUNDLE_BYTES,
+  REGISTRY_MAX_FILE_BYTES,
+  REGISTRY_MAX_FILE_COUNT,
+  inspectPluginBytes,
+} from "./registry-bundle-budget.mjs";
 
 export const EXPECTED_SANDBOX_FILES = Object.freeze([
   "index.mjs",
@@ -16,17 +25,13 @@ export const EXPECTED_SANDBOX_FILES = Object.freeze([
   "manifest.json",
 ]);
 
-export async function checkPluginBytes(path) {
-  const { size } = await stat(path);
-  if (size > PLUGIN_BYTE_BUDGET) {
-    throw new Error(
-      `${path} is ${size} bytes, ${size - PLUGIN_BYTE_BUDGET} over the ${PLUGIN_BYTE_BUDGET}-byte plugin budget`,
-    );
-  }
-  return size;
+export async function checkPluginBytes(path, options = {}) {
+  const report = await inspectPluginBytes(path, options);
+  return report.bytes;
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const { values } = parseArgs({ options: { ...BASELINE_OPTIONS, json: { type: "boolean" } } });
   const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
   const distDir = resolve(rootDir, "dist");
   const sandboxDir = resolve(distDir, "sandbox");
@@ -43,6 +48,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     }
   }
 
-  const size = await checkPluginBytes(resolve(sandboxDir, "plugin.mjs"));
-  console.log(`plugin_bytes=${size} budget=${PLUGIN_BYTE_BUDGET} headroom=${PLUGIN_BYTE_BUDGET - size}`);
+  const report = await verifyBuiltPluginBundleSize(rootDir, "dist/sandbox/plugin.mjs", {
+    baselineBytes: await loadBaselineBytes(values),
+  });
+  console.log(values.json ? JSON.stringify(report) : formatBudgetSummaryLine(report));
 }

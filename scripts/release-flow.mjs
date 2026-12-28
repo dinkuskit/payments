@@ -1,9 +1,33 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
-import { appendFile, cp, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 import { resolvePdsEndpoint } from "../.github/scripts/verify-registry-release.mjs";
+import {
+  BASELINE_OPTIONS,
+  REGISTRY_MAX_FILE_BYTES,
+  formatBudgetSummaryLine,
+  inspectPluginBytes,
+  loadBaselineBytes,
+  loadReserveException,
+  verifyPackagedRegistryBundle,
+} from "./registry-bundle-budget.mjs";
+
+export {
+  DEFAULT_REGISTRY_ARTIFACT,
+  EMERGENCY_RESERVE_BYTES,
+  FIRST_PILOT_BASELINE,
+  INTERNAL_PLUGIN_BYTE_TARGET,
+  PLUGIN_BYTE_BUDGET,
+  REGISTRY_MAX_BUNDLE_BYTES,
+  REGISTRY_MAX_FILE_BYTES,
+  REGISTRY_MAX_FILE_BYTES as MAX_PLUGIN_BUNDLE_BYTES,
+  REGISTRY_MAX_FILE_COUNT,
+  verifyPackagedRegistryBundle,
+} from "./registry-bundle-budget.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const repositoryRoot = resolve(here, "..");
@@ -17,7 +41,6 @@ export const STABLE_PLUGIN_NAME = "DinkusKit Payments";
 export const BETA_PLUGIN_NAME = "DinkusKit Payments (Beta)";
 export const BASELINE_VERSION = "0.2.8";
 export const BASELINE_TAG = "v0.2.8";
-export const MAX_PLUGIN_BUNDLE_BYTES = 131_072;
 export const RELEASE_PR_BRANCH = "changeset-release/main";
 export const RELEASE_BRANCH_PREFIX = "release/";
 export const RELEASE_PR_TITLE_PREFIX = "ci: release";
@@ -769,22 +792,86 @@ export function extractChangelogSection(changelogMarkdown, version) {
   return section || null;
 }
 
+// Beta tags point at the unchanged stable source. The gated tag, not the source
+// version or an approval record, selects the listing in the delegated job.
+export async function resolveBundleRelease(root, { slug, version, ref = process.env.GITHUB_REF } = {}) {
+  const rootPackage = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
+  const manifest = JSON.parse(await readFile(join(root, "dist/sandbox/manifest.json"), "utf8"));
+  if (manifest.id !== STABLE_REGISTRY_SLUG || manifest.version !== rootPackage.version) {
+    throw new Error(`Expected built manifest ${STABLE_REGISTRY_SLUG}@${rootPackage.version}. Run \`npm run build\` again.`);
+  }
+  const tag = parseReleaseTagRef(ref);
+  if (ref?.startsWith("refs/tags/") && !tag) throw new Error(`Invalid release tag: ${ref}`);
+  const release = version?.trim() || tag || rootPackage.version;
+  if (tag && release !== tag) throw new Error(`Release version "${release}" does not match tag v${tag}.`);
+  const beta = parseSemver(release).beta !== null;
+  if (tag && !beta && tag !== rootPackage.version) {
+    throw new Error(`Stable tag v${tag} does not match package.json (${rootPackage.version}).`);
+  }
+  const plugin = beta ? BETA_REGISTRY_SLUG : STABLE_REGISTRY_SLUG;
+  if (slug != null && slug.trim() !== plugin) {
+    throw new Error(`Release slug "${slug}" does not match version "${release}" (expected "${plugin}").`);
+  }
+  return { plugin, release, name: beta ? BETA_PLUGIN_NAME : STABLE_PLUGIN_NAME, rootPackage };
+}
+
 export async function verifyBuiltPluginBundleSize(
   root = repositoryRoot,
   bundleRelativePath = "dist/sandbox/plugin.mjs",
+  options = {},
 ) {
   const bundlePath = join(root, bundleRelativePath);
-  const info = await stat(bundlePath);
-  if (info.size >= MAX_PLUGIN_BUNDLE_BYTES) {
-    throw new Error(
-      `Built plugin bundle ${bundleRelativePath} is ${info.size} bytes, exceeding the ${MAX_PLUGIN_BUNDLE_BYTES}-byte limit`,
-    );
+  const { plugin, release } = await resolveBundleRelease(root, options);
+  const report = await inspectPluginBytes(bundlePath, {
+    measuredPath: bundleRelativePath,
+    plugin, release,
+    baselineBytes: options.baselineBytes,
+    exception: options.exception ?? await loadReserveException(root),
+    now: options.now,
+  });
+  return { ...report, bundlePath, maxBytes: REGISTRY_MAX_FILE_BYTES };
+}
+
+export async function verifyPreparedRegistryBundle({
+  root = repositoryRoot,
+  bundleRelativePath = "dist/sandbox/plugin.mjs",
+  tarballPath = null,
+  slug = null,
+  version = null,
+  baselineBytes = null,
+} = {}) {
+  const { plugin: releaseSlug, release: releaseVersion } = await resolveBundleRelease(root, { slug, version });
+  const exception = await loadReserveException(root);
+  const verify = (path, displayTarballPath) => verifyPackagedRegistryBundle({
+    tarballPath: path,
+    displayTarballPath,
+    builtPluginPath: join(root, bundleRelativePath),
+    displayBuiltPluginPath: bundleRelativePath,
+    expectedSlug: releaseSlug,
+    expectedVersion: releaseVersion,
+    baselineBytes,
+    exception,
+  });
+  if (tarballPath) return verify(resolve(root, tarballPath), tarballPath);
+
+  const tempDir = await mkdtemp(join(tmpdir(), "payments-verify-package-"));
+  try {
+    const outDir = join(tempDir, "emdash-release");
+    const args = [
+      join(root, ".github/scripts/prepare-emdash-release.mjs"),
+      `${releaseSlug}@${releaseVersion}`, "--out-dir", outDir,
+    ];
+    if (baselineBytes !== null) args.push("--baseline-bytes", String(baselineBytes));
+    execFileSync(process.execPath, args, {
+      cwd: root,
+      env: { ...process.env, GITHUB_OUTPUT: "" },
+      stdio: "pipe",
+    });
+    const filename = `${releaseSlug}-${releaseVersion}.tar.gz`;
+    return await verify(join(outDir, filename), `.emdash-release/${filename}`);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
   }
-  return {
-    bundlePath,
-    bytes: info.size,
-    maxBytes: MAX_PLUGIN_BUNDLE_BYTES,
-  };
 }
 
 export async function prepareRegistryWorkspace({
@@ -1202,6 +1289,17 @@ async function writeGithubOutputs(outputFile, values) {
 
 const BOOLEAN_CLI_FLAGS = new Set(["no-push", "no-gh", "skip-registry-check", "require-actor"]);
 
+const BUNDLE_CHECK_OPTIONS = {
+  ...BASELINE_OPTIONS,
+  package: { type: "boolean" },
+  tarball: { type: "string" },
+  bundle: { type: "string" },
+  root: { type: "string" },
+  slug: { type: "string" },
+  version: { type: "string" },
+  "github-output": { type: "string" },
+};
+
 function parseCliFlags(args) {
   const flags = {};
   for (let i = 0; i < args.length; i += 1) {
@@ -1231,7 +1329,9 @@ function checkGithubReleaseExists(tag, root = repositoryRoot, ghExec = defaultGh
 
 export async function runReleaseFlowCli(argv, deps = {}) {
   const [command, ...rest] = argv;
-  const flags = parseCliFlags(rest);
+  const flags = command === "check-bundle-size"
+    ? parseArgs({ args: rest, options: BUNDLE_CHECK_OPTIONS }).values
+    : parseCliFlags(rest);
   const root = flags.root ? resolve(flags.root) : deps.root ? resolve(deps.root) : repositoryRoot;
   const gitExec = deps.gitExec || defaultGit;
   const ghExec = deps.ghExec || defaultGh;
@@ -1877,9 +1977,40 @@ export async function runReleaseFlowCli(argv, deps = {}) {
   }
 
   if (command === "check-bundle-size") {
-    const relPath = flags.bundle || "dist/sandbox/plugin.mjs";
-    const info = await verifyBuiltPluginBundleSize(root, relPath);
-    await writeGithubOutputs(flags["github-output"], info);
+    const options = { slug: flags.slug, version: flags.version, baselineBytes: await loadBaselineBytes(flags) };
+    const info = flags.package || flags.tarball
+      ? await verifyPreparedRegistryBundle({ root, bundleRelativePath: flags.bundle, tarballPath: flags.tarball, ...options })
+      : await verifyBuiltPluginBundleSize(root, flags.bundle, options);
+
+    const scalarOutputs = {
+      artifact: info.artifact,
+      bytes: info.bytes,
+      sha256: info.sha256 ?? "",
+      internalTargetBytes: info.internalTargetBytes,
+      emergencyReserveBytes: info.emergencyReserveBytes,
+      registryMaxFileBytes: info.registryMaxFileBytes,
+      remainingInternalBudgetBytes: info.remainingInternalBudgetBytes,
+      remainingRegistryFileBytes: info.remainingRegistryFileBytes,
+      baselineSource: info.baselineSource,
+      baselineBytes: info.baselineBytes,
+      baselineDeltaBytes: info.baselineDeltaBytes,
+      status: info.status,
+      maxBytes: info.registryMaxFileBytes,
+      ...(info.bundlePath ? { bundlePath: info.bundlePath } : {}),
+      ...(info.tarball
+        ? {
+            tarballPath: info.tarball.path,
+            tarballSha256: info.tarball.sha256,
+            totalDecompressedBytes: info.aggregate.totalDecompressedBytes,
+            remainingRegistryBundleBytes: info.aggregate.remainingRegistryBundleBytes,
+            fileCount: info.aggregate.fileCount,
+            remainingRegistryFileCount: info.aggregate.remainingRegistryFileCount,
+            backendMatchesBuild: info.discrepancy?.matches ?? "",
+          }
+        : {}),
+    };
+    await writeGithubOutputs(flags["github-output"], scalarOutputs);
+    if (!deps.log) console.error(formatBudgetSummaryLine(info));
     log(JSON.stringify(info));
     return info;
   }

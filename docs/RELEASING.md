@@ -9,16 +9,36 @@
 | **Beta** | `dinkus-payments-beta` | `r_sffx6l4z6mpqliki` | `X.Y.Z-beta.N` (e.g. `0.2.9-beta.1`) |
 | **Stable** | `dinkus-payments` | `r_3brsc2on3bu673rn` | `X.Y.Z` (e.g. `0.2.9`) |
 
-- Every release builds the Cloudflare sandbox artifact (`dist/sandbox/plugin.mjs`) and fails when it is over the 120 KiB plugin budget (`122,880` bytes). That leaves 8 KiB below the size the EmDash Registry refuses (`131,072` bytes), which the release scripts check again.
 - Historical git tags before `v0.2.8` are never backfilled; the stable tag baseline is `v0.2.8`.
 - Every GitHub Actions `uses:` reference in `.github/workflows/*.yml` is pinned to a full 40-character commit SHA (enforced by `npm run audit:repo`).
 - All release buttons are on **Release** (`.github/workflows/release.yml`), pressed on `main`: `action: cut-beta`, `add-fix` and `promote`. A button run never publishes; it pushes a version tag, and that tag's run publishes (`vX.Y.Z-beta.N` to `dinkus-payments-beta`, `vX.Y.Z` to `dinkus-payments`). `.github/workflows/emdash-release.yml` is a `workflow_call`-only helper that only the tag run calls. DinkusKit Commerce and Ship run the same files, so all three plugins release the same way.
+
+## Check the Registry bundle offline
+
+With dependencies installed, run the same checks as `bin/verify-payments full` and CI:
+
+```bash
+npm run build
+node scripts/registry-build-identity.mjs
+node scripts/release-flow.mjs check-bundle-size --package
+```
+
+In the delegated release job the gated `GITHUB_REF` selects the release for all three budget checks. A beta tag selects `dinkus-payments-beta` and the tag version even though the built manifest still describes the stable source. A stable tag must match `package.json`. Explicit packaging or check selectors must agree with the tag. To reproduce a beta check offline, set `GITHUB_REF=refs/tags/v0.8.0-beta.2` (for example) for both build and package commands. Without a release tag or explicit selector, checks use the source identity. The approval never selects the release.
+
+The last command prepares a temporary release archive without publishing it. It verifies that `backend.js` matches `dist/sandbox/plugin.mjs` byte for byte. Build, package checks and release preparation share `scripts/registry-bundle-budget.mjs`. Reports show SHA-256, exact bytes, signed delta, and two separate margins:
+
+- **Internal budget**: `122,880` bytes (120 KiB) minus backend bytes. This leaves an **8,192-byte emergency reserve**.
+- **Registry capacity**: `131,072` bytes (128 KiB) minus backend bytes. No file may exceed that decompressed ceiling, even with approval. The archive may contain at most `262,144` decompressed bytes across `20` regular files.
+
+The default delta uses the fixed first-pilot Payments backend (`113,934` bytes at `6c61906ba7be4de841cd3b6062e3e8c3360dba67`), not rolling `main`. To compare with another build, supply `--baseline-bytes N` or `--baseline-file PATH` (a backend or JSON report). Neither changes the limits.
+
+**Reserve use requires explicit maintainer review.** Only with that approval, include one `registry-reserve-exception.json` at the repository root in the reviewed change. All three checks read this same optional record. Specify either a single `plugin` and `release` or a non-empty `scopes` array of distinct exact `{ "plugin", "release" }` entries (no wildcards; do not combine `scopes` with top-level `plugin`/`release`) when one reviewed artifact must pass through source, beta and stable release identities without editing the record during promotion. Also specify `artifact` (`backend.js`), `artifactSha256`, `extraBytes`, `emergencyCapacityLeftBytes`, `merchantBenefit`, `alternativesTried` (a nonempty list), `approvedBy`, `approvedAt`, `recoveryOwner` and `recoveryBy`. Dates are inclusive UTC calendar dates (`YYYY-MM-DD`). Any artifact or scope change requires fresh review. Remove the record when the backend fits the target again; expired or unnecessary records fail verification.
 
 ## Delegated Registry Publishing (No Stored PDS Credentials)
 
 Registry publishing uses GitHub OIDC, Sigstore build provenance (`actions/attest-build-provenance`), and the EmDash delegated release service (`emdash-cms/emdash/apps/release-action` targeting `https://releases.emdashcms.com`), so no Atmosphere/PDS handle or app-password secret is stored in this repository.
 
-1. `.github/scripts/prepare-emdash-release.mjs` copies the audited Cloudflare sandbox prebundle (`dist/sandbox/plugin.mjs`) into an isolated temporary directory and invokes the official `emdash-plugin release prepare <slug@version>` command there, producing `.emdash-release/<slug>-<version>.tar.gz` plus the `publisher-did`, `bundle-file`, and `selector` outputs.
+1. `.github/scripts/prepare-emdash-release.mjs` validates `dist/sandbox/plugin.mjs` against `scripts/registry-bundle-budget.mjs`, copies it into an isolated temporary directory, invokes the official `emdash-plugin release prepare <slug@version>` command there to produce `.emdash-release/<slug>-<version>.tar.gz`, and then verifies the packaged `backend.js` inside that tarball byte-for-byte against `dist/sandbox/plugin.mjs` along with all per-file, aggregate, file-count, and reserve-policy checks before emitting the `publisher-did`, `bundle-file`, and `selector` outputs.
 2. `actions/attest-build-provenance` signs build provenance over the prepared bundle tarball (`id-token: write`, `attestations: write`).
 3. `scripts/registry-release-media.mjs` checks that the prepared `.emdash-release/emdash-plugin.jsonc` names the gated tag's version and the expected listing slug, checks each `release.artifacts` image (PNG, JPEG or WebP, at most 1 MiB, at most eight screenshots), and copies the images beside that manifest at the same relative paths.
 4. `.github/scripts/ensure-emdash-workflow-connection.mjs` calls `ReleaseServiceClient.waitForWorkflowConnection` with the audience-bound GitHub OIDC token (up to 30 minutes when a new workflow connection is awaiting dashboard approval) **before** the final repository permission check runs. Once the workflow connection is `"connected"`, `emdash-release.yml` mints a read-only release App installation token (`permission-contents: read` only, zero write capability) and runs `node scripts/release-flow.mjs verify-authority` to re-verify that the human `Release-Actor` still holds repository write access.

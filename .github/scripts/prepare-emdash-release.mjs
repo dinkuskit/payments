@@ -3,85 +3,47 @@ import { appendFile, copyFile, cp, mkdir, mkdtemp, readFile, rm, stat, writeFile
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import {
+  BASELINE_OPTIONS,
+  formatBudgetSummaryLine,
+  inspectPluginBytes,
+  loadBaselineBytes,
+  loadReserveException,
+  verifyPackagedRegistryBundle,
+} from "../../scripts/registry-bundle-budget.mjs";
+import { resolveBundleRelease } from "../../scripts/release-flow.mjs";
 
-const MAX_PLUGIN_BYTES = 131_072;
-const SEMVER_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
-const STABLE_SLUG = "dinkus-payments";
-const STABLE_NAME = "DinkusKit Payments";
-const BETA_SLUG = "dinkus-payments-beta";
-const BETA_NAME = "DinkusKit Payments (Beta)";
-
-function parseArgs(argv) {
-  const options = {
-    outDir: ".emdash-release",
-    version: undefined,
-    slug: undefined,
-    name: undefined,
-    selector: undefined,
-    githubOutput: process.env.GITHUB_OUTPUT,
-  };
-
-  for (let index = 0; index < argv.length; index += 1) {
-    const arg = argv[index];
-    if (arg === "--out-dir") {
-      options.outDir = argv[index + 1] ?? options.outDir;
-      index += 1;
-    } else if (arg.startsWith("--out-dir=")) {
-      options.outDir = arg.slice("--out-dir=".length);
-    } else if (arg === "--version") {
-      options.version = argv[index + 1];
-      index += 1;
-    } else if (arg.startsWith("--version=")) {
-      options.version = arg.slice("--version=".length);
-    } else if (arg === "--slug") {
-      options.slug = argv[index + 1];
-      index += 1;
-    } else if (arg.startsWith("--slug=")) {
-      options.slug = arg.slice("--slug=".length);
-    } else if (arg === "--name") {
-      options.name = argv[index + 1];
-      index += 1;
-    } else if (arg.startsWith("--name=")) {
-      options.name = arg.slice("--name=".length);
-    } else if (arg === "--github-output") {
-      options.githubOutput = argv[index + 1];
-      index += 1;
-    } else if (arg.startsWith("--github-output=")) {
-      options.githubOutput = arg.slice("--github-output=".length);
-    } else if (!arg.startsWith("-") && !options.selector) {
-      options.selector = arg;
-    } else {
-      throw new Error(`Unknown argument: ${arg}`);
-    }
+const { values, positionals } = parseArgs({
+  allowPositionals: true,
+  options: {
+    ...BASELINE_OPTIONS,
+    "out-dir": { type: "string", default: ".emdash-release" },
+    "github-output": { type: "string" },
+    version: { type: "string" },
+    slug: { type: "string" },
+    name: { type: "string" },
+  },
+});
+if (positionals.length > 1) throw new Error("Expected at most one release selector.");
+if (positionals.length) {
+  const match = /^(.+)@([^@]+)$/.exec(positionals[0]);
+  if (!match) throw new Error(`Invalid release selector "${positionals[0]}". Expected <slug>@<version>.`);
+  if ((values.slug !== undefined && values.slug !== match[1]) ||
+      (values.version !== undefined && values.version !== match[2])) {
+    throw new Error("Release selector conflicts with --slug or --version.");
   }
-
-  if (options.selector) {
-    const separator = options.selector.lastIndexOf("@");
-    if (separator <= 0 || separator === options.selector.length - 1) {
-      throw new Error(`Invalid release selector "${options.selector}". Expected <slug>@<version>.`);
-    }
-    options.slug = options.slug ?? options.selector.slice(0, separator);
-    options.version = options.version ?? options.selector.slice(separator + 1);
-  }
-
-  return options;
+  values.slug = match[1];
+  values.version = match[2];
 }
 
 const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const {
-  outDir,
-  version: requestedVersion,
-  slug: requestedSlug,
-  name: requestedName,
-  githubOutput,
-} = parseArgs(process.argv.slice(2));
-const releaseDir = resolve(rootDir, outDir);
+const githubOutput = values["github-output"] ?? process.env.GITHUB_OUTPUT;
+const releaseDir = resolve(rootDir, values["out-dir"]);
 
-const rootPackage = JSON.parse(await readFile(resolve(rootDir, "package.json"), "utf8"));
 const pluginConfig = JSON.parse(await readFile(resolve(rootDir, "emdash-plugin.jsonc"), "utf8"));
 
 const builtPluginPath = resolve(rootDir, "dist/sandbox/plugin.mjs");
-const builtManifestPath = resolve(rootDir, "dist/sandbox/manifest.json");
 
 const pluginStats = await stat(builtPluginPath).catch(() => null);
 if (!pluginStats?.isFile()) {
@@ -89,33 +51,20 @@ if (!pluginStats?.isFile()) {
     "Missing dist/sandbox/plugin.mjs. Run `npm run build` before preparing the EmDash Registry release package.",
   );
 }
-if (pluginStats.size >= MAX_PLUGIN_BYTES) {
-  throw new Error(
-    `dist/sandbox/plugin.mjs is ${pluginStats.size} bytes, which exceeds the ${MAX_PLUGIN_BYTES}-byte EmDash Registry limit.`,
-  );
-}
 
-const builtManifest = JSON.parse(await readFile(builtManifestPath, "utf8"));
-const releaseVersion = requestedVersion?.trim() || rootPackage.version;
-if (!SEMVER_PATTERN.test(releaseVersion)) {
-  throw new Error(`Invalid release version "${releaseVersion}". Expected semver X.Y.Z or X.Y.Z-beta.N.`);
-}
-if (builtManifest.version !== rootPackage.version) {
-  throw new Error(
-    `Built manifest version (${builtManifest.version}) does not match package.json (${rootPackage.version}). Run \`npm run build\` again.`,
-  );
-}
-
-const isBeta = releaseVersion.includes("-beta.");
-const expectedSlug = isBeta ? BETA_SLUG : STABLE_SLUG;
-const releaseSlug = requestedSlug?.trim() || expectedSlug;
-if (releaseSlug !== expectedSlug) {
-  throw new Error(
-    `Release slug "${releaseSlug}" does not match version "${releaseVersion}" (expected "${expectedSlug}").`,
-  );
-}
-const releaseName = requestedName?.trim() || (isBeta ? BETA_NAME : STABLE_NAME);
+const { plugin: releaseSlug, release: releaseVersion, name, rootPackage } = await resolveBundleRelease(rootDir, values);
+const releaseName = values.name?.trim() || name;
 const selector = `${releaseSlug}@${releaseVersion}`;
+
+const baselineBytes = await loadBaselineBytes(values);
+const exception = await loadReserveException(rootDir);
+await inspectPluginBytes(builtPluginPath, {
+  measuredPath: "dist/sandbox/plugin.mjs",
+  plugin: releaseSlug,
+  release: releaseVersion,
+  baselineBytes,
+  exception,
+});
 
 const stagedPluginConfig = {
   ...pluginConfig,
@@ -195,12 +144,24 @@ try {
     throw new Error("Official release preparation returned unexpected metadata.");
   }
 
+  const stagedBundlePath = join(tempDir, expectedBundle);
+  const packagedReport = await verifyPackagedRegistryBundle({
+    tarballPath: stagedBundlePath,
+    displayTarballPath: expectedBundle,
+    builtPluginPath,
+    displayBuiltPluginPath: "dist/sandbox/plugin.mjs",
+    expectedSlug: releaseSlug,
+    expectedVersion: releaseVersion,
+    baselineBytes,
+    exception,
+  });
+
   await rm(releaseDir, { recursive: true, force: true });
   await mkdir(releaseDir, { recursive: true });
 
   const bundleFilename = basename(expectedBundle);
   const outputBundlePath = resolve(releaseDir, bundleFilename);
-  await copyFile(join(tempDir, expectedBundle), outputBundlePath);
+  await copyFile(stagedBundlePath, outputBundlePath);
   await writeFile(
     resolve(releaseDir, "emdash-plugin.jsonc"),
     `${JSON.stringify(stagedPluginConfig, null, 2)}\n`,
@@ -229,7 +190,7 @@ try {
   }
 
   console.log(
-    `Prepared EmDash Registry release bundle at ${outputBundlePath} for ${selector} (sandbox prebundle: ${pluginStats.size} bytes).`,
+    `Prepared EmDash Registry release bundle at ${outputBundlePath} for ${selector} (${formatBudgetSummaryLine({ ...packagedReport, measuredPath: outputBundlePath })}).`,
   );
 } finally {
   await rm(tempDir, { recursive: true, force: true });
