@@ -29,7 +29,7 @@ it. Hosted Connect was removed from the plugin after v0.6.1.
 | Who calls the provider | The plugin, inside the store | DinkusKit's hosted service |
 | Hosts the plugin may contact | `api.stripe.com`, `api.authorize.net`, `apitest.authorize.net` | `dinkuskit.com`, `payments.dinkuskit.com` |
 | Provider's webhook goes to | The store | The hosted service |
-| Mode | Test or live. No payment with a real account yet ([Status](#status)) | Test only |
+| Mode | Test or live. [Deployed checks](#status) used test mode only | Test only |
 | DinkusKit Commerce | Needs a version newer than v0.9.0 | Up to v0.9.0, Commerce starts checkout through the hosted service |
 
 With own keys, no `*.dinkuskit.com` host is needed to set up, pay, refund or
@@ -74,11 +74,12 @@ hands Commerce signed evidence of what the provider confirmed
 ([Direct Stripe](docs/direct-stripe.md),
 [Direct Authorize.net](docs/direct-authorize-net.md)).
 
-This is built and tested against stand-ins for both providers, through EmDash's
-real sandbox and middleware on a local database. No payment has been made with it
-yet on a deployed Worker, on production D1 or with a real Stripe or Authorize.net
-account. [@dinkuskit/host](https://github.com/dinkuskit/host)
-calls the routes for checkout, webhooks and the schedule. The hosted service is
+Automated tests use provider stand-ins with EmDash's sandbox and middleware on a
+local database. Separately, a [deployed store check](docs/DEPLOY.md#check-a-test-order)
+with Payments v0.7.0 on Cloudflare Workers and D1 confirmed a Stripe test payment
+and refund, then an Authorize.net sandbox payment and void. Neither used live cards.
+[@dinkuskit/host](https://github.com/dinkuskit/host) calls the routes for
+checkout, webhooks and the schedule. The hosted service is
 limited to test mode. Deployment and live payment traffic remain separate human
 approval gates.
 

@@ -11,7 +11,7 @@ So one Registry listing serves every store, and there is no separate self-hosted
 one.
 
 The DinkusKit store template has the owner's steps:
-[Self-hosting this store](https://github.com/dinkuskit/template-store/blob/main/docs/self-hosting.md).
+[Self-hosting this store](https://github.com/dinkuskit/template-store/blob/main/starter/docs/self-hosting.md).
 A store built another way needs the same parts:
 
 | Part | Where it comes from |
@@ -22,10 +22,30 @@ A store built another way needs the same parts:
 | The provider's webhook | Payments makes it when the keys are saved on a public HTTPS store ([Stripe](direct-stripe.md#saving-a-key), [Authorize.net](direct-authorize-net.md#saving-the-keys)). The store answers it at `/webhooks/payments/stripe` or `/webhooks/payments/authorize-net`, which must be reachable without a sign-in |
 | `EMDASH_ENCRYPTION_KEY` | A secret of the store's Worker. Back it up: without it the saved keys can't be read |
 | A cron trigger every minute | The store's Worker, for [the schedule](direct-stripe.md#the-schedule-settlementreconcile) |
-| Code that sets the store proof key and calls the [`settlement/*` routes](direct-stripe.md#routes-for-the-stores-own-code) | The store. The template's [`packages/host`](https://github.com/dinkuskit/template-store/tree/main/packages/host) does it for checkout, webhooks and the schedule |
+| Code that sets the store proof key and calls the [`settlement/*` routes](direct-stripe.md#routes-for-the-stores-own-code) | The store. The template uses [`@dinkuskit/host`](https://github.com/dinkuskit/template-store/blob/main/docs/implementation/host-checkout.md) for checkout, webhooks and the schedule |
 
-No payment has been made this way yet on a deployed Worker, or with a real Stripe
-or Authorize.net account.
+### Check a test order
+
+1. Use a Stripe test key or choose **Test** with Authorize.net sandbox keys.
+   Check that **Payment settings** says **test mode**. On the
+   [deployed starter](https://github.com/dinkuskit/template-store/blob/main/starter/docs/DEPLOY.md#take-payments),
+   open `/_emdash/api/dinkus/health` as an Administrator. `checkoutOpen: true`
+   means checkout is open, not that a payment has gone through.
+2. Pay once with the provider's test card. Match the amount at the provider to
+   the paid test order in Commerce. If the provider shows a payment but the
+   order is missing, don't pay again. Check webhook deliveries and the Worker's
+   one-minute schedule.
+3. To check later updates, refund the test payment at Stripe or void the
+   captured payment at Authorize.net **before it settles**. Before disconnecting,
+   open the same order in Commerce and check its payment status, not its
+   fulfillment status.
+
+A December 2026 check on a deployed Worker with D1 (Payments `0.7.0`, Commerce
+`0.10.0`, `@dinkuskit/host` `0.1.0`, EmDash `1.8.0`) found one paid test order
+per provider. Commerce then showed **Refunded** for Stripe and **Voided** for
+Authorize.net. Authorize.net reported both notices delivered. The Stripe result
+doesn't isolate webhook delivery from the schedule. These were provider-side
+reversals, not calls to `settlement/reverse` or tests of live payments.
 
 ## The hosted service
 
