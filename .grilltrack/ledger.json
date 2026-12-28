@@ -3939,6 +3939,88 @@
       "superseded_by": null,
       "updated_at": "2026-11-24T14:58:49+00:00",
       "verification_ref": null
+    },
+    {
+      "baseline_ref": null,
+      "candidate_refs": [],
+      "choice": "Add idempotent Stripe settlement/cancel (CAS cancelRequested, read-first, expire open unpaid sessions only, re-read terminal unpaid) and switch new Authorize.net checkouts to AcceptUI.js SAQ-A lightbox (auto-discover publicClientKey via getMerchantDetailsRequest with lazy backfill, settlement/submit with durable inFlightSubmission lease and duplicateWindow=0, 0s settlement/cancel) while draining pre-upgrade Accept Hosted attempts safely without minting replacement form tokens.",
+      "context_ref": null,
+      "created_at": "2026-12-28T13:20:46+00:00",
+      "deferred_reason": null,
+      "delivery_ref": null,
+      "dependencies": [],
+      "domain": "Checkout return pages",
+      "history": [
+        {
+          "at": "2026-12-28T13:20:46+00:00",
+          "choice": "Add idempotent Stripe settlement/cancel (CAS cancelRequested, read-first, expire open unpaid sessions only, re-read terminal unpaid) and switch new Authorize.net checkouts to AcceptUI.js SAQ-A lightbox (auto-discover publicClientKey via getMerchantDetailsRequest with lazy backfill, settlement/submit with durable inFlightSubmission lease and duplicateWindow=0, 0s settlement/cancel) while draining pre-upgrade Accept Hosted attempts safely without minting replacement form tokens.",
+          "from": "proposed",
+          "implementation_ref": null,
+          "note": "user accepted the scoped decision",
+          "repair_required": false,
+          "review_classifications": [],
+          "review_ref": null,
+          "review_result": null,
+          "review_source_identity": null,
+          "to": "locked",
+          "verification_ref": null
+        }
+      ],
+      "id": "payments-acceptui-instant-cancel-20261228",
+      "implementation_ref": null,
+      "question": "How should Stripe and Authorize.net support immediate unpaid cancellation while keeping pre-upgrade Accept Hosted checkouts safe?",
+      "rationale": "Lets shoppers cancel or update an unpaid checkout immediately on both Stripe and Authorize.net without leaving live hosted payment tokens open, while keeping SAQ-A scope and draining legacy attempts safely.",
+      "repair_required": false,
+      "review_classifications": [],
+      "review_history": [],
+      "review_ref": null,
+      "review_result": null,
+      "review_source_identity": null,
+      "status": "locked",
+      "superseded_by": null,
+      "updated_at": "2026-12-28T13:20:46+00:00",
+      "verification_ref": null
+    },
+    {
+      "baseline_ref": null,
+      "candidate_refs": [],
+      "choice": "Retain up to four deduplicated outgoing provider keys in an encrypted { active, draining } envelope (reading legacy flat keys seamlessly), route verify/cancel/webhook/reverse/reconcile across active and draining by { provider, merchantAccountId, mode }, keep single active checkout provider semantics, auto-retire empty draining keys, and expose a zero-secret Remove draining key danger override.",
+      "context_ref": null,
+      "created_at": "2026-12-28T13:20:46+00:00",
+      "deferred_reason": null,
+      "delivery_ref": null,
+      "dependencies": [],
+      "domain": "Checkout return pages",
+      "history": [
+        {
+          "at": "2026-12-28T13:20:47+00:00",
+          "choice": "Retain up to four deduplicated outgoing provider keys in an encrypted { active, draining } envelope (reading legacy flat keys seamlessly), route verify/cancel/webhook/reverse/reconcile across active and draining by { provider, merchantAccountId, mode }, keep single active checkout provider semantics, auto-retire empty draining keys, and expose a zero-secret Remove draining key danger override.",
+          "from": "proposed",
+          "implementation_ref": null,
+          "note": "user accepted the scoped decision",
+          "repair_required": false,
+          "review_classifications": [],
+          "review_ref": null,
+          "review_result": null,
+          "review_source_identity": null,
+          "to": "locked",
+          "verification_ref": null
+        }
+      ],
+      "id": "payments-drain-on-switch-20261228",
+      "implementation_ref": null,
+      "question": "How should disconnecting or switching payment accounts handle unfinished checkouts, refunds, voids, webhooks, and reconciliation?",
+      "rationale": "Prevents orphaned open payments, refunds, and webhooks during account, mode, or provider transitions while keeping new checkouts strictly on one active account.",
+      "repair_required": false,
+      "review_classifications": [],
+      "review_history": [],
+      "review_ref": null,
+      "review_result": null,
+      "review_source_identity": null,
+      "status": "locked",
+      "superseded_by": null,
+      "updated_at": "2026-12-28T13:20:47+00:00",
+      "verification_ref": null
     }
   ],
   "last_activation": {
@@ -3961,5 +4043,5 @@
   "status": "active",
   "title": "Join Payments Registry consumer and merged CLI scaffold",
   "track_id": "gt-join-c940502e43043ae187f9f0bfc182a8e9",
-  "updated_at": "2026-12-22T23:26:42+00:00"
+  "updated_at": "2026-12-28T13:20:47+00:00"
 }

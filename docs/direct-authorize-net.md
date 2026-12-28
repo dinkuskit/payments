@@ -59,24 +59,41 @@ or makes a new one. `webhookHealth` says how that went:
 | `none` | This store has no public HTTPS address |
 | `unknown` | The list of webhooks could not be read. Looked at again in an hour |
 
-## The pay page
+## The pay page (`AcceptUI.js` SAQ-A lightbox & `v0.7.0` compatibility)
 
-A plugin can't serve HTML, so the store renders the page that opens the card
-form. `settlement/start` answers the usual fields and:
+Callers that opt in by passing `flow: "accept_ui"` (or `instrument: "accept_ui"`)
+to `settlement/start` use Authorize.net `AcceptUI.js` (SAQ-A lightbox) without
+minting an external `getHostedPaymentPageRequest` form token, auto-discover
+`publicClientKey` via `getMerchantDetailsRequest` (lazily backfilled for
+pre-existing keys without changing `binding`), and receive:
 
 ```ts
-{ provider: "authorize_net", mode, formToken: string | null, hostedUrl: string | null }
+{
+  provider: "authorize_net",
+  mode,
+  formToken: null,
+  hostedUrl: null,
+  acceptUi: { apiLoginId: string, clientKey: string, scriptUrl: string } | null,
+}
 ```
 
-Post `formToken` as the form field `token` to `hostedUrl` from a full page, never
-a frame. Call `start` again on every visit to that page:
+`scriptUrl` is `https://js.authorize.net/v3/AcceptUI.js` for `live` and
+`https://jstest.authorize.net/v3/AcceptUI.js` for `test`.
 
-- One checkout has one form at a time. Every visit gets the same token for its 15
-  minutes.
-- After that a new one is made only if every list shows **no** transaction for
-  this checkout, not even a declined one. The shopper can correct a card in the
-  form that is open.
-- `formToken: null` means there is nothing to pay now. Go by `outcome`.
+- `settlement/submit` accepts `{ attemptId, submissionId, opaqueData: { dataDescriptor, dataValue } }`
+  (`COMMON.ACCEPT.INAPP.PAYMENT` and USD `COMMON.APPLE.INAPP.PAYMENT`), CAS-acquires a durable
+  `inFlightSubmission` lease before calling `createTransactionRequest` (`authCaptureTransaction`,
+  `duplicateWindow = 0`, `refId = invoiceRef`, `order.invoiceNumber = invoiceRef`), clears the lease
+  on decline (`responseCode = 2`) for immediate retry, locks `held` on `responseCode = 4`, and keeps
+  the lease until full 3-list reconciliation on timeout.
+- `settlement/cancel` on `AcceptUI.js` attempts cancels immediately in `0s` when no submission is
+  in-flight, held, or captured.
+- Existing `v0.7.0` consumers that omit `flow: "accept_ui"` continue to receive
+  `{ formToken, hostedUrl }` from the released Accept Hosted contract so Payments can
+  upgrade ahead of store pay pages safely.
+- Pre-upgrade legacy Accept Hosted attempts (`sessionUrl` set, no `flow`) never mint
+  a replacement form token; `settlement/cancel` returns `PAYMENT_HELD` until
+  `max(requestExpiresAt, sessionExpiresAt) + 300` seconds (`20m`) and an untruncated 3-list clean scan.
 
 `session.sessionId` is the checkout's own reference and never changes.
 `session.redirectUrl` is null: give Commerce your pay page's address. Both return

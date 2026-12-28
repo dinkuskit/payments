@@ -122,7 +122,16 @@ export async function directHost({ siteUrl = "https://shop.example", stripe = fa
       `https://shop.example/_emdash/api/plugins/${pluginId}/${route}`,
       { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: bytes ? input as unknown as BodyInit : JSON.stringify(input) },
     ));
-    if (answer.success) return { ok: true, data: answer.data as T };
+    if (answer.success) {
+      if (route === "settlement/start" && !bytes) {
+        const data = answer.data as { session?: { sessionId?: string } } | undefined;
+        const minor = (input as { lock?: { payment?: { total?: { minor?: string } } } })?.lock?.payment?.total?.minor;
+        if (data?.session?.sessionId && minor) {
+          anet.lastAttempt = { invoice: data.session.sessionId, amount: Number(minor) };
+        }
+      }
+      return { ok: true, data: answer.data as T };
+    }
     const message = answer.error?.message ?? "";
     return { ok: false, code: /\b([A-Z]+(?:_[A-Z]+)+): /.exec(message)?.[1] ?? String(answer.error?.code), message };
   }
@@ -156,8 +165,12 @@ export async function directHost({ siteUrl = "https://shop.example", stripe = fa
     async setting<T>(key: string): Promise<T | null> {
       const raw = await host.inspect.settings.raw(key);
       if (raw === null || raw === undefined) return null;
-      return JSON.parse(await decodePluginSettingValue<string>(pluginId, key, raw, host.manifest.admin.settingsSchema!,
-        await resolvePluginEncryptionKeys({ EMDASH_ENCRYPTION_KEY: encryptionKey }))) as T;
+      const parsed = JSON.parse(await decodePluginSettingValue<string>(pluginId, key, raw, host.manifest.admin.settingsSchema!,
+        await resolvePluginEncryptionKeys({ EMDASH_ENCRYPTION_KEY: encryptionKey }))) as unknown;
+      if (key === "provider_keys" && parsed && typeof parsed === "object" && "active" in parsed) {
+        return ((parsed as { active: T | null }).active ?? null) as T | null;
+      }
+      return parsed as T;
     },
     rows: async () => ({
       attempts: await host.inspect.storage.list("attempts"),

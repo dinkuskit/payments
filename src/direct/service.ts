@@ -7,7 +7,7 @@ import {
 import { sha256Hex, type StripeKeys } from "./keys.js";
 import { createAttempt, releaseLease, saveProgress } from "./ledger.js";
 import {
-  disputeKinds, encodeForm, isRecord, readAll, readCheckout, StripeError, type JsonRecord, type StripeClient,
+  disputeKinds, encodeForm, hasInFlightIntent, isRecord, readAll, readCheckout, StripeError, type JsonRecord, type StripeClient,
 } from "./stripe.js";
 import type { DirectAttemptRecord, FinancialOperationType, ReversalOperationRecord } from "./types.js";
 
@@ -91,6 +91,27 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
   async function obtainSession(held: DirectAttemptRecord): Promise<DirectAttemptRecord | null> {
     // From here on the saved request ends too soon for Stripe to open a page from it.
     const tooLate = now() > (held.requestExpiresAt - STRIPE_MIN_PAGE_SECONDS) * 1000 + RETRY_MS;
+    if (held.cancelRequested) {
+      if (!held.sentAt) {
+        await finish(held, null, { status: "not_created", cancelRequested: true, reason: "cancelled_before_send" });
+        return null;
+      }
+      // Read-only recovery of a lost creation response: NEVER call `createSession` after cancellation.
+      let session: JsonRecord | null = null;
+      let reason = "create_unconfirmed";
+      try {
+        session = await findSession(held, held.sentAt);
+        if (!session && tooLate) {
+          await finish(held, null, { status: "not_created", cancelRequested: true, reason: "never_created" });
+          return null;
+        }
+      } catch (error) {
+        reason = failure(error);
+      }
+      if (session) return saveSession(held, session);
+      await finish(held, now() + RETRY_MS, { cancelRequested: true, reason });
+      return null;
+    }
     if (tooLate && !held.sentAt) {
       await finish(held, null, { status: "not_created", reason: "never_sent" });
       return null;
@@ -354,8 +375,91 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
     return core.completeReversal(held, attemptId, id);
   }
 
+  /**
+   * Idempotent 0s Stripe session cancel (D5). CAS-sets `cancelRequested = true` before
+   * calling Stripe, reads the session first, only calls `/expire` when `open` and no
+   * PaymentIntent is `processing` or `requires_action`, and re-reads to confirm terminal
+   * unpaid (`status === "expired" && payment_status === "unpaid" && noChargeCanFollow`).
+   */
+  async function cancel(attemptId: unknown): Promise<AttemptResult & { cancelOutcome: "expired-unpaid" | "not-created" | "in_flight" | "paid-observed" }> {
+    const row = await core.readAttempt(attemptId);
+    assertBinding(row);
+    const held = await claim(attempts, row.id);
+    if (!held) return { ...result(row, { outcome: "unknown", reason: "busy" }), cancelOutcome: "in_flight" };
+    return holding(attempts, held, async () => {
+      if (held.status === "paid") {
+        const synced = held.sessionId ? await sync(held as BoundAttempt, true) : result(held);
+        return { ...synced, cancelOutcome: "paid-observed" };
+      }
+      if (held.status === "expired" || held.status === "not_created") {
+        await finish(held, null, { cancelRequested: true });
+        const outcome = held.status === "not_created" || !held.sessionUrl ? "not-created" : "expired-unpaid";
+        return { ...result({ ...held, cancelRequested: true }), cancelOutcome: outcome };
+      }
+      // Fence re-minting durably before any external Stripe call.
+      if (!await saveProgress(attempts, held, { cancelRequested: true }, { now: now(), leaseMs: LEASE_MS })) {
+        return { ...(await reread(row.id)), cancelOutcome: "in_flight" };
+      }
+      const fenced: DirectAttemptRecord = { ...held, cancelRequested: true };
+      if (!fenced.sessionId) {
+        if (!fenced.sentAt) {
+          await finish(fenced, null, { status: "not_created", cancelRequested: true, reason: "cancelled_before_send" });
+          return { ...result({ ...fenced, status: "not_created", reason: "cancelled_before_send" }), cancelOutcome: "not-created" };
+        }
+        // Keep `status: "creating"` so verify/reconcile recover via read-only `findSession` while `cancelRequested` blocks any new mint.
+        await finish(fenced, now() + RETRY_MS, { status: "creating", cancelRequested: true, reason: "create_unconfirmed" });
+        return { ...result({ ...fenced, status: "creating", reason: "create_unconfirmed" }, { outcome: "unknown" }), cancelOutcome: "in_flight" };
+      }
+
+      let session: JsonRecord;
+      try {
+        session = await stripe.session(fenced.sessionId);
+      } catch (error) {
+        const reason = failure(error);
+        await finish(fenced, now() + RETRY_MS, { cancelRequested: true, reason });
+        return { ...result({ ...fenced, reason }, { outcome: "unknown" }), cancelOutcome: "in_flight" };
+      }
+      const initial = readCheckout(session);
+      if (initial.state === "paid") {
+        return { ...(await sync(fenced as BoundAttempt, true, session)), cancelOutcome: "paid-observed" };
+      }
+      if (hasInFlightIntent(session) || session.payment_status !== "unpaid") {
+        await finish(fenced, now() + RETRY_MS, { status: "held", cancelRequested: true, reason: "payment_in_flight" });
+        return { ...result({ ...fenced, status: "held", reason: "payment_in_flight" }, { outcome: "unknown" }), cancelOutcome: "in_flight" };
+      }
+      if (initial.state === "open") {
+        try {
+          await stripe.expireSession(fenced.sessionId, `dinkus-expire-${await sha256Hex(`${fenced.storeId}\n${fenced.id}`)}`);
+        } catch (error) {
+          const reason = failure(error);
+          await finish(fenced, now() + RETRY_MS, { status: "held", cancelRequested: true, reason });
+          return { ...result({ ...fenced, status: "held", reason }, { outcome: "unknown" }), cancelOutcome: "in_flight" };
+        }
+        try {
+          session = await stripe.session(fenced.sessionId);
+        } catch (error) {
+          const reason = failure(error);
+          await finish(fenced, now() + RETRY_MS, { status: "held", cancelRequested: true, reason });
+          return { ...result({ ...fenced, status: "held", reason }, { outcome: "unknown" }), cancelOutcome: "in_flight" };
+        }
+      }
+      const finalReading = readCheckout(session);
+      if (finalReading.state === "paid") {
+        return { ...(await sync(fenced as BoundAttempt, true, session)), cancelOutcome: "paid-observed" };
+      }
+      if (finalReading.state === "expired") {
+        const saved = await finish(fenced, null, { status: "expired", cancelRequested: true, reason: "cancelled" });
+        if (!saved) return { ...result(fenced, { outcome: "unknown", reason: "busy", more: true }), cancelOutcome: "in_flight" };
+        const end = result({ ...fenced, status: "expired", reason: "cancelled" });
+        return { ...end, more: false, cancelOutcome: end.outcome === "not-created" ? "not-created" : "expired-unpaid" };
+      }
+      await finish(fenced, now() + RETRY_MS, { status: "held", cancelRequested: true, reason: "payment_in_flight" });
+      return { ...result({ ...fenced, status: "held", reason: "payment_in_flight" }, { outcome: "unknown" }), cancelOutcome: "in_flight" };
+    });
+  }
+
   return {
-    start, verify, webhook, reverse, core, stripe,
+    start, verify, cancel, webhook, reverse, core, stripe,
     /** Go on with work the schedule claimed. */
     resumeAttempt: (held: DirectAttemptRecord) => look(held, held),
     resumeReversal: (held: ReversalOperationRecord, attempt: DirectAttemptRecord) => core.advance(held, attempt, () => refundOnce(held, attempt.id)),

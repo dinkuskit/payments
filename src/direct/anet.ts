@@ -20,8 +20,10 @@ import type { DirectAttemptRecord, DirectAttemptStatus, DirectMode, ReversalOper
  *
  * - A payment is found again by its own `invoiceRef`, a refund by its `refundRef`.
  * - A form token charges nothing and a void can happen only once, so both may be
- *   asked for again. A refund is sent once and from then on only looked for.
- * - "Not found" counts only when every list was read to its end.
+ *   asked for again. A refund or an AcceptUI.js charge is sent once and from then
+ *   on only looked for.
+ * - "Not found" counts only when every list was read to its end (and, for an
+ *   uncertain charge submission, only past its safe settlement boundary).
  */
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -46,6 +48,13 @@ const MAX_BATCH_PAGES = 5;
 const MAX_READS = 2;
 
 const HELD = ["FDSPendingReview", "FDSAuthorizedPendingReview"];
+export const ACCEPT_UI_DESCRIPTORS = new Set(["COMMON.ACCEPT.INAPP.PAYMENT", "COMMON.APPLE.INAPP.PAYMENT"]);
+export const acceptUiScriptUrl = (mode: DirectMode): string =>
+  mode === "live" ? "https://js.authorize.net/v3/AcceptUI.js" : "https://jstest.authorize.net/v3/AcceptUI.js";
+export function extractPublicClientKey(merchant: JsonRecord): string | null {
+  const raw = merchant.publicClientKey;
+  return typeof raw === "string" && raw.trim().length > 0 && raw.length <= 256 ? raw.trim() : null;
+}
 export const CAPTURED = ["capturedPendingSettlement", "settledSuccessfully"];
 /** On its way from captured to settled: neither a void nor a refund can be made. */
 const SETTLING = ["updatingSettlement", "pendingSettlement", "pendingFinalSettlement"];
@@ -145,6 +154,46 @@ export function createAnetClient(fetch: StripeFetch, keys: Pick<AnetKeys, "mode"
       const refused = String(recordOf(Array.isArray(errors) ? errors[0] : null).errorCode);
       return { refused: /^\d{1,6}$/.test(refused) ? refused : "declined" };
     },
+    /** Charge a tokenized AcceptUI.js SAQ-A payment (`duplicateWindow = 0` so declined retries succeed immediately). */
+    async chargeAcceptUi(input: {
+      opaqueData: { dataDescriptor: string; dataValue: string };
+      amountMinor: number;
+      invoiceRef: string;
+      taxMinor?: number;
+    }): Promise<
+      | { outcome: "approved"; transId: string }
+      | { outcome: "held"; transId: string }
+      | { outcome: "declined"; code: string }
+      | { outcome: "unclear"; code: string }
+    > {
+      const amount = (input.amountMinor / 100).toFixed(2);
+      const tax = input.taxMinor && input.taxMinor > 0 ? { amount: (input.taxMinor / 100).toFixed(2) } : undefined;
+      const transactionRequest: JsonRecord = {
+        transactionType: "authCaptureTransaction",
+        amount,
+        payment: { opaqueData: { dataDescriptor: input.opaqueData.dataDescriptor, dataValue: input.opaqueData.dataValue } },
+        order: { invoiceNumber: input.invoiceRef },
+        ...(tax ? { tax } : {}),
+        transactionSettings: { setting: [{ settingName: "duplicateWindow", settingValue: "0" }] },
+      };
+      let body: unknown;
+      try {
+        body = await transport.request({ createTransactionRequest: { merchantAuthentication, refId: input.invoiceRef, transactionRequest } });
+      } catch (error) {
+        return { outcome: "unclear", code: anetCode(error) };
+      }
+      const resp = recordOf(recordOf(body).transactionResponse);
+      const code = String(resp.responseCode ?? "");
+      const transId = String(resp.transId ?? "");
+      if (code === "1" && /^[1-9]\d*$/.test(transId)) return { outcome: "approved", transId };
+      if (code === "4" && /^[1-9]\d*$/.test(transId)) return { outcome: "held", transId };
+      if (code === "2") {
+        const errCode = String(recordOf(Array.isArray(resp.errors) ? resp.errors[0] : null).errorCode ?? "declined");
+        return { outcome: "declined", code: /^\d{1,6}$/.test(errCode) ? errCode : "declined" };
+      }
+      const errCode = String(recordOf(Array.isArray(resp.errors) ? resp.errors[0] : null).errorCode ?? "transaction_unclear");
+      return { outcome: "unclear", code: /^[A-Z]?\d{1,6}$/.test(errCode) ? errCode : "transaction_unclear" };
+    },
     webhooks: (method: "GET" | "POST" | "PUT" | "DELETE", id = "", body?: JsonRecord) => createAuthorizeNetFetchTransport({
       endpoint: `${new URL(api).origin}/rest/v1/webhooks${id && `/${encodeURIComponent(id)}`}`, method, fetch: safeFetch,
       headers: { authorization: `Basic ${btoa(`${keys.apiLoginId}:${keys.transactionKey}`)}` },
@@ -197,20 +246,34 @@ export const verifyAnetEvent = (payload: Uint8Array, headers: Record<string, str
 // Payments
 // ---------------------------------------------------------------------------
 
+export interface AcceptUiInfo {
+  apiLoginId: string;
+  clientKey: string;
+  scriptUrl: string;
+}
+
 export interface AnetStartResult extends AttemptResult {
   provider: "authorize_net";
   mode: DirectMode;
-  /** The store's pay page posts this to `hostedUrl` as `token`. Null when there is nothing to pay. */
+  /** Legacy Accept Hosted token for draining pre-upgrade records only. Always null for AcceptUI.js attempts. */
   formToken: string | null;
   hostedUrl: string | null;
+  /** AcceptUI.js SAQ-A lightbox config returned for new attempts when `clientKey` is available. */
+  acceptUi: AcceptUiInfo | null;
 }
 
 /** `next` is the settlement time to go on from, when batches are left that another call can read. `cut`: a list changed while it was read. */
 type Found = { matches: JsonRecord[]; complete: boolean; /** When the first list was asked for. */ at: number; next?: number; cut?: boolean };
 const INCOMPLETE = "lookup_incomplete";
 
-export function createAnetService(options: CoreOptions & { anet: AnetClient; keys: AnetKeys }) {
+export function createAnetService(options: CoreOptions & {
+  anet: AnetClient;
+  keys: AnetKeys;
+  /** Persists a lazily discovered `publicClientKey` onto `AnetKeys` without changing `binding`. */
+  onSaveClientKey?: (clientKey: string) => Promise<void>;
+}) {
   const { anet, keys } = options;
+  let knownClientKey: string | null = keys.clientKey ?? null;
   // Commerce refuses a session that changes, and the form token does. The payment's own reference does not.
   const core = createDirectCore(options, { ...keys, accountId: keys.merchantId }, row => row.sessionId
     ? { sessionId: row.invoiceRef, redirectUrl: null, createdAt: Math.floor(Date.parse(row.createdAt) / 1000), expiresAt: row.requestExpiresAt }
@@ -419,21 +482,37 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
   async function unpaid(row: DirectAttemptRecord, held: boolean, all: Array<ReturnType<typeof reading>>, found?: Found): Promise<AttemptResult> {
     const waiting = all.find(({ state }) => state === "held") ?? all.find(({ state }) => state === "unclear");
     const tried = all.length > 0 || Boolean(found?.matches.length);
+    const sentAtMs = row.inFlightSubmission ? Date.parse(row.inFlightSubmission.sentAt) : NaN;
+    const horizon = row.inFlightSubmission
+      ? Math.max(settlesAt(row), Number.isFinite(sentAtMs) ? sentAtMs + AUTHORIZE_NET_SETTLE_MARGIN_SECONDS * 1000 : settlesAt(row))
+      : settlesAt(row);
+    // An uncertain submission stays locked until every list is read to its end past the safe settlement boundary.
+    const clearInFlight = Boolean(row.inFlightSubmission) && found?.complete === true && !found.cut && !waiting && found.at >= horizon;
+    const lockedSubmission = Boolean(row.inFlightSubmission) && !clearInFlight;
     // Counted from before the lists were read: they say nothing about what came after.
-    const late = !waiting && (found?.at ?? now()) >= settlesAt(row);
-    const over = !waiting && (row.status === "expired" || row.status === "not_created" || (late && found?.complete === true));
-    const status: DirectAttemptStatus = waiting ? "held" : over ? (row.sessionId ? "expired" : "not_created")
+    const late = !waiting && (found?.at ?? now()) >= horizon;
+    const over = !waiting && !lockedSubmission && (row.status === "expired" || row.status === "not_created" || (late && found?.complete === true));
+    const status: DirectAttemptStatus = waiting ? "held"
+      : lockedSubmission ? (late && !found?.cut && found?.complete === false ? "review" : "held")
+      : over ? (row.sessionId ? "expired" : "not_created")
       // Too much has settled since to read it all, so a person has to look.
       : late ? "review" : "open";
     const paymentId = waiting?.tx.id ?? null;
     const reason = waiting ? (waiting.state === "held" ? "held_for_review" : "payment_unclear")
+      : lockedSubmission ? (status === "review" ? INCOMPLETE : "payment_unclear")
       : !over && found?.complete === false ? INCOMPLETE : tried ? "declined" : null;
-    const saved = held && await finish(row, over || late ? null : waiting ? now() + HELD_MS : overdueAt(row), { status, paymentId, reason });
+    const nextDue = over || (status === "review" && !lockedSubmission) ? null
+      : waiting ? now() + HELD_MS
+      : lockedSubmission ? now() + (status === "review" ? HELD_MS : RETRY_MS)
+      : overdueAt(row);
+    const saved = held && await finish(row, nextDue, {
+      status, paymentId, reason, ...(clearInFlight ? { inFlightSubmission: null } : {}),
+    });
     // An ending that was not saved is not one yet: whoever holds the lease may have died with it.
     if (!saved && (over || late)) return result(row, { outcome: "unknown", reason: "busy", more: true });
-    return result({ ...row, status, paymentId, reason }, {
+    return result({ ...row, status, paymentId, reason, ...(clearInFlight ? { inFlightSubmission: null } : {}) }, {
       // Everything there is to know was read, so nobody has to send this again. A held payment waits for the owner.
-      more: !saved, ...(status === "open" && ended(row) ? { outcome: "unknown" as const } : {}),
+      more: !saved || (lockedSubmission && status === "held"), ...(status === "open" && ended(row) ? { outcome: "unknown" as const } : {}),
     });
   }
 
@@ -458,17 +537,43 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
 
   const verify = async (attemptId: unknown): Promise<AttemptResult> => check(await core.readAttempt(attemptId));
 
+  const isLegacyHosted = (row: DirectAttemptRecord) =>
+    row.flow !== "accept_ui" && row.sessionUrl !== null;
   const usable = (row: DirectAttemptRecord) =>
     keys.ready && row.status === "open" && row.sessionId !== null && row.sessionExpiresAt !== null && now() < row.sessionExpiresAt * 1000 && !ended(row);
-  /** What the store's pay page needs. Only an open checkout with a token that still works has it. */
-  const page = (row: DirectAttemptRecord | null, answer: AttemptResult): AnetStartResult => ({
-    ...withoutProofs(answer), provider: "authorize_net", mode: keys.mode,
-    ...(row && usable(row) ? { formToken: row.sessionId, hostedUrl: row.sessionUrl } : { formToken: null, hostedUrl: null }),
-  });
+  const acceptUiOf = (): AcceptUiInfo | null =>
+    knownClientKey ? { apiLoginId: keys.apiLoginId, clientKey: knownClientKey, scriptUrl: acceptUiScriptUrl(keys.mode) } : null;
+  /** What the store's pay page needs. New attempts return AcceptUI.js config; legacy draining rows retain their existing token without re-minting. */
+  const page = (row: DirectAttemptRecord | null, answer: AttemptResult): AnetStartResult => {
+    const legacy = row !== null && isLegacyHosted(row);
+    const active = row !== null && usable(row) && !row.cancelRequested;
+    return {
+      ...withoutProofs(answer), provider: "authorize_net", mode: keys.mode,
+      formToken: legacy && active ? row.sessionId : null,
+      hostedUrl: legacy && active ? row.sessionUrl : null,
+      acceptUi: !legacy && active && row.flow === "accept_ui" ? acceptUiOf() : null,
+    };
+  };
+
+  async function ensureClientKey(): Promise<void> {
+    if (knownClientKey) return;
+    try {
+      const discovered = extractPublicClientKey(await anet.merchant());
+      if (discovered) {
+        knownClientKey = discovered;
+        await options.onSaveClientKey?.(discovered).catch(() => {});
+      }
+    } catch {
+      // Discovery failure never crashes start; caller observes `acceptUi: null` and retries on Check/Save.
+    }
+  }
 
   async function start(input: unknown): Promise<AnetStartResult> {
     const { payment, successUrl: returnUrl, cancelUrl, startedAt, facts } = await core.readStart(input);
     const { id, storeId } = facts;
+    const rawInput = isRecord(input) ? input : {};
+    // Preserve the released v0.7.0 Accept Hosted contract unless the caller opts in to AcceptUI.js.
+    const wantAcceptUi = rawInput.flow === "accept_ui" || rawInput.instrument === "accept_ui";
     // Authorize.net's page sends the shopper back, and this plugin sends it only HTTPS addresses.
     if (![returnUrl, cancelUrl].every(url => url.startsWith("https:") && !url.includes("#"))) refuse("BAD_RETURN_URL");
     if (!keys.ready && !await attempts.get(id)) refuse("ACCOUNT_NOT_READY");
@@ -476,8 +581,9 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
     const shortRef = generateAuthorizeNetShortRef();
     const saved = await createAttempt(attempts, {
       ...facts,
+      flow: wantAcceptUi ? "accept_ui" : "accept_hosted",
       invoiceRef: await buildAuthorizeNetInvoiceReference(storeId, shortRef).catch(() => refuse("BAD_REQUEST")),
-      // Everything the form needs except the keys, which are added when it is sent.
+      // Everything the charge/form needs except the keys, which are added when it is sent.
       request: JSON.stringify({
         attemptId: id, siteId: storeId, shortRef, total: payment.total, tax: payment.pricing?.tax?.minor, returnUrl, cancelUrl, cardOnly: true,
       }),
@@ -487,18 +593,38 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
       assertBinding(row);
       if (saved.conflict) refuse("REQUEST_CHANGED");
     }
+    // D8/D16: pre-upgrade legacy Accept Hosted rows (no `flow`) NEVER mint a replacement form token.
+    const isPreUpgradeLegacy = row.flow === undefined && row.sessionUrl !== null;
+    if (isPreUpgradeLegacy) {
+      if (ended(row)) return page(null, await check(row));
+      return page(row, result(row));
+    }
     if (row.status !== "creating" && row.status !== "open") return page(row, result(row));
     if (ended(row)) return page(null, await check(row));
-    if (usable(row) || !keys.ready) return page(row, result(row));
+    if (usable(row) || !keys.ready) {
+      if (row.flow === "accept_ui" && !row.cancelRequested && keys.ready) await ensureClientKey();
+      return page(row, result(row));
+    }
 
     const held = await claim(attempts, id);
     if (!held) return reread(id);
     return holding(attempts, held, async () => {
-      if ((held.status !== "creating" && held.status !== "open") || usable(held) || ended(held)) {
+      if (held.cancelRequested || (held.status !== "creating" && held.status !== "open") || usable(held) || ended(held)) {
         await releaseLease(attempts, held, now());
         return current(held);
       }
-      // A shopper may have used the form that ran out, so there is no second one until every list says nobody did.
+      if (held.flow === "accept_ui") {
+        await ensureClientKey();
+        const sessionCreatedAt = Math.ceil(now() / 1000);
+        const progress = {
+          status: "open", flow: "accept_ui", sessionId: held.invoiceRef, sessionUrl: null,
+          sessionCreatedAt, sessionExpiresAt: held.requestExpiresAt, reason: null,
+        } as const;
+        const open = { ...held, ...progress };
+        if (!await finish(held, overdueAt(open), progress)) return reread(id);
+        return page(open, result(open));
+      }
+      // Released v0.7.0 Accept Hosted path for consumers that do not pass `flow: "accept_ui"`.
       if (held.sessionId) {
         let found: Found | undefined;
         try { found = await lookup(held.invoiceRef, held.createdAt); } catch (error) { return tryLater(held, error); }
@@ -510,21 +636,159 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
         sessionId = assertAcceptHostedToken(token);
         sessionUrl = assertAcceptHostedFormUrl(anet.hosted, keys.mode);
       } catch (error) { return tryLater(held, error); }
-      // Counted from when the answer came, so a form that could still work is never taken for one that ran out.
       const sessionCreatedAt = Math.ceil(now() / 1000);
       const progress = {
-        status: "open", sentAt: held.sentAt ?? iso(now()), sessionId, sessionUrl, sessionCreatedAt,
+        status: "open", flow: "accept_hosted", sentAt: held.sentAt ?? iso(now()), sessionId, sessionUrl, sessionCreatedAt,
         sessionExpiresAt: sessionCreatedAt + AUTHORIZE_NET_FORM_TOKEN_SECONDS, reason: null,
       } as const;
-      // Saved before anyone gets it. A token that was not saved is never shown, and charges nothing.
       const open = { ...held, ...progress };
       if (!await finish(held, overdueAt(open), progress)) return reread(id);
       return page(open, result(open));
     });
   }
-  /** Open without a form that works means another call is getting one right now. */
+
+  /**
+   * Submit an AcceptUI.js `opaqueData` payment token (D7). CAS-acquires a durable
+   * `inFlightSubmission` lease BEFORE calling `createTransactionRequest` (`duplicateWindow = 0`).
+   * Declines (`responseCode = 2`) clear the lease and stay `open`; fraud holds (`responseCode = 4`)
+   * transition to `held`; timeouts keep the lease until 3-list reconciliation clears or confirms it.
+   */
+  async function submit(input: unknown): Promise<AttemptResult> {
+    if (!isRecord(input) || !isText(input.attemptId) || !isText(input.submissionId, 200) || !isRecord(input.opaqueData)) {
+      refuse("BAD_REQUEST");
+    }
+    const { attemptId, submissionId, opaqueData } = input as { attemptId: string; submissionId: string; opaqueData: JsonRecord };
+    const dataDescriptor = opaqueData.dataDescriptor;
+    const dataValue = opaqueData.dataValue;
+    if (typeof dataDescriptor !== "string" || !ACCEPT_UI_DESCRIPTORS.has(dataDescriptor) ||
+        typeof dataValue !== "string" || dataValue.trim().length === 0 || dataValue.length > 4096) {
+      refuse("BAD_REQUEST");
+    }
+    const validOpaque = { dataDescriptor: dataDescriptor as string, dataValue: dataValue as string };
+    const row = await core.readAttempt(attemptId);
+    assertBinding(row);
+    if (row.flow !== "accept_ui") refuse("BAD_REQUEST");
+    if (row.currency !== "USD") refuse("BAD_REQUEST");
+    if (row.cancelRequested) refuse("CANCELLED");
+    if (row.status === "paid") refuse("ALREADY_PAID");
+    if (row.inFlightSubmission) {
+      return result(row, { outcome: "unknown", reason: row.inFlightSubmission.id === submissionId ? "payment_unclear" : "payment_in_flight", more: true });
+    }
+    if (row.status !== "open") return result(row);
+    if (ended(row)) return check(row);
+    if (!keys.ready) refuse("ACCOUNT_NOT_READY");
+    const held = await claim(attempts, row.id);
+    if (!held) return result(row, { outcome: "unknown", reason: "busy", more: true });
+    return holding(attempts, held, async () => {
+      if (held.cancelRequested) {
+        await releaseLease(attempts, held, now());
+        refuse("CANCELLED");
+      }
+      if (held.status !== "open") {
+        await releaseLease(attempts, held, now());
+        return result(held);
+      }
+      if (held.inFlightSubmission) {
+        await releaseLease(attempts, held, now());
+        return result(held, { outcome: "unknown", reason: "payment_in_flight", more: true });
+      }
+      if (!keys.ready) {
+        await releaseLease(attempts, held, now());
+        refuse("ACCOUNT_NOT_READY");
+      }
+      const lease = { id: submissionId, sentAt: iso(now()) };
+      if (!await saveProgress(attempts, held, { sentAt: held.sentAt ?? lease.sentAt, inFlightSubmission: lease }, { now: now(), leaseMs: LEASE_MS })) {
+        return result(held, { outcome: "unknown", reason: "busy", more: true });
+      }
+      const parsedReq = JSON.parse(held.request) as { tax?: string };
+      const taxMinor = parsedReq.tax !== undefined ? Number(parsedReq.tax) : undefined;
+      const charge = await anet.chargeAcceptUi({
+        opaqueData: validOpaque,
+        amountMinor: held.amountMinor,
+        invoiceRef: held.invoiceRef,
+        taxMinor: Number.isSafeInteger(taxMinor) && taxMinor! > 0 ? taxMinor : undefined,
+      });
+      if (charge.outcome === "approved") {
+        const known = await core.savedRows(held);
+        const { events, conflict } = await record(held, [fact("capture", charge.transId, held.amountMinor)], known, true);
+        const status = conflict ? "review" : "paid";
+        const reason = conflict ? "ledger_conflict" : null;
+        await finish(held, null, { status, paymentId: charge.transId, inFlightSubmission: null, reason });
+        return result({ ...held, status, paymentId: charge.transId, inFlightSubmission: null, reason }, { events, more: false });
+      }
+      if (charge.outcome === "declined") {
+        await finish(held, overdueAt(held), { status: "open", inFlightSubmission: null, reason: "declined" });
+        return result({ ...held, status: "open", inFlightSubmission: null, reason: "declined" }, { more: false });
+      }
+      if (charge.outcome === "held") {
+        await finish(held, now() + HELD_MS, { status: "held", paymentId: charge.transId, inFlightSubmission: null, reason: "held_for_review" });
+        return result({ ...held, status: "held", paymentId: charge.transId, inFlightSubmission: null, reason: "held_for_review" }, { more: false });
+      }
+      // Network timeout or unclear response: KEEP `inFlightSubmission` until 3-list reconciliation clears or confirms it.
+      await finish(held, now() + RETRY_MS, { status: "held", reason: "payment_unclear" });
+      return result({ ...held, status: "held", inFlightSubmission: lease, reason: "payment_unclear" }, { outcome: "unknown", more: true });
+    });
+  }
+
+  /**
+   * Cancel an Authorize.net attempt (D7/D8/D16).
+   * - `accept_ui`: instant `0s` release whenever no submission is in-flight, held, or captured.
+   * - Legacy `accept_hosted`: enforces `20m` (`max(requestExpiresAt, sessionExpiresAt) + 300s`) + complete untruncated 3-list clean scan.
+   */
+  async function cancel(attemptId: unknown): Promise<AttemptResult & { cancelOutcome: "expired-unpaid" | "not-created" | "in_flight" | "held" | "paid-observed"; earliestVerificationAt?: string }> {
+    const row = await core.readAttempt(attemptId);
+    assertBinding(row);
+    const held = await claim(attempts, row.id);
+    if (!held) return { ...result(row, { outcome: "unknown", reason: "busy" }), cancelOutcome: "in_flight" };
+    return holding(attempts, held, async () => {
+      if (held.status === "paid") {
+        return { ...(await sync(held, true)), cancelOutcome: "paid-observed" };
+      }
+      if (held.status === "expired" || held.status === "not_created") {
+        await finish(held, null, { cancelRequested: true });
+        return { ...result({ ...held, cancelRequested: true }), more: false, cancelOutcome: held.status === "not_created" ? "not-created" : "expired-unpaid" };
+      }
+      if (!await saveProgress(attempts, held, { cancelRequested: true }, { now: now(), leaseMs: LEASE_MS })) {
+        return { ...result(held, { outcome: "unknown", reason: "busy" }), cancelOutcome: "in_flight" };
+      }
+      const fenced: DirectAttemptRecord = { ...held, cancelRequested: true };
+
+      // AcceptUI.js: instant 0s release whenever no charge is in-flight, held, or captured.
+      if (fenced.flow === "accept_ui") {
+        if (fenced.inFlightSubmission || fenced.status === "held" || fenced.paymentId !== null) {
+          await finish(fenced, now() + (fenced.status === "held" && !fenced.inFlightSubmission ? HELD_MS : RETRY_MS), { cancelRequested: true });
+          return { ...result(fenced, { outcome: "unknown", reason: fenced.reason ?? "payment_in_flight" }), cancelOutcome: "in_flight" };
+        }
+        const saved = await finish(fenced, null, { status: "expired", cancelRequested: true, reason: "cancelled" });
+        if (!saved) return { ...result(fenced, { outcome: "unknown", reason: "busy", more: true }), cancelOutcome: "in_flight" };
+        return { ...result({ ...fenced, status: "expired", reason: "cancelled" }), outcome: "expired-unpaid", more: false, cancelOutcome: "expired-unpaid" };
+      }
+
+      // Pre-upgrade legacy Accept Hosted: safe 20m drain + untruncated 3-list clean scan (zero void/refund calls).
+      if (!fenced.sessionId && !fenced.sentAt) {
+        await finish(fenced, null, { status: "not_created", cancelRequested: true, reason: "cancelled_before_send" });
+        return { ...result({ ...fenced, status: "not_created", reason: "cancelled_before_send" }), more: false, cancelOutcome: "not-created" };
+      }
+      const earliestMs = settlesAt(fenced);
+      if (now() < earliestMs) {
+        await finish(fenced, earliestMs, { cancelRequested: true });
+        return {
+          ...result(fenced, { outcome: "unknown", reason: "PAYMENT_HELD" }),
+          cancelOutcome: "held",
+          earliestVerificationAt: iso(earliestMs),
+        };
+      }
+      const synced = await sync(fenced, true);
+      if (synced.outcome === "paid") return { ...synced, cancelOutcome: "paid-observed" };
+      if (synced.outcome === "expired-unpaid" || synced.outcome === "not-created") {
+        return { ...synced, cancelOutcome: synced.outcome };
+      }
+      return { ...synced, cancelOutcome: synced.reason === "held_for_review" ? "held" : "in_flight" };
+    });
+  }
+  /** Open without a usable session, or `creating` with an active lease, means another call is working right now. */
   const current = (row: DirectAttemptRecord) =>
-    page(row, result(row, row.status === "open" && !usable(row) ? { outcome: "unknown", reason: "busy", more: true } : {}));
+    page(row, result(row, (row.status === "open" && !usable(row)) || (row.status === "creating" && row.leaseUntil >= now()) ? { outcome: "unknown", reason: "busy", more: true } : {}));
   const reread = async (id: string): Promise<AnetStartResult> => current(await core.readAttempt(id));
   async function tryLater(held: DirectAttemptRecord, error: unknown): Promise<AnetStartResult> {
     const reason = error instanceof AuthorizeNetError ? anetCode(error) : "invalid_provider_response";
@@ -724,7 +988,7 @@ export function createAnetService(options: CoreOptions & { anet: AnetClient; key
   }
 
   return {
-    start, verify, webhook, reverse, core, anet, follow, resumeAttempt,
+    start, submit, cancel, verify, webhook, reverse, core, anet, follow, resumeAttempt,
     resumeReversal: (held: ReversalOperationRecord, attempt: DirectAttemptRecord) => core.advance(held, attempt, reverseStep),
   };
 }

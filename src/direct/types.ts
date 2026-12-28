@@ -77,6 +77,14 @@ export const DIRECT_ATTEMPT_STATUSES = [
 ] as const;
 export type DirectAttemptStatus = (typeof DIRECT_ATTEMPT_STATUSES)[number];
 
+export const DIRECT_ATTEMPT_FLOWS = ["accept_hosted", "accept_ui"] as const;
+export type DirectAttemptFlow = (typeof DIRECT_ATTEMPT_FLOWS)[number];
+
+export interface InFlightSubmission {
+  id: string;
+  sentAt: string;
+}
+
 export interface DirectAttemptRecord extends SettlementIdentity, LeasedRecord {
   id: string;
   /** Unique per attempt. Authorize.net payments are found again by it. */
@@ -98,6 +106,12 @@ export interface DirectAttemptRecord extends SettlementIdentity, LeasedRecord {
   paymentId: string | null;
   /** Epoch ms from which settled Authorize.net batches are still to be read for another payment. Missing until one call could not read them all. */
   scannedTo?: number;
+  /** True once a cancellation was requested on this attempt, fencing any new mint or charge submission. */
+  cancelRequested?: boolean;
+  /** Distinguishes Authorize.net AcceptUI.js lightbox attempts from pre-upgrade Accept Hosted records. */
+  flow?: DirectAttemptFlow;
+  /** Durable lease saved before calling Authorize.net `createTransactionRequest` for AcceptUI.js `opaqueData`. */
+  inFlightSubmission?: InFlightSubmission | null;
   status: DirectAttemptStatus;
   /** Why the attempt is unclear, was not created, or needs review. */
   reason: string | null;
