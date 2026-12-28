@@ -9,10 +9,28 @@
 | **Beta** | `dinkus-payments-beta` | `r_sffx6l4z6mpqliki` | `X.Y.Z-beta.N` (e.g. `0.2.9-beta.1`) |
 | **Stable** | `dinkus-payments` | `r_3brsc2on3bu673rn` | `X.Y.Z` (e.g. `0.2.9`) |
 
-- Every release builds the Cloudflare sandbox artifact (`dist/sandbox/plugin.mjs`, packaged byte-for-byte as `backend.js`) against the **120 KiB (`122,880`-byte) internal target**, leaving an **8 KiB (`8,192`-byte) emergency reserve** below the EmDash Registry's **128 KiB (`131,072`-byte) decompressed per-file ceiling** (`<= 131,072` bytes allowed upstream; `> 131,072` bytes always refused, alongside the `262,144`-byte aggregate decompressed ceiling and `20`-file ceiling). `scripts/build-plugin.mjs`, `scripts/release-flow.mjs`, and `.github/scripts/prepare-emdash-release.mjs` all enforce `scripts/registry-bundle-budget.mjs`, report artifact identity, exact bytes, baseline delta, remaining internal budget, and remaining Registry capacity separately, and fail closed if the packaged `backend.js` differs from `dist/sandbox/plugin.mjs`. Using part of the emergency reserve requires a scoped, non-permanent maintainer approval bound to the plugin, release, measured `backend.js` SHA-256, exact extra bytes, emergency capacity remaining, merchant benefit, alternatives tried, approving maintainer, and dated recovery owner; any change to the artifact requires fresh review, and no approval can exceed `131,072` bytes. Reproduce locally with `npm run build && node scripts/release-flow.mjs check-bundle-size --package` (also run in `bin/verify-payments full` and CI).
 - Historical git tags before `v0.2.8` are never backfilled; the stable tag baseline is `v0.2.8`.
 - Every GitHub Actions `uses:` reference in `.github/workflows/*.yml` is pinned to a full 40-character commit SHA (enforced by `npm run audit:repo`).
 - All release buttons are on **Release** (`.github/workflows/release.yml`), pressed on `main`: `action: cut-beta`, `add-fix` and `promote`. A button run never publishes; it pushes a version tag, and that tag's run publishes (`vX.Y.Z-beta.N` to `dinkus-payments-beta`, `vX.Y.Z` to `dinkus-payments`). `.github/workflows/emdash-release.yml` is a `workflow_call`-only helper that only the tag run calls. DinkusKit Commerce and Ship run the same files, so all three plugins release the same way.
+
+## Check the Registry bundle offline
+
+With dependencies installed, run the same checks as `bin/verify-payments full` and CI:
+
+```bash
+npm run build
+node scripts/registry-build-identity.mjs
+node scripts/release-flow.mjs check-bundle-size --package
+```
+
+The last command prepares a temporary release archive without publishing it. It verifies that `backend.js` matches `dist/sandbox/plugin.mjs` byte for byte. Build, package checks and release preparation share `scripts/registry-bundle-budget.mjs`. Reports show SHA-256, exact bytes, signed delta, and two separate margins:
+
+- **Internal budget**: `122,880` bytes (120 KiB) minus backend bytes. This leaves an **8,192-byte emergency reserve**.
+- **Registry capacity**: `131,072` bytes (128 KiB) minus backend bytes. No file may exceed that decompressed ceiling, even with approval. The archive may contain at most `262,144` decompressed bytes across `20` regular files.
+
+The default delta uses the fixed first-pilot Payments backend (`113,934` bytes at `6c61906ba7be4de841cd3b6062e3e8c3360dba67`), not rolling `main`. To compare with another build, supply `--baseline-bytes N` or `--baseline-file PATH` (a backend or JSON report). Neither changes the limits.
+
+**Reserve use requires explicit maintainer review.** Only with that approval, include one `registry-reserve-exception.json` at the repository root in the reviewed change. All three checks read this same optional record. Specify `plugin`, `release`, `artifact` (`backend.js`), `artifactSha256`, `extraBytes`, `emergencyCapacityLeftBytes`, `merchantBenefit`, `alternativesTried` (a nonempty list), `approvedBy`, `approvedAt`, `recoveryOwner` and `recoveryBy`. Dates are inclusive UTC calendar dates (`YYYY-MM-DD`). Any artifact or scope change requires fresh review. Remove the record when the backend fits the target again; expired or unnecessary records fail verification.
 
 ## Delegated Registry Publishing (No Stored PDS Credentials)
 

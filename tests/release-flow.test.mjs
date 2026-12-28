@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { tmpdir } from "node:os";
@@ -386,8 +386,13 @@ test("changeset parsing remains available before dependencies are installed", as
   try {
     await mkdir(join(root, "scripts"), { recursive: true });
     await mkdir(join(root, ".github/scripts"), { recursive: true });
-    await writeFile(join(root, "scripts/release-flow.mjs"), await readFile(join(repositoryRoot, "scripts/release-flow.mjs")));
-    await writeFile(join(root, ".github/scripts/verify-registry-release.mjs"), await readFile(join(repositoryRoot, ".github/scripts/verify-registry-release.mjs")));
+    for (const path of [
+      "scripts/release-flow.mjs",
+      "scripts/registry-bundle-budget.mjs",
+      ".github/scripts/verify-registry-release.mjs",
+    ]) {
+      await copyFile(join(repositoryRoot, path), join(root, path));
+    }
     execFileSync(process.execPath, ["--input-type=module", "-e", `
       import { parseChangesetFrontmatter } from ${JSON.stringify(`file://${join(root, "scripts/release-flow.mjs")}`)};
       if (!parseChangesetFrontmatter('---\\n---\\n').empty) process.exit(1);
@@ -1245,13 +1250,13 @@ test("extractChangelogSection extracts the matching version notes", () => {
   assert.equal(extractChangelogSection(changelog, "0.9.9"), null);
 });
 
-test("built sandbox plugin bundle exists and stays under the 128 KB limit", async () => {
+test("built sandbox plugin bundle exists and respects the inclusive Registry file ceiling", async () => {
   if (!existsSync(join(repositoryRoot, "dist/sandbox/plugin.mjs"))) {
     execFileSync("npm", ["run", "plugin:build"], { cwd: repositoryRoot, stdio: "inherit" });
   }
   const result = await verifyBuiltPluginBundleSize(repositoryRoot);
   assert.ok(result.bytes > 0);
-  assert.ok(result.bytes < MAX_PLUGIN_BUNDLE_BYTES);
+  assert.ok(result.bytes <= MAX_PLUGIN_BUNDLE_BYTES);
 });
 
 test("release-authority-proof harness passes all 15 release-authority scenarios (a)-(o)", async () => {

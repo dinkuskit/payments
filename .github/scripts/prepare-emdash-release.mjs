@@ -3,13 +3,13 @@ import { appendFile, copyFile, cp, mkdir, mkdtemp, readFile, rm, stat, writeFile
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 import {
-  DEFAULT_REGISTRY_ARTIFACT,
-  evaluatePluginArtifactBudget,
+  BASELINE_OPTIONS,
   formatBudgetSummaryLine,
+  inspectPluginBytes,
   loadBaselineBytes,
-  loadExceptionFile,
-  readPluginArtifact,
+  loadReserveException,
   verifyPackagedRegistryBundle,
 } from "../../scripts/registry-bundle-budget.mjs";
 
@@ -19,99 +19,29 @@ const STABLE_NAME = "DinkusKit Payments";
 const BETA_SLUG = "dinkus-payments-beta";
 const BETA_NAME = "DinkusKit Payments (Beta)";
 
-function parseArgs(argv) {
-  const options = {
-    outDir: ".emdash-release",
-    version: undefined,
-    slug: undefined,
-    name: undefined,
-    selector: undefined,
-    githubOutput: process.env.GITHUB_OUTPUT,
-    exceptionFile: null,
-    baselineBytes: null,
-    baselineFile: null,
-    now: undefined,
-  };
-
-  for (let index = 0; index < argv.length; index += 1) {
-    const arg = argv[index];
-    if (arg === "--out-dir") {
-      options.outDir = argv[index + 1] ?? options.outDir;
-      index += 1;
-    } else if (arg.startsWith("--out-dir=")) {
-      options.outDir = arg.slice("--out-dir=".length);
-    } else if (arg === "--version") {
-      options.version = argv[index + 1];
-      index += 1;
-    } else if (arg.startsWith("--version=")) {
-      options.version = arg.slice("--version=".length);
-    } else if (arg === "--slug") {
-      options.slug = argv[index + 1];
-      index += 1;
-    } else if (arg.startsWith("--slug=")) {
-      options.slug = arg.slice("--slug=".length);
-    } else if (arg === "--name") {
-      options.name = argv[index + 1];
-      index += 1;
-    } else if (arg.startsWith("--name=")) {
-      options.name = arg.slice("--name=".length);
-    } else if (arg === "--github-output") {
-      options.githubOutput = argv[index + 1];
-      index += 1;
-    } else if (arg.startsWith("--github-output=")) {
-      options.githubOutput = arg.slice("--github-output=".length);
-    } else if (arg === "--exception-file") {
-      options.exceptionFile = argv[index + 1] ?? null;
-      index += 1;
-    } else if (arg.startsWith("--exception-file=")) {
-      options.exceptionFile = arg.slice("--exception-file=".length);
-    } else if (arg === "--baseline-bytes") {
-      options.baselineBytes = argv[index + 1] ?? null;
-      index += 1;
-    } else if (arg.startsWith("--baseline-bytes=")) {
-      options.baselineBytes = arg.slice("--baseline-bytes=".length);
-    } else if (arg === "--baseline-file") {
-      options.baselineFile = argv[index + 1] ?? null;
-      index += 1;
-    } else if (arg.startsWith("--baseline-file=")) {
-      options.baselineFile = arg.slice("--baseline-file=".length);
-    } else if (arg === "--now") {
-      options.now = argv[index + 1];
-      index += 1;
-    } else if (arg.startsWith("--now=")) {
-      options.now = arg.slice("--now=".length);
-    } else if (!arg.startsWith("-") && !options.selector) {
-      options.selector = arg;
-    } else {
-      throw new Error(`Unknown argument: ${arg}`);
-    }
-  }
-
-  if (options.selector) {
-    const separator = options.selector.lastIndexOf("@");
-    if (separator <= 0 || separator === options.selector.length - 1) {
-      throw new Error(`Invalid release selector "${options.selector}". Expected <slug>@<version>.`);
-    }
-    options.slug = options.slug ?? options.selector.slice(0, separator);
-    options.version = options.version ?? options.selector.slice(separator + 1);
-  }
-
-  return options;
+const { values, positionals } = parseArgs({
+  allowPositionals: true,
+  options: {
+    ...BASELINE_OPTIONS,
+    "out-dir": { type: "string", default: ".emdash-release" },
+    "github-output": { type: "string" },
+    version: { type: "string" },
+    slug: { type: "string" },
+    name: { type: "string" },
+  },
+});
+if (positionals.length > 1) throw new Error("Expected at most one release selector.");
+if (positionals.length) {
+  const match = /^(.+)@([^@]+)$/.exec(positionals[0]);
+  if (!match) throw new Error(`Invalid release selector "${positionals[0]}". Expected <slug>@<version>.`);
+  values.slug ??= match[1];
+  values.version ??= match[2];
 }
 
 const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const {
-  outDir,
-  version: requestedVersion,
-  slug: requestedSlug,
-  name: requestedName,
-  githubOutput,
-  exceptionFile,
-  baselineBytes: baselineBytesFlag,
-  baselineFile,
-  now,
-} = parseArgs(process.argv.slice(2));
-const releaseDir = resolve(rootDir, outDir);
+const { version: requestedVersion, slug: requestedSlug, name: requestedName } = values;
+const githubOutput = values["github-output"] ?? process.env.GITHUB_OUTPUT;
+const releaseDir = resolve(rootDir, values["out-dir"]);
 
 const rootPackage = JSON.parse(await readFile(resolve(rootDir, "package.json"), "utf8"));
 const pluginConfig = JSON.parse(await readFile(resolve(rootDir, "emdash-plugin.jsonc"), "utf8"));
@@ -148,22 +78,14 @@ if (releaseSlug !== expectedSlug) {
 const releaseName = requestedName?.trim() || (isBeta ? BETA_NAME : STABLE_NAME);
 const selector = `${releaseSlug}@${releaseVersion}`;
 
-const baselineBytes = await loadBaselineBytes({
-  baselineBytes: baselineBytesFlag,
-  baselineFile,
-});
-const exception = await loadExceptionFile(exceptionFile);
-const builtArtifact = await readPluginArtifact(builtPluginPath);
-evaluatePluginArtifactBudget({
-  bytes: builtArtifact.bytes,
-  sha256: builtArtifact.sha256,
-  artifact: DEFAULT_REGISTRY_ARTIFACT,
+const baselineBytes = await loadBaselineBytes(values);
+const exception = await loadReserveException(rootDir);
+await inspectPluginBytes(builtPluginPath, {
   measuredPath: "dist/sandbox/plugin.mjs",
   plugin: releaseSlug,
   release: releaseVersion,
   baselineBytes,
   exception,
-  now,
 });
 
 const stagedPluginConfig = {
@@ -254,7 +176,6 @@ try {
     expectedVersion: releaseVersion,
     baselineBytes,
     exception,
-    now,
   });
 
   await rm(releaseDir, { recursive: true, force: true });
