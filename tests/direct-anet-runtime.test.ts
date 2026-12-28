@@ -482,3 +482,62 @@ test("without the store's proof key no checkout starts, so no payment can go unp
   assert.equal((await host.trusted("settlement/start", anetInput()) as { code: string }).code, "HOST_KEY_MISSING");
   assert.deepEqual([host.anet.requests, (await host.rows()).attempts], [[], []]);
 });
+
+test("a populated v0.7.0 direct store upgrades cleanly with flat provider_keys and a flow-less legacy hosted attempt", async () => {
+  const host = await store();
+  // Seed flat v0.7.0 provider_keys (no clientKey, no { active, draining } envelope).
+  await host.connectAnet();
+  const initialKeys = await host.setting<AnetKeys>("provider_keys");
+  assert.equal(initialKeys!.clientKey, undefined);
+  const initialBinding = initialKeys!.binding;
+
+  // Create a hosted attempt via the released v0.7.0 contract (omitting `flow`) and reshape it into a flow-less legacy D1 row.
+  const preUpgrade = await host.call<AnetStartResult>("settlement/start", anetInput());
+  assert.ok(preUpgrade.formToken);
+  assert.equal(preUpgrade.hostedUrl, "https://test.authorize.net/payment/payment");
+  assert.equal(preUpgrade.acceptUi, null);
+  const legacyRow = { ...(await host.rows()).attempts[0].data as Record<string, unknown> };
+  delete legacyRow.flow;
+  delete legacyRow.cancelRequested;
+  delete legacyRow.inFlightSubmission;
+  const nowSec = Math.floor(Date.now() / 1000);
+  Object.assign(legacyRow, {
+    sessionId: "legacy-v070-token-001",
+    sessionUrl: "https://test.authorize.net/payment/payment",
+    sessionCreatedAt: nowSec,
+    sessionExpiresAt: nowSec + 900,
+    requestExpiresAt: nowSec + 900,
+  });
+  await host.fixtures.plugin.storage("attempts", attemptId, legacyRow);
+
+  // Revisiting the pre-upgrade attempt returns its existing hosted token without minting a replacement.
+  const hostedCallsBefore = host.anet.count("getHostedPaymentPageRequest");
+  const revisit = await host.call<AnetStartResult>("settlement/start", anetInput());
+  assert.equal(revisit.formToken, "legacy-v070-token-001");
+  assert.equal(revisit.hostedUrl, "https://test.authorize.net/payment/payment");
+  assert.equal(host.anet.count("getHostedPaymentPageRequest"), hostedCallsBefore);
+
+  // Cancelling the pre-upgrade attempt before 20m refuses with PAYMENT_HELD and sends zero void/refund calls.
+  const earlyCancel = await host.call<{ cancelOutcome: string; reason: string | null }>("settlement/cancel", { attemptId });
+  assert.deepEqual([earlyCancel.cancelOutcome, earlyCancel.reason], ["held", "PAYMENT_HELD"]);
+  assert.equal(host.anet.count("createTransactionRequest"), 0);
+
+  // New consumer omitting `flow` still receives legacy Accept Hosted `{ formToken, hostedUrl }`.
+  const v7Caller = await host.call<AnetStartResult>("settlement/start", anetInput({ orderId: "order:1002" }, { attemptId: "attempt-1002" }));
+  assert.ok(v7Caller.formToken);
+  assert.equal(v7Caller.acceptUi, null);
+
+  // Opt-in AcceptUI.js lazily backfills `clientKey` onto encrypted `provider_keys` without changing `binding`.
+  host.anet.publicClientKey = "v070-backfilled-client-key";
+  const uiStart = await host.call<AnetStartResult>("settlement/start", { ...anetInput({ orderId: "order:1003" }, { attemptId: "attempt-1003" }), flow: "accept_ui" });
+  assert.equal(uiStart.acceptUi?.clientKey, "v070-backfilled-client-key");
+  assert.equal(uiStart.formToken, null);
+  const upgradedKeys = await host.setting<AnetKeys>("provider_keys");
+  assert.equal(upgradedKeys!.clientKey, "v070-backfilled-client-key");
+  assert.equal(upgradedKeys!.binding, initialBinding);
+  assert.ok(isEncryptedPluginSetting(await host.inspect.settings.raw("provider_keys")));
+
+  // The pre-upgrade row still verifies cleanly against the same binding.
+  assert.equal((await verify(host)).outcome, "open");
+  trace("10 v0.7.0 upgrade", "flat provider_keys + flow-less D1 attempt: existing token preserved, cancel PAYMENT_HELD before 20m, omitted flow stays hosted, clientKey backfilled without changing binding");
+});

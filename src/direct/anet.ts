@@ -20,8 +20,10 @@ import type { DirectAttemptRecord, DirectAttemptStatus, DirectMode, ReversalOper
  *
  * - A payment is found again by its own `invoiceRef`, a refund by its `refundRef`.
  * - A form token charges nothing and a void can happen only once, so both may be
- *   asked for again. A refund is sent once and from then on only looked for.
- * - "Not found" counts only when every list was read to its end.
+ *   asked for again. A refund or an AcceptUI.js charge is sent once and from then
+ *   on only looked for.
+ * - "Not found" counts only when every list was read to its end (and, for an
+ *   uncertain charge submission, only past its safe settlement boundary).
  */
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -480,24 +482,37 @@ export function createAnetService(options: CoreOptions & {
   async function unpaid(row: DirectAttemptRecord, held: boolean, all: Array<ReturnType<typeof reading>>, found?: Found): Promise<AttemptResult> {
     const waiting = all.find(({ state }) => state === "held") ?? all.find(({ state }) => state === "unclear");
     const tried = all.length > 0 || Boolean(found?.matches.length);
+    const sentAtMs = row.inFlightSubmission ? Date.parse(row.inFlightSubmission.sentAt) : NaN;
+    const horizon = row.inFlightSubmission
+      ? Math.max(settlesAt(row), Number.isFinite(sentAtMs) ? sentAtMs + AUTHORIZE_NET_SETTLE_MARGIN_SECONDS * 1000 : settlesAt(row))
+      : settlesAt(row);
+    // An uncertain submission stays locked until every list is read to its end past the safe settlement boundary.
+    const clearInFlight = Boolean(row.inFlightSubmission) && found?.complete === true && !found.cut && !waiting && found.at >= horizon;
+    const lockedSubmission = Boolean(row.inFlightSubmission) && !clearInFlight;
     // Counted from before the lists were read: they say nothing about what came after.
-    const late = !waiting && (found?.at ?? now()) >= settlesAt(row);
-    const over = !waiting && (row.status === "expired" || row.status === "not_created" || (late && found?.complete === true));
-    const status: DirectAttemptStatus = waiting ? "held" : over ? (row.sessionId ? "expired" : "not_created")
+    const late = !waiting && (found?.at ?? now()) >= horizon;
+    const over = !waiting && !lockedSubmission && (row.status === "expired" || row.status === "not_created" || (late && found?.complete === true));
+    const status: DirectAttemptStatus = waiting ? "held"
+      : lockedSubmission ? (late && !found?.cut && found?.complete === false ? "review" : "held")
+      : over ? (row.sessionId ? "expired" : "not_created")
       // Too much has settled since to read it all, so a person has to look.
       : late ? "review" : "open";
     const paymentId = waiting?.tx.id ?? null;
     const reason = waiting ? (waiting.state === "held" ? "held_for_review" : "payment_unclear")
+      : lockedSubmission ? (status === "review" ? INCOMPLETE : "payment_unclear")
       : !over && found?.complete === false ? INCOMPLETE : tried ? "declined" : null;
-    const clearInFlight = found?.complete === true && !found.cut && !waiting && row.inFlightSubmission;
-    const saved = held && await finish(row, over || late ? null : waiting ? now() + HELD_MS : overdueAt(row), {
+    const nextDue = status === "review" || over ? null
+      : waiting ? now() + HELD_MS
+      : lockedSubmission ? now() + RETRY_MS
+      : overdueAt(row);
+    const saved = held && await finish(row, nextDue, {
       status, paymentId, reason, ...(clearInFlight ? { inFlightSubmission: null } : {}),
     });
     // An ending that was not saved is not one yet: whoever holds the lease may have died with it.
     if (!saved && (over || late)) return result(row, { outcome: "unknown", reason: "busy", more: true });
     return result({ ...row, status, paymentId, reason, ...(clearInFlight ? { inFlightSubmission: null } : {}) }, {
       // Everything there is to know was read, so nobody has to send this again. A held payment waits for the owner.
-      more: !saved, ...(status === "open" && ended(row) ? { outcome: "unknown" as const } : {}),
+      more: !saved || (lockedSubmission && status === "held"), ...(status === "open" && ended(row) ? { outcome: "unknown" as const } : {}),
     });
   }
 

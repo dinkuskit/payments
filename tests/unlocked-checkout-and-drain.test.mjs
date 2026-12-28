@@ -215,13 +215,50 @@ test("D7: AcceptUI.js submit supports approved capture, decline retry (duplicate
     opaqueData: { dataDescriptor: "COMMON.ACCEPT.INAPP.PAYMENT", dataValue: "opaque-token-6" },
   });
   assert.equal(second.reason, "payment_in_flight");
-  // Instant cancel blocked while submission lease is active.
-  assert.equal((await tmo.service.cancel("attempt-1001")).cancelOutcome, "in_flight");
-  // After window + clean 3-list scan, lease clears and attempt expires unpaid.
+  // Immediate verify with 3 empty complete lists BEFORE the safe settlement boundary MUST keep lease & held lock!
   tmo.anet.before = undefined;
+  const earlyVerify = await tmo.service.verify("attempt-1001");
+  assert.deepEqual(
+    [earlyVerify.outcome, earlyVerify.reason, tmo.saved("attempts")[0].status, tmo.saved("attempts")[0].inFlightSubmission?.id],
+    ["unknown", "payment_unclear", "held", "sub-t1"],
+  );
+  // Second submit stays blocked even after the premature empty scan.
+  const secondAfterVerify = await tmo.service.submit({
+    attemptId: "attempt-1001", submissionId: "sub-t3",
+    opaqueData: { dataDescriptor: "COMMON.ACCEPT.INAPP.PAYMENT", dataValue: "opaque-token-7" },
+  });
+  assert.equal(secondAfterVerify.reason, "payment_in_flight");
+  assert.equal(tmo.anet.count("createTransactionRequest"), 1, "must never resend createTransactionRequest before settlement boundary");
+  // Instant cancel is also blocked while submission lease is active (and sets cancelRequested fence).
+  assert.equal((await tmo.service.cancel("attempt-1001")).cancelOutcome, "in_flight");
+  await assert.rejects(
+    tmo.service.submit({
+      attemptId: "attempt-1001", submissionId: "sub-t4",
+      opaqueData: { dataDescriptor: "COMMON.ACCEPT.INAPP.PAYMENT", dataValue: "opaque-token-7b" },
+    }),
+    { code: "CANCELLED" },
+  );
+  // After safe settlement boundary + clean 3-list scan, lease clears and attempt expires unpaid.
   tmo.at.now += 37 * MINUTE;
   const cleared = await tmo.service.verify("attempt-1001");
   assert.deepEqual([cleared.outcome, tmo.saved("attempts")[0].inFlightSubmission], ["expired-unpaid", null]);
+
+  // Late submission right before expiry still waits at least settle-margin (300s) past sentAt.
+  const late = makeAnetFixture();
+  await late.service.start({ ...anetInput(), flow: "accept_ui" });
+  late.at.now += 1844 * 1000;
+  late.anet.before = r => { if (r.name === "createTransactionRequest") throw new Error("timeout"); };
+  await late.service.submit({
+    attemptId: "attempt-1001", submissionId: "sub-late-1",
+    opaqueData: { dataDescriptor: "COMMON.ACCEPT.INAPP.PAYMENT", dataValue: "opaque-token-8" },
+  });
+  late.anet.before = undefined;
+  late.at.now += 299 * 1000;
+  const stillLocked = await late.service.verify("attempt-1001");
+  assert.deepEqual([stillLocked.outcome, late.saved("attempts")[0].status, late.saved("attempts")[0].inFlightSubmission?.id], ["unknown", "held", "sub-late-1"]);
+  late.at.now += 2000;
+  const released = await late.service.verify("attempt-1001");
+  assert.deepEqual([released.outcome, late.saved("attempts")[0].inFlightSubmission], ["expired-unpaid", null]);
 });
 
 test("D7/D8/D16: AcceptUI.js cancels in 0s; pre-upgrade legacy Accept Hosted enforces 20m drain with zero void/refund", async () => {
