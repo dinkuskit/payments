@@ -538,3 +538,26 @@ test("D7 regression: AcceptUI submit refuses new charges when keys.ready is fals
   assert.deepEqual([recovered.outcome, recovered.reason], ["unknown", "payment_unclear"]);
   assert.equal(f.anet.count("createTransactionRequest"), 1);
 });
+
+test("D18 regression: incomplete lookup past settlement horizon keeps unresolved AcceptUI submission scheduled for key retention", async () => {
+  const { unfinishedWorkFor } = await import("../src/direct/ledger.ts");
+  const f = makeAnetFixture();
+  await f.service.start({ ...anetInput(), flow: "accept_ui" });
+  f.anet.before = r => { if (r.name === "createTransactionRequest") throw new Error("timeout"); };
+  await f.service.submit({
+    attemptId: "attempt-1001", submissionId: "sub-review-keep",
+    opaqueData: { dataDescriptor: "COMMON.ACCEPT.INAPP.PAYMENT", dataValue: "opaque-token-rk" },
+  });
+  f.anet.before = undefined;
+  // Advance past settlement horizon and force >30d batch window so lookup returns complete: false with zero matches.
+  f.at.now += 32 * 24 * 60 * MINUTE;
+  const checked = await f.service.verify("attempt-1001");
+  const saved = f.saved("attempts")[0];
+  assert.deepEqual([checked.outcome, saved.status, saved.inFlightSubmission?.id], ["review", "review", "sub-review-keep"]);
+  assert.ok(typeof saved.dueAt === "string" && saved.dueAt <= "9999", `dueAt must stay scheduled, got ${String(saved.dueAt)}`);
+  const stillUnfinished = await unfinishedWorkFor(
+    { attempts: f.storage.attempts, operations: f.storage.operations, ledger: f.storage.ledger },
+    { provider: "authorize_net", merchantAccountId: MERCHANT, mode: "test" },
+  );
+  assert.equal(stillUnfinished, true, "unresolved review submission must retain its account key");
+});

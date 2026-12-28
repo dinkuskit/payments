@@ -501,9 +501,9 @@ export function createAnetService(options: CoreOptions & {
     const reason = waiting ? (waiting.state === "held" ? "held_for_review" : "payment_unclear")
       : lockedSubmission ? (status === "review" ? INCOMPLETE : "payment_unclear")
       : !over && found?.complete === false ? INCOMPLETE : tried ? "declined" : null;
-    const nextDue = status === "review" || over ? null
+    const nextDue = over || (status === "review" && !lockedSubmission) ? null
       : waiting ? now() + HELD_MS
-      : lockedSubmission ? now() + RETRY_MS
+      : lockedSubmission ? now() + (status === "review" ? HELD_MS : RETRY_MS)
       : overdueAt(row);
     const saved = held && await finish(row, nextDue, {
       status, paymentId, reason, ...(clearInFlight ? { inFlightSubmission: null } : {}),
