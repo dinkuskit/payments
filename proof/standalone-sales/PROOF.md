@@ -25,8 +25,11 @@ immutable offer revision and a purchase ID that survives retries.
 
 - Repeating the same request leaves one attempt. Even after the simulated
   shopper pays, the list stays empty until reconciliation confirms the capture.
-- A matching capture gives one gross sale. Repeated IDs do not duplicate it.
-  A missing or conflicting capture on the paid attempt makes the list unavailable.
+- A matching capture gives one gross sale, including when a post-capture
+  chargeback or returned refund moves the attempt to `review` with its
+  `paymentId` retained. Unconfirmed `review` attempts (`paymentId: null`) stay
+  excluded. Repeated IDs do not duplicate it. A missing or conflicting capture
+  on a paid or confirmed `review` attempt makes the list unavailable.
 - A changed offer invalidates the old button. A connected or unknown Commerce
   state blocks a previously rendered button and the list. Live mode is disabled.
 

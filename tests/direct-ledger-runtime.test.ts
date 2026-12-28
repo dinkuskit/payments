@@ -259,4 +259,18 @@ test("standalone Sales reads only a confirmed purchase through the sandbox and l
   assert.equal(await ok({ op: "sales", site: { ...site, commerce: "connected" }, ids }), null);
   assert.deepEqual(await saved(), before);
   assert.deepEqual(await host.inspect.storage.get("attempts", id), paid);
+  // Post-capture review keeps the gross sale while leaving D1 untouched.
+  const review = { ...paid, status: "review", reason: "payment_chargeback" };
+  await ok({ op: "put", rows: "attempts", id, value: review });
+  const beforeReview = await saved();
+  assert.deepEqual(await ok({ op: "sales", site, ids }), [
+    { id: "sale-first", grossMinor: 2500, currency: "USD", recordedAt: new Date(NOW).toISOString() },
+  ]);
+  assert.deepEqual(await saved(), beforeReview);
+  // Unconfirmed review (no paymentId) is excluded; review with missing capture fails closed.
+  await ok({ op: "put", rows: "attempts", id, value: { ...review, paymentId: null, reason: "session_mismatch" } });
+  assert.deepEqual(await ok({ op: "sales", site, ids }), []);
+  const orphanId = buyLock(site, offer, "orphan", buyButton(site, offer)!.value)!.payment.attemptId;
+  await ok({ op: "put", rows: "attempts", id: orphanId, value: { ...review, id: orphanId, orderId: "sale-orphan", invoiceRef: "orphan-inv", paymentId: "pi_missing" } });
+  assert.equal(await ok({ op: "sales", site, ids: ["orphan"] }), null);
 });

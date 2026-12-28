@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { buyButton, buyLock, sales } from "../src/direct/standalone.ts";
 import { QUERY_VALUES } from "../src/direct/ledger.ts";
-import { reconcileStore } from "./helpers/reconcile-store.mjs";
+import { DAY, reconcileStore } from "./helpers/reconcile-store.mjs";
 import { anetInput } from "./helpers/fake-anet.ts";
 import { startInput } from "./helpers/fake-stripe.ts";
 
@@ -59,7 +59,66 @@ for (const provider of ["stripe", "authorize_net"]) {
     f.rows.ledger.saved.delete(capture.id);
     assert.equal(await list(), null);
   });
+
+  test(provider + " — post-capture returned refund keeps gross sale across review transition", async () => {
+    const f = await reconcileStore(provider);
+    const { site, successUrl, cancelUrl } = fixture(provider);
+    const lock = buyLock(site, offer, "refunded", buyButton(site, offer).value);
+    await f.service().start({ lock, successUrl, cancelUrl });
+    f.fake.pay();
+    await f.minutes(3);
+    const [paid] = f.saved("attempts");
+    assert.equal(paid.status, "paid");
+    const [capture] = f.saved("ledger");
+    if (provider === "authorize_net") f.fake.settle();
+    const refund = provider === "stripe"
+      ? f.fake.refundInDashboard(paid.paymentId, 2500)
+      : f.fake.refundInInterface(paid.paymentId, 2500);
+    await f.minutes(6);
+    if (provider === "stripe") f.fake.settleRefund(refund, "failed");
+    else f.fake.voidInInterface(refund.transId);
+    await f.minutes(6);
+    const [attempt] = f.saved("attempts");
+    assert.equal(attempt.status, "review");
+    assert.equal(attempt.reason, provider === "stripe" ? "refund_failed" : "refund_voided");
+    const expected = [{ id: "sale-refunded", grossMinor: 2500, currency: "USD", recordedAt: capture.createdAt }];
+    assert.deepEqual(await sales(site, f.storage, ["refunded"]), expected);
+    // Inconsistent evidence on a review attempt with paymentId still fails closed.
+    for (const change of [{ paymentId: "" }, { currency: "EUR" }, { amountMinor: 0 }]) {
+      f.rows.attempts.saved.set(attempt.id, { ...attempt, ...change });
+      assert.equal(await sales(site, f.storage, ["refunded"]), null);
+    }
+    f.rows.attempts.saved.set(attempt.id, attempt);
+    f.rows.ledger.saved.set(capture.id, { ...capture, amountMinor: 1 });
+    assert.equal(await sales(site, f.storage, ["refunded"]), null);
+    f.rows.ledger.saved.delete(capture.id);
+    assert.equal(await sales(site, f.storage, ["refunded"]), null);
+    // Unconfirmed review attempt with no paymentId stays excluded.
+    f.rows.attempts.saved.set(attempt.id, { ...attempt, paymentId: null, reason: "session_mismatch" });
+    assert.deepEqual(await sales(site, f.storage, ["refunded"]), []);
+  });
 }
+
+test("authorize_net — post-capture chargeback keeps gross sale across review transition", async () => {
+  const f = await reconcileStore("authorize_net");
+  const { site, successUrl, cancelUrl } = fixture("authorize_net");
+  const lock = buyLock(site, offer, "disputed", buyButton(site, offer).value);
+  await f.service().start({ lock, successUrl, cancelUrl });
+  const payment = f.fake.pay();
+  await f.minutes(3);
+  const [capture] = f.saved("ledger");
+  f.fake.settle();
+  await f.minutes(6);
+  f.at.now += 40 * DAY;
+  payment.status = "chargeback";
+  await f.minutes(20);
+  const [attempt] = f.saved("attempts");
+  assert.equal(attempt.status, "review");
+  assert.equal(attempt.reason, "payment_chargeback");
+  assert.deepEqual(await sales(site, f.storage, ["disputed"]), [
+    { id: "sale-disputed", grossMinor: 2500, currency: "USD", recordedAt: capture.createdAt },
+  ]);
+});
 
 test("Commerce connecting after render disables both paths before any storage read", async () => {
   const { site } = fixture();

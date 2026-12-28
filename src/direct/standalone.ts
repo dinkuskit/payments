@@ -80,7 +80,8 @@ export async function sales(
   for (const id of ids) {
     const row = attempts.get(attemptId(id));
     if (!row || row.id !== attemptId(id) || row.orderId !== saleId(id) || row.lockVersion !== 1 ||
-        row.status !== "paid" ||
+        (row.status !== "paid" && row.status !== "review") ||
+        (row.status === "review" && row.paymentId === null) ||
         row.storeId !== site.storeId || row.provider !== site.provider ||
         row.mode !== site.mode || row.merchantAccountId !== site.merchantAccountId) continue;
     if (!isText(row.paymentId) || row.currency !== "USD" || !isPositive(row.amountMinor)) return null;
