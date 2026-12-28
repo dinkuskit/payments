@@ -12,12 +12,7 @@ import {
   loadReserveException,
   verifyPackagedRegistryBundle,
 } from "../../scripts/registry-bundle-budget.mjs";
-
-const SEMVER_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
-const STABLE_SLUG = "dinkus-payments";
-const STABLE_NAME = "DinkusKit Payments";
-const BETA_SLUG = "dinkus-payments-beta";
-const BETA_NAME = "DinkusKit Payments (Beta)";
+import { resolveBundleRelease } from "../../scripts/release-flow.mjs";
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
@@ -34,20 +29,21 @@ if (positionals.length > 1) throw new Error("Expected at most one release select
 if (positionals.length) {
   const match = /^(.+)@([^@]+)$/.exec(positionals[0]);
   if (!match) throw new Error(`Invalid release selector "${positionals[0]}". Expected <slug>@<version>.`);
-  values.slug ??= match[1];
-  values.version ??= match[2];
+  if ((values.slug !== undefined && values.slug !== match[1]) ||
+      (values.version !== undefined && values.version !== match[2])) {
+    throw new Error("Release selector conflicts with --slug or --version.");
+  }
+  values.slug = match[1];
+  values.version = match[2];
 }
 
 const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const { version: requestedVersion, slug: requestedSlug, name: requestedName } = values;
 const githubOutput = values["github-output"] ?? process.env.GITHUB_OUTPUT;
 const releaseDir = resolve(rootDir, values["out-dir"]);
 
-const rootPackage = JSON.parse(await readFile(resolve(rootDir, "package.json"), "utf8"));
 const pluginConfig = JSON.parse(await readFile(resolve(rootDir, "emdash-plugin.jsonc"), "utf8"));
 
 const builtPluginPath = resolve(rootDir, "dist/sandbox/plugin.mjs");
-const builtManifestPath = resolve(rootDir, "dist/sandbox/manifest.json");
 
 const pluginStats = await stat(builtPluginPath).catch(() => null);
 if (!pluginStats?.isFile()) {
@@ -56,26 +52,8 @@ if (!pluginStats?.isFile()) {
   );
 }
 
-const builtManifest = JSON.parse(await readFile(builtManifestPath, "utf8"));
-const releaseVersion = requestedVersion?.trim() || rootPackage.version;
-if (!SEMVER_PATTERN.test(releaseVersion)) {
-  throw new Error(`Invalid release version "${releaseVersion}". Expected semver X.Y.Z or X.Y.Z-beta.N.`);
-}
-if (builtManifest.version !== rootPackage.version) {
-  throw new Error(
-    `Built manifest version (${builtManifest.version}) does not match package.json (${rootPackage.version}). Run \`npm run build\` again.`,
-  );
-}
-
-const isBeta = releaseVersion.includes("-beta.");
-const expectedSlug = isBeta ? BETA_SLUG : STABLE_SLUG;
-const releaseSlug = requestedSlug?.trim() || expectedSlug;
-if (releaseSlug !== expectedSlug) {
-  throw new Error(
-    `Release slug "${releaseSlug}" does not match version "${releaseVersion}" (expected "${expectedSlug}").`,
-  );
-}
-const releaseName = requestedName?.trim() || (isBeta ? BETA_NAME : STABLE_NAME);
+const { plugin: releaseSlug, release: releaseVersion, name, rootPackage } = await resolveBundleRelease(rootDir, values);
+const releaseName = values.name?.trim() || name;
 const selector = `${releaseSlug}@${releaseVersion}`;
 
 const baselineBytes = await loadBaselineBytes(values);

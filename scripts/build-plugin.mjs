@@ -1,14 +1,9 @@
-import { readFile, rm, stat } from "node:fs/promises";
+import { rm, stat } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import {
-  BASELINE_OPTIONS,
-  formatBudgetSummaryLine,
-  inspectPluginBytes,
-  loadBaselineBytes,
-  loadReserveException,
-} from "./registry-bundle-budget.mjs";
+import { BASELINE_OPTIONS, formatBudgetSummaryLine, inspectPluginBytes, loadBaselineBytes } from "./registry-bundle-budget.mjs";
+import { verifyBuiltPluginBundleSize } from "./release-flow.mjs";
 
 export {
   DEFAULT_REGISTRY_ARTIFACT,
@@ -53,13 +48,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     }
   }
 
-  const builtManifest = JSON.parse(await readFile(resolve(sandboxDir, "manifest.json"), "utf8"));
-  const report = await inspectPluginBytes(resolve(sandboxDir, "plugin.mjs"), {
-    measuredPath: "dist/sandbox/plugin.mjs",
-    plugin: builtManifest.id,
-    release: builtManifest.version,
+  const report = await verifyBuiltPluginBundleSize(rootDir, "dist/sandbox/plugin.mjs", {
     baselineBytes: await loadBaselineBytes(values),
-    exception: await loadReserveException(rootDir),
   });
   console.log(values.json ? JSON.stringify(report) : formatBudgetSummaryLine(report));
 }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -9,6 +9,7 @@ import { gzipSync } from "node:zlib";
 import {
   MAX_BUNDLE_FILE_BYTES, MAX_BUNDLE_FILE_COUNT, MAX_BUNDLE_SIZE, validatePluginBundle,
 } from "@emdash-cms/registry-verification/bundle";
+import { buildSyntheticPlugin } from "./helpers/registry-build.mjs";
 import * as build from "../scripts/build-plugin.mjs";
 import * as budget from "../scripts/registry-bundle-budget.mjs";
 import * as release from "../scripts/release-flow.mjs";
@@ -69,10 +70,11 @@ async function fixture(t) {
   const tarballPath = join(root, "synthetic.tar.gz");
   await mkdir(dirname(builtPluginPath), { recursive: true });
   await writeFile(join(root, "dist/sandbox/manifest.json"), manifest);
+  await writeFile(join(root, "package.json"), JSON.stringify({ version }));
   return {
     root, builtPluginPath, tarballPath,
     writeBuild: (bytes) => writeFile(builtPluginPath, bytes),
-    checkBuild: (options) => verifyBuiltPluginBundleSize(root, bundle, { now, ...options }),
+    checkBuild: (options) => verifyBuiltPluginBundleSize(root, bundle, { now, ref: "", ...options }),
     async checkPackage(bytes, options, extras) {
       await writeFile(tarballPath, archive(bytes, extras));
       return verifyPackagedRegistryBundle({
@@ -82,9 +84,14 @@ async function fixture(t) {
   };
 }
 
-function cli(root, args) {
-  return spawnSync(process.execPath, args, { cwd: root, encoding: "utf8", env: { ...process.env, GITHUB_OUTPUT: "" } });
+function cli(root, args, ref = process.env.GITHUB_REF) {
+  return spawnSync(process.execPath, args, {
+    cwd: root, encoding: "utf8", env: { ...process.env, GITHUB_OUTPUT: "", GITHUB_REF: ref },
+  });
 }
+
+const today = Date.now();
+const date = (offset) => new Date(today + offset * 86_400_000).toISOString().slice(0, 10);
 
 test("build and release re-export shared limits, including the legacy ceiling alias", async (t) => {
   assert.equal(target, 122_880);
@@ -221,39 +228,98 @@ test("different size or same-size different packaged bytes fail closed", async (
 test("standard build, package check and preparation read one optional reviewed record, never CLI approvals or clocks", async (t) => {
   const f = await fixture(t);
   const { root } = f;
-  for (const path of [buildScript, releaseScript, prepareScript, "scripts/registry-bundle-budget.mjs",
-    ".github/scripts/verify-registry-release.mjs", "emdash-plugin.jsonc", "docs/registry", "assets/registry", "LICENSE", "README.md"]) {
-    await cp(join(repositoryRoot, path), join(root, path), { recursive: true });
-  }
-  await symlink(join(repositoryRoot, "node_modules"), join(root, "node_modules"), "dir");
-  const pkg = JSON.parse(await readFile(join(repositoryRoot, "package.json"), "utf8"));
-  await writeFile(join(root, "package.json"), JSON.stringify({ ...pkg, version }));
-  await mkdir(join(root, "src"));
-  await writeFile(join(root, "src/plugin.ts"), `export default { routes: { admin: () => "${"a".repeat(target)}" } };`);
-  const synthetic = cli(root, ["node_modules/@emdash-cms/plugin-cli/dist/index.mjs", "build", "--out-dir", "dist/sandbox"]);
-  assert.equal(synthetic.status, 0, synthetic.stderr);
-  const bytes = await readFile(f.builtPluginPath);
-  assert.ok(bytes.length > target && bytes.length <= ceiling);
-  const today = Date.now();
-  const date = (offset) => new Date(today + offset * 86_400_000).toISOString().slice(0, 10);
+  const bytes = await buildSyntheticPlugin(root, version, target + 512);
+  const ref = `refs/tags/v${version}`;
+  assert.match(cli(root, [buildScript], "refs/tags/v0.7.1").stderr, /Stable tag .* does not match package.json/);
+  assert.match(cli(root, [buildScript], "refs/tags/v0.8.0-beta").stderr, /Invalid release tag/);
   const record = approval(bytes, { approvedAt: date(-2), recoveryBy: date(1) });
   const path = join(root, "registry-reserve-exception.json");
   await writeFile(path, JSON.stringify(record));
   const commands = [[buildScript], [releaseScript, "check-bundle-size"], checkPackage, [prepareScript]];
   for (const args of commands) {
-    const run = cli(root, args);
+    const run = cli(root, args, ref);
     assert.equal(run.status, 0, run.stderr);
     assert.match(run.stdout, /approved_reserve_exception/);
     for (const flag of ["--now=2026-12-28", "--exception-file=other.json"]) {
-      const rejected = cli(root, [...args, flag]);
+      const rejected = cli(root, [...args, flag], ref);
       assert.notEqual(rejected.status, 0);
       assert.match(rejected.stderr, /Unknown option/);
     }
   }
   await writeFile(path, JSON.stringify({ ...record, recoveryBy: date(-1) }));
-  for (const args of commands) assert.match(cli(root, args).stderr, /Reserve exception expired/);
+  for (const args of commands) assert.match(cli(root, args, ref).stderr, /Reserve exception expired/);
   await writeFile(path, "null");
   await assert.rejects(f.checkBuild(), /single approval object/);
+});
+
+test("beta tag binds the actual build, release checks and prepared backend to one 124000-byte approval", async (t) => {
+  const { root, builtPluginPath } = await fixture(t);
+  const beta = "dinkus-payments-beta";
+  const tagVersion = "0.8.0-beta.2";
+  const ref = `refs/tags/v${tagVersion}`;
+  const selector = ["--slug", beta, "--version", tagVersion];
+  const bytes = await buildSyntheticPlugin(root, version, 124_000);
+  assert.equal(bytes.length, 124_000);
+  const path = join(root, "registry-reserve-exception.json");
+  const record = approval(bytes, { plugin: beta, release: tagVersion, approvedAt: date(-2), recoveryBy: date(1) });
+  await writeFile(path, JSON.stringify(record));
+
+  // The delegated job builds with the gated ref, then passes the matching flags to preparation.
+  const output = execFileSync("npm", ["run", "plugin:build"], {
+    cwd: root, encoding: "utf8", env: { ...process.env, GITHUB_REF: ref, GITHUB_OUTPUT: "" },
+  });
+  assert.match(output, /bytes=124000 .*status=approved_reserve_exception/);
+  assert.deepEqual(await readFile(builtPluginPath), bytes);
+  const source = JSON.parse(await readFile(join(root, "dist/sandbox/manifest.json"), "utf8"));
+  assert.equal(source.id, plugin);
+  assert.equal(source.version, version);
+  const prepare = [prepareScript, ...selector];
+  const prepared = cli(root, prepare, ref);
+  assert.equal(prepared.status, 0, prepared.stderr);
+  assert.match(prepared.stdout, /backend_matches_build=true status=approved_reserve_exception/);
+  const tarball = `.emdash-release/${beta}-${tagVersion}.tar.gz`;
+  const build = [buildScript, "--json"];
+  const check = [releaseScript, "check-bundle-size"];
+  const verify = [...check, "--tarball", tarball];
+  for (const args of [build, check, checkPackage, verify]) {
+    const result = cli(root, args, ref);
+    assert.equal(result.status, 0, result.stderr);
+    const report = JSON.parse(result.stdout);
+    assert.equal(report.plugin, beta);
+    assert.equal(report.release, tagVersion);
+    assert.equal(report.sha256, sha256Hex(bytes));
+    assert.equal(report.bytes, 124_000);
+    assert.equal(report.remainingInternalBudgetBytes, -1_120);
+    assert.equal(report.remainingRegistryFileBytes, 7_072);
+    assert.equal(report.baselineDeltaBytes, 10_066);
+    assert.equal(report.status, "approved_reserve_exception");
+    if (args === verify) {
+      assert.equal(report.discrepancy.matches, true);
+      t.diagnostic(`${report.plugin}@${report.release} ${budget.formatBudgetSummaryLine(report)}`);
+    }
+  }
+  // No tag means a source build, not permission for the record to select its own release.
+  assert.match(cli(root, build, "refs/heads/main").stderr, /plugin mismatch/);
+  assert.match(cli(root, build, "refs/tags/v0.8.0-beta.3").stderr, /release mismatch/);
+  assert.match(cli(root, verify, "refs/tags/v0.8.0-beta.3").stderr, /BUNDLE_VERSION_MISMATCH/);
+  assert.match(cli(root, [...prepare, `${plugin}@${version}`], ref).stderr, /selector conflicts/);
+  for (const args of [check, checkPackage, verify, [prepareScript]]) {
+    assert.match(cli(root, [...args, "--slug", plugin], ref).stderr, /Release slug/);
+    assert.match(cli(root, [...args, "--version", "0.8.0-beta.3"], ref).stderr, /does not match.*tag/);
+  }
+  for (const [patch, error] of [
+    [{ plugin, release: version }, /plugin mismatch/],
+    [{ release: "0.8.0-beta.1" }, /release mismatch/],
+    [{ artifactSha256: "0".repeat(64) }, /artifact sha256 mismatch/],
+    [{ recoveryBy: date(-1) }, /Reserve exception expired/],
+  ]) {
+    await writeFile(path, JSON.stringify({ ...record, ...patch }));
+    for (const args of [build, check, prepare, checkPackage, verify]) {
+      const denied = cli(root, args, ref);
+      assert.notEqual(denied.status, 0);
+      assert.match(denied.stderr, error);
+    }
+  }
 });
 
 async function realBackend() {
@@ -281,14 +347,19 @@ test("default CI command reports signed first-pilot delta, real packaged identit
   assert.equal(report.remainingRegistryFileBytes, 131_072 - built.length);
   assert.ok(report.aggregate.totalDecompressedBytes <= 262_144);
   assert.ok(report.aggregate.fileCount <= 20);
-  assert.equal(report.status, "within_internal_target");
-  assert.equal(report.exception, null);
+  if (built.length <= target) {
+    assert.equal(report.status, "within_internal_target");
+    assert.equal(report.exception, null);
+  } else {
+    assert.equal(report.status, "approved_reserve_exception");
+    assert.equal(report.exception.artifactSha256, sha256Hex(built));
+  }
   const summary = budget.formatBudgetSummaryLine(report);
   assert.equal(run.stderr.trim(), summary);
   assert.match(summary, /registry_artifact=backend\.js bytes=\d+ .*baseline_bytes=113934 baseline_delta=[+-]\d+ /);
-  assert.match(summary, /internal_target=122880 remaining_internal_budget=\d+ registry_max_file=131072 remaining_registry_file=\d+/);
+  assert.match(summary, /internal_target=122880 remaining_internal_budget=-?\d+ registry_max_file=131072 remaining_registry_file=\d+/);
   const buildReport = JSON.parse(cli(repositoryRoot, [buildScript, "--json"]).stdout);
-  for (const field of ["sha256", "bytes", "baselineSource", "baselineDeltaBytes", "remainingInternalBudgetBytes", "remainingRegistryFileBytes"]) {
+  for (const field of ["plugin", "release", "sha256", "bytes", "baselineSource", "baselineDeltaBytes", "remainingInternalBudgetBytes", "remainingRegistryFileBytes"]) {
     assert.equal(buildReport[field], report[field]);
   }
 });

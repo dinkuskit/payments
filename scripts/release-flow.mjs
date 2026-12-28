@@ -792,8 +792,27 @@ export function extractChangelogSection(changelogMarkdown, version) {
   return section || null;
 }
 
-async function readBuiltManifest(root) {
-  return JSON.parse(await readFile(join(root, "dist/sandbox/manifest.json"), "utf8"));
+// Beta tags point at the unchanged stable source. The gated tag, not the source
+// version or an approval record, selects the listing in the delegated job.
+export async function resolveBundleRelease(root, { slug, version, ref = process.env.GITHUB_REF } = {}) {
+  const rootPackage = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
+  const manifest = JSON.parse(await readFile(join(root, "dist/sandbox/manifest.json"), "utf8"));
+  if (manifest.id !== STABLE_REGISTRY_SLUG || manifest.version !== rootPackage.version) {
+    throw new Error(`Expected built manifest ${STABLE_REGISTRY_SLUG}@${rootPackage.version}. Run \`npm run build\` again.`);
+  }
+  const tag = parseReleaseTagRef(ref);
+  if (ref?.startsWith("refs/tags/") && !tag) throw new Error(`Invalid release tag: ${ref}`);
+  const release = version?.trim() || tag || rootPackage.version;
+  if (tag && release !== tag) throw new Error(`Release version "${release}" does not match tag v${tag}.`);
+  const beta = parseSemver(release).beta !== null;
+  if (tag && !beta && tag !== rootPackage.version) {
+    throw new Error(`Stable tag v${tag} does not match package.json (${rootPackage.version}).`);
+  }
+  const plugin = beta ? BETA_REGISTRY_SLUG : STABLE_REGISTRY_SLUG;
+  if (slug != null && slug.trim() !== plugin) {
+    throw new Error(`Release slug "${slug}" does not match version "${release}" (expected "${plugin}").`);
+  }
+  return { plugin, release, name: beta ? BETA_PLUGIN_NAME : STABLE_PLUGIN_NAME, rootPackage };
 }
 
 export async function verifyBuiltPluginBundleSize(
@@ -802,11 +821,10 @@ export async function verifyBuiltPluginBundleSize(
   options = {},
 ) {
   const bundlePath = join(root, bundleRelativePath);
-  const manifest = await readBuiltManifest(root);
+  const { plugin, release } = await resolveBundleRelease(root, options);
   const report = await inspectPluginBytes(bundlePath, {
     measuredPath: bundleRelativePath,
-    plugin: manifest.id,
-    release: manifest.version,
+    plugin, release,
     baselineBytes: options.baselineBytes,
     exception: options.exception ?? await loadReserveException(root),
     now: options.now,
@@ -822,8 +840,7 @@ export async function verifyPreparedRegistryBundle({
   version = null,
   baselineBytes = null,
 } = {}) {
-  const releaseVersion = version || (await readBuiltManifest(root)).version;
-  const releaseSlug = slug || (releaseVersion.includes("-beta.") ? BETA_REGISTRY_SLUG : STABLE_REGISTRY_SLUG);
+  const { plugin: releaseSlug, release: releaseVersion } = await resolveBundleRelease(root, { slug, version });
   const exception = await loadReserveException(root);
   const verify = (path, displayTarballPath) => verifyPackagedRegistryBundle({
     tarballPath: path,
@@ -1960,17 +1977,10 @@ export async function runReleaseFlowCli(argv, deps = {}) {
   }
 
   if (command === "check-bundle-size") {
-    const baselineBytes = await loadBaselineBytes(flags);
+    const options = { slug: flags.slug, version: flags.version, baselineBytes: await loadBaselineBytes(flags) };
     const info = flags.package || flags.tarball
-      ? await verifyPreparedRegistryBundle({
-          root,
-          bundleRelativePath: flags.bundle,
-          tarballPath: flags.tarball,
-          slug: flags.slug,
-          version: flags.version,
-          baselineBytes,
-        })
-      : await verifyBuiltPluginBundleSize(root, flags.bundle, { baselineBytes });
+      ? await verifyPreparedRegistryBundle({ root, bundleRelativePath: flags.bundle, tarballPath: flags.tarball, ...options })
+      : await verifyBuiltPluginBundleSize(root, flags.bundle, options);
 
     const scalarOutputs = {
       artifact: info.artifact,

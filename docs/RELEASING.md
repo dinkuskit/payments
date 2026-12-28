@@ -23,6 +23,8 @@ node scripts/registry-build-identity.mjs
 node scripts/release-flow.mjs check-bundle-size --package
 ```
 
+In the delegated release job the gated `GITHUB_REF` selects the release for all three budget checks. A beta tag selects `dinkus-payments-beta` and the tag version even though the built manifest still describes the stable source. A stable tag must match `package.json`. Explicit packaging or check selectors must agree with the tag. To reproduce a beta check offline, set `GITHUB_REF=refs/tags/v0.8.0-beta.2` (for example) for both build and package commands. Without a release tag or explicit selector, checks use the source identity. The approval never selects the release.
+
 The last command prepares a temporary release archive without publishing it. It verifies that `backend.js` matches `dist/sandbox/plugin.mjs` byte for byte. Build, package checks and release preparation share `scripts/registry-bundle-budget.mjs`. Reports show SHA-256, exact bytes, signed delta, and two separate margins:
 
 - **Internal budget**: `122,880` bytes (120 KiB) minus backend bytes. This leaves an **8,192-byte emergency reserve**.
