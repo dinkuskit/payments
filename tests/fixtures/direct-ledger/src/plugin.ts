@@ -8,12 +8,14 @@ import {
   type ClaimOptions, type HeldLease, type LedgerFacts, type NewAttempt, type NewReversalOperation, type Progress,
 } from "../../../../src/direct/ledger.js";
 
+import { sales } from "../../../../src/direct/standalone.js";
 import type { ReversalOperationRecord } from "../../../../src/direct/types.js";
 
 type ReversalProgress = Progress<ReversalOperationRecord>;
 
 /** Test only: one call to the real ledger code, made from inside the sandbox. */
 export type LedgerCall =
+  | { op: "sales"; site: Parameters<typeof sales>[0]; ids: string[] }
   | { op: "attempt"; facts: NewAttempt; now: number }
   | { op: "event"; facts: LedgerFacts }
   | { op: "reversal"; facts: NewReversalOperation; now: number }
@@ -31,6 +33,7 @@ export type LedgerCall =
 async function run(call: LedgerCall, ctx: PluginContext): Promise<unknown> {
   const { attempts, ledger, operations } = directStorage(ctx.storage);
   switch (call.op) {
+    case "sales": return sales(call.site, { attempts, ledger }, call.ids);
     case "attempt": return createAttempt(attempts, call.facts, call.now);
     case "event": return insertLedgerEvent(ledger, call.facts);
     case "reversal": return createReversalOperation(operations, call.facts, call.now);

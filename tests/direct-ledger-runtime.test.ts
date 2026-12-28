@@ -9,6 +9,7 @@ import type {
   DirectAttemptRecord, FinancialEventEvidence, HostProofKeyRing, ReversalOperationRecord, SettlementLedgerRecord,
   SignedFinancialProof,
 } from "../src/direct/types.js";
+import { buyButton, buyLock } from "../src/direct/standalone.js";
 import type { LedgerCall } from "./fixtures/direct-ledger/src/plugin.js";
 
 // Every call runs src/direct inside EmDash's real sandbox, through the real
@@ -236,4 +237,26 @@ test("a ledger row is signed on demand with the encrypted key ring, and no proof
   assert.equal(await verifyFinancialEvent(evidence, proof, ring), true);
   assert.equal(Object.keys(evidence).length, 10);
   assert.deepEqual(await saved(), before);
+});
+
+test("standalone Sales reads only a confirmed purchase through the sandbox and leaves D1 untouched", async () => {
+  const site = { ...identity, commerce: "absent" } as const;
+  const offer = { id: "workshop", revision: 3, name: "Workshop", price: { currency: "USD", minor: "2500" } } as const;
+  const lock = buyLock(site, offer, "first", buyButton(site, offer)!.value)!;
+  const { orderId, payment: { attemptId: id } } = lock;
+  const made = await ok<CreateResult<DirectAttemptRecord>>({ op: "attempt", facts: attempt({ id, orderId }), now: NOW });
+  assert.ok(made.created);
+  const ids = ["first", "first", "missing"];
+  assert.deepEqual(await ok({ op: "sales", site, ids }), []);
+  const paid = { ...made.record, status: "paid", paymentId: event().providerOpId };
+  await ok({ op: "put", rows: "attempts", id, value: paid });
+  assert.equal(await ok({ op: "sales", site, ids }), null);
+  await insert({ orderId });
+  const before = await saved();
+  assert.deepEqual(await ok({ op: "sales", site, ids }), [
+    { id: "sale-first", grossMinor: 2500, currency: "USD", recordedAt: new Date(NOW).toISOString() },
+  ]);
+  assert.equal(await ok({ op: "sales", site: { ...site, commerce: "connected" }, ids }), null);
+  assert.deepEqual(await saved(), before);
+  assert.deepEqual(await host.inspect.storage.get("attempts", id), paid);
 });
