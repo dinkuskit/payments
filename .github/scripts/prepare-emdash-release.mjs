@@ -3,8 +3,16 @@ import { appendFile, copyFile, cp, mkdir, mkdtemp, readFile, rm, stat, writeFile
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  DEFAULT_REGISTRY_ARTIFACT,
+  evaluatePluginArtifactBudget,
+  formatBudgetSummaryLine,
+  loadBaselineBytes,
+  loadExceptionFile,
+  readPluginArtifact,
+  verifyPackagedRegistryBundle,
+} from "../../scripts/registry-bundle-budget.mjs";
 
-const MAX_PLUGIN_BYTES = 131_072;
 const SEMVER_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const STABLE_SLUG = "dinkus-payments";
 const STABLE_NAME = "DinkusKit Payments";
@@ -19,6 +27,10 @@ function parseArgs(argv) {
     name: undefined,
     selector: undefined,
     githubOutput: process.env.GITHUB_OUTPUT,
+    exceptionFile: null,
+    baselineBytes: null,
+    baselineFile: null,
+    now: undefined,
   };
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -48,6 +60,26 @@ function parseArgs(argv) {
       index += 1;
     } else if (arg.startsWith("--github-output=")) {
       options.githubOutput = arg.slice("--github-output=".length);
+    } else if (arg === "--exception-file") {
+      options.exceptionFile = argv[index + 1] ?? null;
+      index += 1;
+    } else if (arg.startsWith("--exception-file=")) {
+      options.exceptionFile = arg.slice("--exception-file=".length);
+    } else if (arg === "--baseline-bytes") {
+      options.baselineBytes = argv[index + 1] ?? null;
+      index += 1;
+    } else if (arg.startsWith("--baseline-bytes=")) {
+      options.baselineBytes = arg.slice("--baseline-bytes=".length);
+    } else if (arg === "--baseline-file") {
+      options.baselineFile = argv[index + 1] ?? null;
+      index += 1;
+    } else if (arg.startsWith("--baseline-file=")) {
+      options.baselineFile = arg.slice("--baseline-file=".length);
+    } else if (arg === "--now") {
+      options.now = argv[index + 1];
+      index += 1;
+    } else if (arg.startsWith("--now=")) {
+      options.now = arg.slice("--now=".length);
     } else if (!arg.startsWith("-") && !options.selector) {
       options.selector = arg;
     } else {
@@ -74,6 +106,10 @@ const {
   slug: requestedSlug,
   name: requestedName,
   githubOutput,
+  exceptionFile,
+  baselineBytes: baselineBytesFlag,
+  baselineFile,
+  now,
 } = parseArgs(process.argv.slice(2));
 const releaseDir = resolve(rootDir, outDir);
 
@@ -87,11 +123,6 @@ const pluginStats = await stat(builtPluginPath).catch(() => null);
 if (!pluginStats?.isFile()) {
   throw new Error(
     "Missing dist/sandbox/plugin.mjs. Run `npm run build` before preparing the EmDash Registry release package.",
-  );
-}
-if (pluginStats.size >= MAX_PLUGIN_BYTES) {
-  throw new Error(
-    `dist/sandbox/plugin.mjs is ${pluginStats.size} bytes, which exceeds the ${MAX_PLUGIN_BYTES}-byte EmDash Registry limit.`,
   );
 }
 
@@ -116,6 +147,24 @@ if (releaseSlug !== expectedSlug) {
 }
 const releaseName = requestedName?.trim() || (isBeta ? BETA_NAME : STABLE_NAME);
 const selector = `${releaseSlug}@${releaseVersion}`;
+
+const baselineBytes = await loadBaselineBytes({
+  baselineBytes: baselineBytesFlag,
+  baselineFile,
+});
+const exception = await loadExceptionFile(exceptionFile);
+const builtArtifact = await readPluginArtifact(builtPluginPath);
+evaluatePluginArtifactBudget({
+  bytes: builtArtifact.bytes,
+  sha256: builtArtifact.sha256,
+  artifact: DEFAULT_REGISTRY_ARTIFACT,
+  measuredPath: "dist/sandbox/plugin.mjs",
+  plugin: releaseSlug,
+  release: releaseVersion,
+  baselineBytes,
+  exception,
+  now,
+});
 
 const stagedPluginConfig = {
   ...pluginConfig,
@@ -195,12 +244,25 @@ try {
     throw new Error("Official release preparation returned unexpected metadata.");
   }
 
+  const stagedBundlePath = join(tempDir, expectedBundle);
+  const packagedReport = await verifyPackagedRegistryBundle({
+    tarballPath: stagedBundlePath,
+    displayTarballPath: expectedBundle,
+    builtPluginPath,
+    displayBuiltPluginPath: "dist/sandbox/plugin.mjs",
+    expectedSlug: releaseSlug,
+    expectedVersion: releaseVersion,
+    baselineBytes,
+    exception,
+    now,
+  });
+
   await rm(releaseDir, { recursive: true, force: true });
   await mkdir(releaseDir, { recursive: true });
 
   const bundleFilename = basename(expectedBundle);
   const outputBundlePath = resolve(releaseDir, bundleFilename);
-  await copyFile(join(tempDir, expectedBundle), outputBundlePath);
+  await copyFile(stagedBundlePath, outputBundlePath);
   await writeFile(
     resolve(releaseDir, "emdash-plugin.jsonc"),
     `${JSON.stringify(stagedPluginConfig, null, 2)}\n`,
@@ -229,7 +291,7 @@ try {
   }
 
   console.log(
-    `Prepared EmDash Registry release bundle at ${outputBundlePath} for ${selector} (sandbox prebundle: ${pluginStats.size} bytes).`,
+    `Prepared EmDash Registry release bundle at ${outputBundlePath} for ${selector} (${formatBudgetSummaryLine({ ...packagedReport, measuredPath: outputBundlePath })}).`,
   );
 } finally {
   await rm(tempDir, { recursive: true, force: true });

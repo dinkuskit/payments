@@ -19,6 +19,7 @@ case "$mode" in
     npm run build
     npm run plugin:validate
     node scripts/registry-build-identity.mjs
+    node scripts/release-flow.mjs check-bundle-size --package
     npm run test:plugin-runtime
     ;;
   *)
