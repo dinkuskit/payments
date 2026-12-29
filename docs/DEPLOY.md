@@ -10,7 +10,7 @@ no second Worker, Durable Object, sign-in service or `*.dinkuskit.com` address.
 So one Registry listing serves every store, and there is no separate self-hosted
 one.
 
-The DinkusKit store template has the owner's steps:
+For Template Store, see the owner setup guide
 [Self-hosting this store](https://github.com/dinkuskit/template-store/blob/main/starter/docs/self-hosting.md).
 A store built another way needs the same parts:
 
@@ -22,7 +22,7 @@ A store built another way needs the same parts:
 | The provider's webhook | Payments makes it when the keys are saved on a public HTTPS store ([Stripe](direct-stripe.md#saving-a-key), [Authorize.net](direct-authorize-net.md#saving-the-keys)). The store answers it at `/webhooks/payments/stripe` or `/webhooks/payments/authorize-net`, which must be reachable without a sign-in |
 | `EMDASH_ENCRYPTION_KEY` | A secret of the store's Worker. Back it up: without it the saved keys can't be read |
 | A cron trigger every minute | The store's Worker, for [the schedule](direct-stripe.md#the-schedule-settlementreconcile) |
-| Code that sets the store proof key and calls the [`settlement/*` routes](direct-stripe.md#routes-for-the-stores-own-code) | The store. The template uses [`@dinkuskit/host`](https://github.com/dinkuskit/host) for checkout, webhooks and the schedule |
+| Code that sets the store proof key and calls the [`settlement/*` routes](direct-stripe.md#routes-for-the-stores-own-code) | The store. The template uses [`@dinkuskit/host`](https://github.com/dinkuskit/host#use-it) for checkout, [webhooks and the schedule](https://github.com/dinkuskit/host#webhooks-and-the-schedule) |
 
 ### Check a test order
 

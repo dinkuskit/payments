@@ -78,10 +78,11 @@ Automated tests use provider stand-ins with EmDash's sandbox and middleware on a
 local database. Separately, a [deployed store check](DEPLOY.md#check-a-test-order)
 with Payments v0.7.0 on Cloudflare Workers and D1 confirmed a Stripe test payment
 and refund, then an Authorize.net sandbox payment and void. Neither used live cards.
-[@dinkuskit/host](https://github.com/dinkuskit/host) calls the routes for
-checkout, webhooks and the schedule. The hosted service is
-limited to test mode. Deployment and live payment traffic remain separate human
-approval gates.
+The [Host setup](https://github.com/dinkuskit/host#use-it) connects checkout
+to the plugin and handles [webhooks and the schedule](https://github.com/dinkuskit/host#webhooks-and-the-schedule).
+The direct plugin supports test and live credentials. The legacy hosted
+service used through v0.6.1 supports test mode only. Obtain separate approval
+before deploying or processing live payments.
 
 The demo supports these configurations.
 
@@ -184,6 +185,10 @@ delivery. See [the project verification skill](../skills/payments-verification/S
 for prerequisites, checks, and proof limits.
 
 ## Releasing
+
+The [release workflow](../.github/workflows/release.yml) publishes to the
+EmDash Registry first. A separate npm job mirrors the same version tag.
+Check each channel for the version you need.
 
 Every pull request declares its bump in `.changeset/` (`patch` for fixes,
 `minor` for everything else during `0.x`, or `changeset --empty` for non-bumping

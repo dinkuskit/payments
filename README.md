@@ -7,13 +7,20 @@ the amount due and records the order.
 
 ## Set up a test store
 
-Install **DinkusKit Payments** (`dinkus-payments`) from the EmDash Registry.
-Use Commerce newer than `0.9.0`. Your store’s server must route checkout and
-webhooks to Payments and run its schedule every minute. The
-[Store Template](https://github.com/dinkuskit/template-store) uses
-[Host](https://github.com/dinkuskit/host) for that work.
+Use an EmDash store on Cloudflare Workers Paid with the plugin sandbox.
+Install **DinkusKit Payments** (`dinkus-payments`) from the EmDash Registry
+alongside **Commerce newer than `0.9.0`**. Commerce `0.9.0` still uses
+the old hosted checkout. The [test store](https://github.com/dinkuskit/payments/blob/main/docs/DEPLOY.md#check-a-test-order)
+used Commerce `0.10.0` with Payments `0.7.0`.
 
-Start with [the deployment checklist](https://github.com/dinkuskit/payments/blob/main/docs/DEPLOY.md). If your store used
+Your store’s server must connect checkout to Payments, accept the provider’s
+webhook over public HTTPS and run the schedule every minute. Back up the
+Worker’s `EMDASH_ENCRYPTION_KEY` before saving any provider keys. The
+[Template Store](https://github.com/dinkuskit/template-store) uses
+[Host](https://github.com/dinkuskit/host#use-it) for checkout,
+[webhooks and the schedule](https://github.com/dinkuskit/host#webhooks-and-the-schedule).
+
+Start with the [store setup checklist](https://github.com/dinkuskit/payments/blob/main/docs/DEPLOY.md#a-store-no-payments-server-to-deploy). If your store used
 DinkusKit Connect, [prepare for the upgrade](https://github.com/dinkuskit/payments/blob/main/docs/website/reference/payments.md#if-you-used-dinkuskit-connect-before)
 before changing the plugin.
 
@@ -21,8 +28,8 @@ before changing the plugin.
 
 1. Open **Store → Payment settings**. Save a Stripe test key or choose
    **Test** and enter your Authorize.net sandbox credentials.
-2. Verify the account and **test mode** before checkout. Check how the
-   store will receive payment updates.
+2. Check the account and payment updates. Confirm **test mode** before
+   checkout. If the page shows **live mode**, stop. Live charges move real money.
 3. Pay once with the provider’s test card. Match the amount in the
    processor dashboard to the paid **TEST** order in Commerce.
 
@@ -41,8 +48,13 @@ The installed plugin still requires Commerce.
 
 To register the same plugin in code, run `npm install @dinkuskit/payments`
 and pass the default export to EmDash. The descriptor points to
-`@dinkuskit/payments/sandbox`.
+`@dinkuskit/payments/sandbox`. The release workflow publishes to the EmDash
+Registry first, then mirrors the version tag to npm in a separate step.
+Check which version you installed.
+
+Repository guides follow `main`. For your installed version, select the
+matching `vX.Y.Z` tag on GitHub.
 
 [Payment settings](https://dinkuskit.com/docs/reference/payments) ·
 [Stripe](https://github.com/dinkuskit/payments/blob/main/docs/direct-stripe.md) · [Authorize.net](https://github.com/dinkuskit/payments/blob/main/docs/direct-authorize-net.md) ·
-[Versions and integration](https://github.com/dinkuskit/payments/blob/main/docs/guide.md) · [Local verification](https://github.com/dinkuskit/payments/blob/main/docs/guide.md#development)
+[Versions and integration](https://github.com/dinkuskit/payments/blob/main/docs/guide.md) · [Local verification](https://github.com/dinkuskit/payments/blob/main/docs/guide.md#local-verification)
