@@ -4,6 +4,7 @@ import { anetBinding, PROVIDER_KEYS_SETTING, readProviderKeys } from "../src/dir
 import { createAnetClient, createAnetService, verifyAnetEvent } from "../src/direct/anet.ts";
 import { AuthorizeNetWebhookError } from "../src/authorize-net/webhook.ts";
 import { verifyFinancialEvent } from "../src/direct/evidence.ts";
+import { meterService } from "./helpers/bridge-meter.mjs";
 import { fakeRows } from "./helpers/fake-rows.mjs";
 import {
   anetInput, anetNotice, anetSignature, fakeAnet, LOGIN, MERCHANT, OTHER_SIGNATURE_KEY, SIGNATURE_KEY, TRANSACTION_KEY,
@@ -25,10 +26,13 @@ async function store({ mode = "test", ready = true, overrides = {} } = {}) {
   const facts = { provider: "authorize_net", mode, merchantId: MERCHANT, ...secrets };
   let owners = 0;
   const make = () => {
-    const svc = createAnetService({
-      storage, ring, now: () => at.now, newId: () => `worker-${++owners}`, anet: createAnetClient(anet.fetch, facts),
-      keys: { ...facts, ready, webhook: null, binding: "" },
-    });
+    const svc = meterService(
+      ({ storage: meteredStorage, fetch: meteredFetch }) => createAnetService({
+        storage: meteredStorage, ring, now: () => at.now, newId: () => `worker-${++owners}`, anet: createAnetClient(meteredFetch, facts),
+        keys: { ...facts, ready, webhook: null, binding: "" },
+      }),
+      { storage, fetch: anet.fetch },
+    );
     const origStart = svc.start;
     svc.start = async input => {
       const answer = await origStart(input);
