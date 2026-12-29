@@ -164,6 +164,7 @@ export async function readProviderKeys(settings: Pick<PluginContext["settings"],
   // A JSON.parse message can quote its input, so the error is dropped.
   try { saved = JSON.parse(entry.value); } catch { saved = null; }
 
+  const prov = (x: unknown): DirectProvider => isRecord(x) && x.provider === "authorize_net" ? "authorize_net" : "stripe";
   if (isRecord(saved) && ("active" in saved || "draining" in saved)) {
     if (!Object.keys(saved).every(k => k === "active" || k === "draining")) {
       return { state: "invalid", revision, provider: "stripe" };
@@ -175,16 +176,12 @@ export async function readProviderKeys(settings: Pick<PluginContext["settings"],
     }
     const active = rawActive === null || rawActive === undefined ? null : await parseSingleKey(rawActive);
     if (rawActive !== null && rawActive !== undefined && !active) {
-      const p = isRecord(rawActive) && rawActive.provider === "authorize_net" ? "authorize_net" : "stripe";
-      return { state: "invalid", revision, provider: p };
+      return { state: "invalid", revision, provider: prov(rawActive) };
     }
     const draining: DirectKey[] = [];
     for (const item of rawDraining) {
       const parsed = await parseSingleKey(item);
-      if (!parsed) {
-        const p = isRecord(item) && item.provider === "authorize_net" ? "authorize_net" : "stripe";
-        return { state: "invalid", revision, provider: p };
-      }
+      if (!parsed) return { state: "invalid", revision, provider: prov(item) };
       draining.push(parsed);
     }
     const cleanDraining = dedupeDraining(draining, active);
@@ -193,7 +190,6 @@ export async function readProviderKeys(settings: Pick<PluginContext["settings"],
     return { state: "none", revision };
   }
 
-  const provider = isRecord(saved) && saved.provider === "authorize_net" ? "authorize_net" : "stripe";
   const keys = await parseSingleKey(saved);
-  return keys ? { state: "saved", revision, keys, active: keys, draining: [] } : { state: "invalid", revision, provider };
+  return keys ? { state: "saved", revision, keys, active: keys, draining: [] } : { state: "invalid", revision, provider: prov(saved) };
 }

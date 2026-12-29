@@ -85,6 +85,44 @@ export interface InFlightSubmission {
   sentAt: string;
 }
 
+export interface OrderScanState {
+  c?: string | null;
+  n: number;
+  k: number;
+  x?: boolean;
+  d: boolean;
+  e?: string | null;
+}
+
+export interface StripeRecoveryState {
+  pi?: string;
+  ch?: string;
+  amt?: number;
+  cur?: string;
+  ra?: string;
+  rd?: boolean;
+  da?: string;
+  dd?: boolean;
+  b?: boolean;
+  /** True when an earlier recovery pass detected a ledger identity/settlement conflict. */
+  c?: boolean;
+}
+
+export interface PendingFact {
+  operationType: FinancialOperationType;
+  providerOpId: string;
+  amountMinor: number;
+  currency: string;
+}
+
+export interface AttemptContinuation {
+  phase: "session" | "lookup" | "facts" | "order_scan";
+  stripe?: StripeRecoveryState;
+  pendingFacts?: PendingFact[];
+  orderScan?: OrderScanState;
+  stalls?: number;
+}
+
 export interface DirectAttemptRecord extends SettlementIdentity, LeasedRecord {
   id: string;
   /** Unique per attempt. Authorize.net payments are found again by it. */
@@ -112,6 +150,8 @@ export interface DirectAttemptRecord extends SettlementIdentity, LeasedRecord {
   flow?: DirectAttemptFlow;
   /** Durable lease saved before calling Authorize.net `createTransactionRequest` for AcceptUI.js `opaqueData`. */
   inFlightSubmission?: InFlightSubmission | null;
+  /** Typed durable continuation persisted when work splits across bounded 30-call invocations. */
+  continuation?: AttemptContinuation | null;
   status: DirectAttemptStatus;
   /** Why the attempt is unclear, was not created, or needs review. */
   reason: string | null;
@@ -147,6 +187,12 @@ export interface ReversalOperationRecord extends SettlementIdentity, LeasedRecor
   providerOpId: string | null;
   /** ISO 8601 time the provider call was started. */
   sentAt: string | null;
+  /** True when the voided authorization/hold never produced a captured ledger row. */
+  uncapturedHold?: boolean;
+  /** True once the provider reversal succeeded, persisted separately from ledger recording and wake. */
+  externalSettled?: boolean;
+  /** Durable obligation to wake the parent attempt after reversal completion. */
+  paidTwiceWake?: "pending" | "done" | null;
   /** Why the reversal was refused or needs review. */
   reason: string | null;
 }

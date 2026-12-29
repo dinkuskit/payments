@@ -1,3 +1,4 @@
+import { rethrowBudget } from "./budget.js";
 import type { DirectMode, FinancialOperationType } from "./types.js";
 
 /*
@@ -132,6 +133,7 @@ export function createStripeClient(fetch: StripeFetch, key: string) {
       }));
     } catch (error) {
       // The cause could quote the request, so it is not kept.
+      rethrowBudget(error);
       throw error instanceof StripeError ? error : new StripeError("stripe_unreachable");
     }
     if (response.status >= 300 && response.status < 400) throw new StripeError("redirect_refused");

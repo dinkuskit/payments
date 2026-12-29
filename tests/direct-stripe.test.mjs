@@ -312,7 +312,7 @@ test("the longest path there is stays inside EmDash's 30 calls", async () => {
   for (const { calls } of Object.values(rows)) calls.length = 0;
   stripe.requests.length = 0;
   const { result } = await service.webhook(stripeEvent("charge.refunded", { object: "charge", id: "ch_1", payment_intent: paymentId }));
-  assert.deepEqual([result.outcome, result.events.length, result.more], ["paid", 2, true]);
+  assert.deepEqual([result.outcome, result.events.length, result.more], ["paid", 3, true]);
   const settings = 2, total = settings + stripe.requests.length + Object.values(rows).reduce((sum, { calls }) => sum + calls.length, 0);
   assert.ok(total > 25 && total <= 30, `${total} calls`);
 });

@@ -1,40 +1,29 @@
 import { requestFingerprint, validatePaymentRequest } from "../checkout/sessions.js";
 import { isCurrentPaymentRequest, type CurrentPaymentRequest } from "../commerce/checkout-port.js";
-import { financialEventEvidence, signFinancialEvent } from "./evidence.js";
+import { createBudget, type Budget } from "./budget.js";
+import { financialEventEvidence, settlementIdentity, signFinancialEvent } from "./evidence.js";
 import { sha256Hex } from "./keys.js";
 import {
-  acknowledgeLedgerEvent, buildLedgerRecord, claimById, createReversalOperation, insertLedgerEvent, releaseLease,
-  rescheduleDue, sameSettlement, type DirectStorage, type Progress, type RowStore,
+  acknowledgeLedgerEvent, buildLedgerRecord, claimById, createReversalOperation, IDENTITY_FIELDS, insertLedgerEvent, QUERY_VALUES,
+  releaseLease, rescheduleDue, sameSettlement, saveCursor, saveProgress, type DirectStorage, type LedgerFacts, type Progress, type RowStore,
 } from "./ledger.js";
 import { isRecord } from "./stripe.js";
 import type {
   DirectAttemptRecord, DirectAttemptStatus, DirectMode, DirectProvider, FinancialEventEvidence, FinancialOperationType,
-  HostProofKeyRing, LeasedRecord, ReversalOperationRecord, SettlementLedgerRecord, SignedFinancialProof,
+  HostProofKeyRing, LeasedRecord, OrderScanState, PendingFact, ReversalOperationRecord, SettlementIdentity,
+  SettlementLedgerRecord, SignedFinancialProof,
 } from "./types.js";
 
-/*
- * What paying with the store's own keys has in common, whichever provider it is:
- * leases, the ledger, signed answers, and the shape of each request.
- */
-
-/** Just over the 30 seconds EmDash lets a request run, so a live lease means a live worker. */
 export const LEASE_MS = 35_000;
 export const RETRY_MS = 60_000;
 const HOUR_MS = 60 * 60 * 1000;
-/** 1, 2, 4 and so on up to 60 minutes, so work that keeps failing leaves room for the rest. */
 export const backoff = (attempts: number) => Math.min(RETRY_MS * 2 ** Math.min(Math.max(attempts, 1) - 1, 6), HOUR_MS);
-/** Commerce takes a payment page that lasts 1,800 to 1,860 seconds by the provider's clock. */
 export const PAGE_SECONDS = 1845;
-/**
- * New ledger rows per call; `more` asks for the rest. A Stripe webhook for a lost page, with every list at its
- * longest, makes 25 calls before these, and a row someone else just saved costs two. EmDash allows 30.
- */
 const MAX_INSERTS = 2;
-/** The capture and as many refunds as `readAll` reads. Authorize.net's few rows never fill one. */
-const LEDGER_PAGES = { stripe: 4, authorize_net: 2 };
+const MAX_VOID_CAPTURE_ATTEMPTS = 5;
 export const MAX_ACKS = 8;
+export const LEDGER_KINDS = ["capture", "void", "full_refund", "partial_refund", "dispute_opened", "dispute_won"] as const;
 
-/** A request this plugin will not carry out. The message is only its code. */
 export class SettlementRefusal extends Error {
   constructor(readonly code: string) {
     super(code);
@@ -48,13 +37,11 @@ export function requireInput(valid: unknown): asserts valid {
 
 export interface SignedEvent {
   ledgerId: string;
-  /** Commerce already confirmed it saved this event. */
   acknowledged: boolean;
   evidence: FinancialEventEvidence;
   proof: SignedFinancialProof;
 }
 
-/** Proofs are made here, when they are sent, and never stored. */
 export const signEvent = async (row: SettlementLedgerRecord, ring: HostProofKeyRing): Promise<SignedEvent> => ({
   ledgerId: row.id,
   acknowledged: row.ackedAt !== null,
@@ -73,11 +60,9 @@ export interface AttemptResult {
   attemptId: string;
   orderId: string;
   lockVersion: number;
-  /** The first four are Commerce's words. `unknown` is never an ending: ask again. */
   outcome: "open" | "paid" | "expired-unpaid" | "not-created" | "review" | "unknown";
   session: AttemptSession | null;
   reason: string | null;
-  /** Something is still to be read or recorded: call `settlement/verify` again. */
   more: boolean;
   events: SignedEvent[];
 }
@@ -85,7 +70,6 @@ export interface AttemptResult {
 export interface ReversalResult {
   commandId: string;
   attemptId: string;
-  /** `pending` is not an ending: send the same command again. */
   outcome: "done" | "pending" | "refused" | "review";
   reason: string | null;
   events: SignedEvent[];
@@ -98,14 +82,22 @@ export interface Fact {
   currency: string;
 }
 
-/** Events go out by time, then by ID. Of two saved in one moment, the end of a dispute has to come after its beginning. */
+export type ResolvedKey = SettlementLedgerRecord | "absent" | "unresolved" | "conflict";
+
+export interface OrderTotals {
+  complete: boolean;
+  captures: number;
+  kept: number;
+  conflict: boolean;
+  scan: OrderScanState;
+}
+
 export const afterItsBeginning = ({ operationType }: Pick<Fact, "operationType">) => Number(operationType === "dispute_lost");
 export const iso = (time: number) => new Date(time).toISOString();
 export const isText = (value: unknown, max = 500): value is string =>
   typeof value === "string" && value.trim().length > 0 && value.length <= max;
 export const isPositive = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value > 0;
-/** Judged on this refund alone, never on the running total, so every path names one refund the same way. */
 export const refundType = (amountMinor: number, capturedMinor: number) =>
   amountMinor === capturedMinor ? "full_refund" as const : "partial_refund" as const;
 
@@ -121,9 +113,9 @@ export function isStoreUrl(value: unknown): value is string {
 export interface CoreOptions {
   storage: DirectStorage;
   ring: HostProofKeyRing;
+  budget?: Budget;
   now?: () => number;
   newId?: () => string;
-  /** Told the code of each provider call that failed and is tried again. The answers have it as `reason`, among others that are no failure. */
   onFailure?: (code: string) => void;
 }
 
@@ -135,84 +127,152 @@ export function createDirectCore(
   sessionOf: (row: DirectAttemptRecord) => AttemptSession | null,
 ) {
   const { ring } = options;
-  const { attempts, ledger, operations } = options.storage;
+  const budget = options.budget ?? createBudget(options.now);
+  const { attempts, ledger, operations, cursors } = options.budget ? options.storage : budget.storage(options.storage);
   const now = options.now ?? Date.now;
   const newId = options.newId ?? (() => crypto.randomUUID());
 
   const claim = <T extends LeasedRecord>(rows: RowStore<T>, id: string) =>
     claimById(rows, id, { now: now(), leaseMs: LEASE_MS, leaseOwner: newId() });
-  /** Give the lease back when `work` fails, so the next caller need not wait for it to run out. */
+
   async function holding<T extends LeasedRecord & { id: string }, R>(rows: RowStore<T>, held: T | null, work: () => Promise<R>): Promise<R> {
-    try {
-      return await work();
-    } catch (error) {
+    try { return await work(); } catch (error) {
       if (held) await releaseLease(rows, held, now()).catch(() => false);
       throw error;
     }
   }
 
-  /**
-   * Refuse a row that belongs to another account or mode, before the provider is
-   * asked anything: this key would look in the wrong account.
-   */
+  const isOurs = (row: { provider: unknown; mode: unknown; merchantAccountId: unknown }) =>
+    row.provider === account.provider && row.mode === account.mode && row.merchantAccountId === account.accountId;
   function assertBinding(row: { provider: unknown; mode: unknown; merchantAccountId: unknown }): void {
-    if (row.provider !== account.provider || row.mode !== account.mode || row.merchantAccountId !== account.accountId) {
-      refuse("ACCOUNT_MISMATCH");
-    }
+    if (!isOurs(row)) refuse("ACCOUNT_MISMATCH");
   }
 
   const ledgerId = (operationType: FinancialOperationType, providerOpId: string) =>
     `${account.provider}:${account.accountId}:${account.mode}:${operationType}:${providerOpId}`;
+  const sameId = (a: SettlementIdentity, b: SettlementIdentity) => IDENTITY_FIELDS.every(f => f === "amountMinor" || a[f] === b[f]);
+  const validKey = (saved: SettlementLedgerRecord, idObj: SettlementIdentity, op: FinancialOperationType, opId: string) =>
+    sameId(saved, idObj) && saved.operationType === op && saved.providerOpId === opId && saved.id === ledgerId(op, opId);
 
   type Known = Map<string, SettlementLedgerRecord>;
-  /** The rows already saved for an order, by ledger ID. */
-  async function savedRows(row: { orderId: string }): Promise<Known> {
-    const known: Known = new Map();
-    let cursor: string | undefined;
-    for (let page = 0; page < LEDGER_PAGES[account.provider]; page += 1) {
-      const found = await ledger.query({ where: { orderId: row.orderId }, limit: 100, ...(cursor ? { cursor } : {}) });
-      for (const item of found.items) known.set(item.id, item.data);
-      cursor = found.cursor;
-      if (!cursor) break;
-    }
-    return known;
-  }
-  /** The saved capture of one payment. The attempt's own row is written after it, so it can miss one. */
-  const captureOf = (known: Known, paymentId: string) => known.get(ledgerId("capture", paymentId));
 
-  /**
-   * Record what the provider confirmed about one order. Rows already saved are
-   * read, not written. With `all`, every row this order version already has is
-   * answered too, for a provider that cannot list an order's refunds again.
-   */
-  async function record(row: DirectAttemptRecord | ReversalOperationRecord, facts: Fact[], known?: Known, all = false) {
-    known ??= await savedRows(row);
-    const { provider, merchantAccountId, mode, storeId, orderId, lockVersion } = row;
-    const rows: SettlementLedgerRecord[] = [];
-    let inserts = 0, more = false, conflict = false;
-    for (const fact of facts) {
-      const event = { provider, merchantAccountId, mode, storeId, orderId, lockVersion, ...fact, observedAt: now() + afterItsBeginning(fact) };
-      const wanted = buildLedgerRecord(event);
-      let saved = known.get(wanted.id);
-      if (!saved) {
-        if (inserts === MAX_INSERTS) { more = true; continue; }
-        inserts += 1;
-        const result = await insertLedgerEvent(ledger, event);
-        saved = result.created ? result.record : result.existing;
+  async function resolveKeys(
+    identity: SettlementIdentity,
+    candidates: ReadonlyArray<{ operationType: FinancialOperationType; providerOpId: string }>,
+    known: Known = new Map(),
+    reserve = 0,
+  ): Promise<Map<string, ResolvedKey>> {
+    const out = new Map<string, ResolvedKey>(), need: Array<[string, FinancialOperationType, string]> = [];
+    for (const { operationType: op, providerOpId: pId } of candidates) {
+      const id = ledgerId(op, pId);
+      if (out.has(id)) continue;
+      const c = known.get(id);
+      if (c) out.set(id, validKey(c, identity, op, pId) ? c : "conflict");
+      else { out.set(id, "unresolved"); need.push([id, op, pId]); }
+    }
+    for (let i = 0; i < need.length && budget.room(1 + reserve); i += QUERY_VALUES) {
+      const chunk = need.slice(i, i + QUERY_VALUES), got = await ledger.getMany(chunk.map(x => x[0]));
+      for (const [id, op, pId] of chunk) {
+        const s = got.get(id);
+        out.set(id, !s ? "absent" : validKey(s, identity, op, pId) ? (known.set(id, s), s) : "conflict");
       }
-      if (sameSettlement(saved, wanted)) rows.push(saved);
-      else conflict = true;
     }
+    return out;
+  }
+
+  const captureOf = (known: Known, paymentId: string) => known.get(ledgerId("capture", paymentId));
+  const tally = (t: { n: number; k: number }, { operationType: o, amountMinor: a }: SettlementLedgerRecord) => {
+    if (o === "capture") t.n += 1;
+    t.k += o === "capture" || o === "dispute_won" ? a : o === "dispute_lost" ? 0 : -a;
+  };
+  const orderEpoch = async (row: SettlementIdentity, mode: 0 | 1 | 2 = 0, reserve = 0): Promise<string | null> => {
+    if (!cursors?.getVersioned) return null;
+    const key = `ord:${row.provider}:${row.merchantAccountId}:${row.mode}:${row.orderId}`;
+    for (let tries = 0; tries < 2; tries += 1) {
+      if (!budget.room((mode ? 2 : 1) + reserve)) return null;
+      const cur = await cursors.getVersioned(key).catch(() => null);
+      if (mode === 0 || (mode === 1 && !cur)) return cur?.value.value ?? null;
+      const next = String((Number(cur?.value.value) || 0) + 1);
+      if ((await saveCursor(cursors, key, cur?.revision ?? null, next, now()).catch(() => ({ applied: false }))).applied) return next;
+    }
+    return null;
+  };
+
+  async function scanOrder(row: SettlementIdentity, prior: OrderScanState | null | undefined, localRows: SettlementLedgerRecord[], reserve: number) {
+    const resumed = Boolean(prior && !prior.d);
+    let scan: OrderScanState = resumed ? { ...prior! } : { c: null, n: 0, k: 0, d: false, e: null };
+    const localById = new Map(localRows.map(item => [item.id, item])), extra: SettlementLedgerRecord[] = [], seen = new Set<string>();
+    const reset = (e: string | null) => { scan = { c: null, n: 0, k: 0, d: false, e }; extra.length = 0; seen.clear(); };
+    let canRun = true;
+    if (resumed && cursors) {
+      if (!budget.room(2 + reserve)) canRun = false;
+      else { const ep = await orderEpoch(row, 0, reserve); if (ep !== (scan.e ?? null)) reset(ep); }
+    }
+    const needEp = () => (resumed || scan.e !== null) && Boolean(cursors);
+    while (canRun && !scan.d && budget.room((needEp() ? 2 : 1) + reserve)) {
+      const found = await ledger.query({ where: { orderId: row.orderId }, limit: 100, ...(scan.c ? { cursor: scan.c } : {}) });
+      for (const { data: item } of found.items) {
+        if (!sameId(item, row) || seen.has(item.id)) continue;
+        seen.add(item.id);
+        const local = localById.get(item.id);
+        if (local) { if (!sameSettlement(item, local)) scan.x = true; }
+        else extra.push(item);
+        tally(scan, item);
+      }
+      if (!found.cursor) {
+        if (needEp()) {
+          const ep = await orderEpoch(row, 0, reserve);
+          if (ep !== (scan.e ?? null)) { reset(ep); continue; }
+        }
+        scan.c = null; scan.d = true;
+      } else if (!scan.e && cursors) {
+        const ep = await orderEpoch(row, 2, reserve);
+        reset(ep);
+        if (!ep || !budget.room(2 + reserve)) break;
+      } else scan.c = found.cursor;
+    }
+    return { extra, orderTotals: { complete: scan.d, captures: scan.n, kept: scan.k, conflict: Boolean(scan.x), scan } };
+  }
+
+  async function record(
+    row: DirectAttemptRecord | ReversalOperationRecord, facts: Fact[], known: Known = new Map(), all = false,
+    opts: { reserve?: number; orderScan?: OrderScanState | null } = {},
+  ) {
+    const reserve = opts.reserve ?? 1, todo = new Map<string, { fact: Fact; event: LedgerFacts; wanted: SettlementLedgerRecord }>();
+    let conflict = false;
+    for (const fact of facts) {
+      const event = { ...settlementIdentity(row), ...fact, observedAt: now() + afterItsBeginning(fact) };
+      const wanted = buildLedgerRecord(event), prev = todo.get(wanted.id);
+      if (prev) { if (!sameSettlement(prev.wanted, wanted)) conflict = true; continue; }
+      todo.set(wanted.id, { fact, event, wanted });
+    }
+    const resolved = await resolveKeys(row, [...todo.values()].map(c => c.fact), known, reserve);
+    const rows: SettlementLedgerRecord[] = [], pendingFacts: PendingFact[] = [];
+    let inserts = 0, more = false;
+    for (const [id, { fact, event, wanted }] of todo) {
+      const st = resolved.get(id)!;
+      if (st === "conflict") { conflict = true; continue; }
+      if (st === "unresolved") { more = true; pendingFacts.push(fact); continue; }
+      if (st !== "absent") { if (sameSettlement(st, wanted)) rows.push(st); else conflict = true; continue; }
+      if (inserts >= MAX_INSERTS || !budget.room(2 + (cursors ? 2 : 0) + reserve)) { more = true; pendingFacts.push(fact); continue; }
+      const res = await insertLedgerEvent(ledger, event), saved = res.created ? res.record : res.existing;
+      if (res.created || (!res.conflict && validKey(saved, row, fact.operationType, fact.providerOpId) && sameSettlement(saved, wanted))) {
+        if (res.created) inserts += 1;
+        known.set(id, saved); rows.push(saved);
+      } else conflict = true;
+    }
+    if (inserts > 0 && cursors) await orderEpoch(row, 1, reserve);
+    let orderTotals: OrderTotals | undefined;
     if (all) {
+      const scanned = await scanOrder(row, opts.orderScan, rows, reserve);
+      orderTotals = scanned.orderTotals; conflict ||= orderTotals.conflict;
+      if (!orderTotals.complete) more = true;
       const told = new Set(rows.map(item => item.id));
-      rows.push(...[...known.values()].filter(item => !told.has(item.id) && item.provider === provider && item.mode === mode &&
-        item.merchantAccountId === merchantAccountId && item.storeId === storeId && item.lockVersion === lockVersion));
-      const order = (item: SettlementLedgerRecord) => `${item.createdAt} ${item.operationType}`;
-      rows.sort((a, b) => (order(a) < order(b) ? -1 : 1));
+      for (const item of scanned.extra) if (!told.has(item.id)) rows.push(item);
+      const ord = (x: SettlementLedgerRecord) => `${x.createdAt} ${x.operationType}`;
+      rows.sort((a, b) => (ord(a) < ord(b) ? -1 : 1));
     }
-    const events: SignedEvent[] = [];
-    for (const item of rows) events.push(await signEvent(item, ring));
-    return { events, more, conflict };
+    return { events: await Promise.all(rows.map(item => signEvent(item, ring))), more, conflict, pendingFacts, orderTotals };
   }
 
   function result(row: DirectAttemptRecord, changes: Partial<AttemptResult> = {}): AttemptResult {
@@ -222,36 +282,56 @@ export function createDirectCore(
     } as const)[row.status];
     return {
       attemptId: row.id, orderId: row.orderId, lockVersion: row.lockVersion,
-      session: sessionOf(row),
-      reason: row.reason,
-      // `start` hands out no proofs, so a payment, even one in review, still needs `verify`.
-      more: outcome === "unknown" || row.paymentId !== null,
-      events: [],
-      ...changes,
-      // A page whose address was lost never reached a shopper. Expired, it is as if it was never made.
-      // AcceptUI.js attempts have no hosted `sessionUrl` by design and still report `expired-unpaid`.
+      session: sessionOf(row), reason: row.reason, more: outcome === "unknown" || row.paymentId !== null, events: [], ...changes,
       outcome: outcome === "expired-unpaid" && !row.sessionUrl && row.flow !== "accept_ui" ? "not-created" : outcome,
     };
   }
 
   const finish = (held: DirectAttemptRecord, dueAt: number | null, progress: Progress<DirectAttemptRecord>) =>
     rescheduleDue(attempts, held, dueAt, now(), progress);
-
   const readAttempt = async (attemptId: unknown): Promise<DirectAttemptRecord> => {
     requireInput(isText(attemptId));
     return await attempts.get(attemptId) ?? refuse("UNKNOWN_ATTEMPT");
   };
   const reread = async (id: string): Promise<AttemptResult> => result(await readAttempt(id));
-
-  /** `start` answers the same way every time: proofs come from `verify` alone, so nobody can miss one here. */
+  const unk = (row: DirectAttemptRecord, reason: string | null = "busy", extra: Partial<AttemptResult> = {}) =>
+    result(row, { outcome: "unknown", reason, more: true, ...extra });
+  const defer = async (
+    held: boolean, row: DirectAttemptRecord, reason: string | null, due = now() + RETRY_MS,
+    set: Progress<DirectAttemptRecord> = {}, extra: Partial<AttemptResult> = {},
+  ) => {
+    if (held) await finish(row, due, row.status === "review" ? set : { reason, ...set });
+    return unk(row, reason, extra);
+  };
   const withoutProofs = (checked: AttemptResult): AttemptResult =>
     checked.events.length > 0 ? { ...checked, events: [], more: true } : checked;
+  const scanCont = (ot?: OrderTotals) => ot && !ot.complete ? { phase: "order_scan" as const, orderScan: ot.scan } : null;
+  async function beginCancel<R extends AttemptResult & { cancelOutcome: "expired-unpaid" | "not-created" | "in_flight" | "held" | "paid-observed" }>(
+    attemptId: unknown,
+    onPaid: (held: DirectAttemptRecord) => Promise<AttemptResult>,
+    onBusy: (held: DirectAttemptRecord) => Promise<AttemptResult> | AttemptResult,
+    work: (fenced: DirectAttemptRecord) => Promise<R>,
+  ): Promise<R> {
+    const row = await readAttempt(attemptId);
+    assertBinding(row);
+    const held = await claim(attempts, row.id);
+    if (!held) return { ...unk(row), cancelOutcome: "in_flight" } as R;
+    return holding(attempts, held, async () => {
+      if (held.status === "paid") return { ...(await onPaid(held)), cancelOutcome: "paid-observed" } as R;
+      if (held.status === "expired" || held.status === "not_created") {
+        await finish(held, null, { cancelRequested: true });
+        return { ...result({ ...held, cancelRequested: true }), more: false, cancelOutcome: held.status === "not_created" || !held.sessionUrl ? "not-created" : "expired-unpaid" } as R;
+      }
+      if (!await saveProgress(attempts, held, { cancelRequested: true }, { now: now(), leaseMs: LEASE_MS })) {
+        return { ...(await onBusy(held)), cancelOutcome: "in_flight" } as R;
+      }
+      return work({ ...held, cancelRequested: true });
+    });
+  }
 
-  /** Check what `settlement/start` was sent, and describe the attempt it asks for. */
   async function readStart(input: unknown) {
     requireInput(isRecord(input) && isRecord(input.lock) && isStoreUrl(input.successUrl) && isStoreUrl(input.cancelUrl));
-    const { lock, successUrl, cancelUrl } = input;
-    const { orderId, lockVersion, storeId } = lock;
+    const { lock, successUrl, cancelUrl } = input, { orderId, lockVersion, storeId } = lock;
     requireInput(isText(orderId) && isText(storeId) && isPositive(lockVersion));
     assertBinding({ provider: lock.provider, mode: lock.mode, merchantAccountId: lock.merchantAccountId });
     let payment: CurrentPaymentRequest;
@@ -259,9 +339,7 @@ export function createDirectCore(
       const valid = validatePaymentRequest(lock.payment as CurrentPaymentRequest);
       if (!isCurrentPaymentRequest(valid)) return refuse("BAD_REQUEST");
       payment = valid;
-    } catch {
-      return refuse("BAD_REQUEST");
-    }
+    } catch { return refuse("BAD_REQUEST"); }
     const startedAt = now();
     return {
       payment, successUrl, cancelUrl, startedAt,
@@ -274,37 +352,61 @@ export function createDirectCore(
     };
   }
 
+  const isTerm = (s: ReversalOperationRecord["status"]) => s === "done" || s === "refused" || s === "review";
   const reversalResult = (op: ReversalOperationRecord, attemptId: string, extra: Partial<ReversalResult> = {}): ReversalResult => ({
-    commandId: op.id, attemptId, reason: op.reason, events: [],
-    outcome: op.status === "done" || op.status === "refused" || op.status === "review" ? op.status : "pending",
-    ...extra,
+    commandId: op.id, attemptId, reason: op.reason, events: [], outcome: isTerm(op.status) ? op.status : "pending", ...extra,
   });
 
-  const recordReversal = async (op: ReversalOperationRecord, attemptId: string): Promise<ReversalResult> => {
-    const { amountMinor, currency, paymentId } = op;
-    const providerOpId = op.providerOpId!;
-    // Authorize.net gives a void no ID of its own: it is the payment itself, taken back before it settled.
-    const operationType = providerOpId === paymentId ? "void" as const : op.operationType;
-    const known = await savedRows(op);
-    // Cancelling a payment that was only ever held gave no money back, because none was taken.
-    if (operationType === "void" && !captureOf(known, paymentId)) return reversalResult(op, attemptId);
-    const { events, conflict } = await record(op, [{ operationType, providerOpId, amountMinor, currency }], known);
-    return reversalResult(op, attemptId, conflict ? { outcome: "review", reason: "ledger_conflict" } : { events });
+  const settleReversal = async (
+    held: ReversalOperationRecord, attemptId: string, dueAt: number | null, progress: Progress<ReversalOperationRecord>,
+    extra?: Partial<ReversalResult>,
+  ) => await rescheduleDue(operations, held, dueAt, now(), progress)
+    ? reversalResult({ ...held, ...progress }, attemptId, extra)
+    : reversalResult(held, attemptId, { outcome: "pending", reason: "busy" });
+
+  const deliverWake = async (id: string) => {
+    const t = now(), due = iso(t);
+    return budget.room(2) && ((await attempts.updateIf(id, { where: { leaseUntil: { lt: t } }, set: { dueAt: due } })).applied ||
+      (budget.room(2) && await attempts.get(id).then(r => !r || (r.leaseUntil < t && (r.status === "expired" || r.status === "not_created" || (r.dueAt !== null && r.dueAt <= due))))))
+      ? "done" as const : "pending" as const;
   };
 
-  /** Take a claimed operation one step further. One that another call finished meanwhile is only told again. */
+  const busy = (op: ReversalOperationRecord, id: string) => reversalResult(op, id, { outcome: "pending", reason: "busy" });
+
+  async function finalizeReversal(op: ReversalOperationRecord, held: ReversalOperationRecord | null, attemptId: string): Promise<ReversalResult> {
+    const providerOpId = op.providerOpId!, { paymentId, amountMinor, currency } = op;
+    const operationType = providerOpId === paymentId ? "void" as const : op.operationType, known: Known = new Map();
+    const fail = (outcome: "pending" | "review", reason: string, set?: Progress<ReversalOperationRecord>) => !held
+      ? reversalResult(op, attemptId, { outcome, reason })
+      : settleReversal(held, attemptId, outcome === "review" ? null : now() + (reason === "capture_pending" ? backoff(held.attempts) : RETRY_MS), { ...(set ?? {}), providerOpId, reason });
+    const rev = (reason: string) => fail("review", reason, { status: "review", paidTwiceWake: null });
+    let skip = false;
+    if (operationType === "void") {
+      if (!budget.room(held ? 3 : 2)) return fail("pending", "budget_spent");
+      const cap = await ledger.get(ledgerId("capture", paymentId));
+      if (!cap) {
+        if (!op.uncapturedHold) return op.attempts >= MAX_VOID_CAPTURE_ATTEMPTS ? rev("capture_missing") : fail("pending", "capture_pending", { status: "waiting_settlement" });
+        skip = true;
+      } else if (!validKey(cap, op, "capture", paymentId) || cap.amountMinor !== amountMinor) return rev("ledger_conflict");
+      else known.set(cap.id, cap);
+    }
+    const { events, conflict, more } = skip ? { events: [] as SignedEvent[], conflict: false, more: false }
+      : await record(op, [{ operationType, providerOpId, amountMinor, currency }], known, false, { reserve: 1 });
+    if (conflict) return rev("ledger_conflict");
+    if (more || (!skip && !events.length)) return fail("pending", "budget_spent");
+    if (!held) return reversalResult(op, attemptId, { events });
+    const w = await deliverWake(attemptId);
+    return settleReversal(held, attemptId, w === "done" ? null : now() + RETRY_MS, { status: "done", providerOpId, externalSettled: true, paidTwiceWake: w, reason: null }, { events });
+  }
+
   const advance = (held: ReversalOperationRecord, attempt: DirectAttemptRecord, work: ReversalWork) =>
     holding(operations, held, async () => {
-      if (held.status !== "done" && held.status !== "refused" && held.status !== "review") return work(held, attempt);
-      // Not only given back: a finished one must never come up again.
-      await rescheduleDue(operations, held, null, now());
-      return held.status === "done" ? recordReversal(held, attempt.id) : reversalResult(held, attempt.id);
+      if (!isTerm(held.status)) return work(held, attempt);
+      const wake = held.status === "done" && held.paidTwiceWake === "pending" ? await deliverWake(attempt.id) : null;
+      return !await rescheduleDue(operations, held, wake === "pending" ? now() + RETRY_MS : null, now(), wake ? { paidTwiceWake: wake } : {})
+        ? busy(held, attempt.id) : held.status === "done" ? finalizeReversal(held, null, attempt.id) : reversalResult(held, attempt.id);
     });
 
-  /**
-   * Take one `settlement/reverse` command as far as a claimed, unfinished
-   * operation, and hand that to `work`. A finished command is only told again.
-   */
   async function reverse(
     input: unknown,
     allowed: readonly DirectAttemptStatus[],
@@ -316,53 +418,39 @@ export function createDirectCore(
     requireInput(isText(commandId, 200) && isText(attemptId) && isPositive(amountMinor));
     const attempt = await readAttempt(attemptId);
     assertBinding(attempt);
-    const { paymentId, provider, merchantAccountId, mode, storeId, orderId, lockVersion, currency } = attempt;
-    // A repeat is about the payment it was saved with, whatever became of the attempt since.
+    const { paymentId } = attempt;
     let row = await operations.get(commandId);
     if (!row && (!allowed.includes(attempt.status) || !paymentId)) return refuse("NOT_PAID");
     requireInput(amountMinor <= attempt.amountMinor);
     if (row && (row.attemptId !== attemptId || !sameSettlement(row, { ...attempt, amountMinor }))) refuse("REQUEST_CHANGED");
     if (!row) {
       const saved = await createReversalOperation(operations, {
-        id: commandId, attemptId, provider, merchantAccountId, mode, storeId, orderId, lockVersion, amountMinor, currency,
+        ...settlementIdentity(attempt), id: commandId, attemptId, amountMinor,
         operationType: refundType(amountMinor, attempt.amountMinor), paymentId: paymentId!, refundRef: await newRef(attempt, commandId), dueAt: now(),
       }, now());
       if (!saved.created && saved.conflict) refuse("REQUEST_CHANGED");
       row = saved.created ? saved.record : saved.existing;
     }
-    if (row.status === "done") return recordReversal(row, attemptId);
-    if (row.status === "refused" || row.status === "review") return reversalResult(row, attemptId);
+    if (row.status === "done") return finalizeReversal(row, null, attemptId);
+    if (isTerm(row.status)) return reversalResult(row, attemptId);
     const held = await claim(operations, commandId);
-    if (!held) return reversalResult(row, attemptId, { reason: "busy" });
-    return advance(held, attempt, work);
-  }
-
-  /** Give the operation back with this progress, and say so. */
-  async function settleReversal(held: ReversalOperationRecord, attemptId: string, dueAt: number | null, progress: Progress<ReversalOperationRecord>) {
-    await rescheduleDue(operations, held, dueAt, now(), progress);
-    return reversalResult({ ...held, ...progress }, attemptId);
+    return held ? advance(held, attempt, work) : reversalResult(row, attemptId, { reason: "busy" });
   }
 
   async function completeReversal(held: ReversalOperationRecord, attemptId: string, providerOpId: string): Promise<ReversalResult> {
-    const done = { status: "done", providerOpId, reason: null } as const;
-    // The ledger row comes first: a crash in between only repeats it.
-    const recorded = await recordReversal({ ...held, ...done }, attemptId);
-    // This may have ended what the owner is told about a second payment, so the attempt is looked at again.
-    await attempts.updateIf(attemptId, { where: { reason: "paid_twice", leaseUntil: { lt: now() } }, set: { dueAt: iso(now()) } });
-    await rescheduleDue(operations, held, null, now(), done);
-    return recorded;
+    if (held.status === "review" || held.status === "refused") return reversalResult(held, attemptId);
+    const paidTwiceWake = held.paidTwiceWake ?? "pending", set = { providerOpId, externalSettled: true, paidTwiceWake, reason: null };
+    return (await operations.updateIf(held.id, { where: { leaseOwner: held.leaseOwner, attempts: held.attempts }, set: { ...set, leaseUntil: now() + LEASE_MS, updatedAt: iso(now()) } })).applied
+      ? finalizeReversal({ ...held, ...set }, held, attemptId) : busy(held, attemptId);
   }
 
   return {
-    attempts, operations, now, claim, holding, account, assertBinding, record, savedRows, ledgerId, captureOf, result, finish, readAttempt, reread, withoutProofs, readStart,
+    attempts, operations, ledger, cursors, budget, now, claim, holding, account, isOurs, assertBinding,
+    resolveKeys, record, ledgerId, captureOf, result, unk, finish, defer, scanCont, beginCancel, readAttempt, reread, withoutProofs, readStart,
     reverse, advance, reversalResult, settleReversal, completeReversal,
   };
 }
 
-/**
- * Mark events Commerce has saved. Needs no key and no provider: the rows may
- * belong to an account the store no longer uses.
- */
 export async function acknowledge(
   { ledger }: Pick<DirectStorage, "ledger">,
   input: unknown,

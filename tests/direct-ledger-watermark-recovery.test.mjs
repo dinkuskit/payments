@@ -1,0 +1,1048 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createAnetClient, createAnetService } from "../src/direct/anet.ts";
+import { BudgetError, CALL_LIMIT, createBudget } from "../src/direct/budget.ts";
+import { createDirectCore } from "../src/direct/core.ts";
+import { anetBinding, keyBinding, PROVIDER_KEYS_SETTING, serializeProviderKeys } from "../src/direct/keys.ts";
+import { buildLedgerRecord } from "../src/direct/ledger.ts";
+import { reconcile } from "../src/direct/reconcile.ts";
+import { settlementRoutes } from "../src/direct/routes.ts";
+import { acknowledge, createDirectService } from "../src/direct/service.ts";
+import { createStripeClient } from "../src/direct/stripe.ts";
+import { createBridgeMeter, meterService } from "./helpers/bridge-meter.mjs";
+import { anetInput, fakeAnet, LOGIN, MERCHANT, SIGNATURE_KEY, TRANSACTION_KEY } from "./helpers/fake-anet.ts";
+import { fakeCursors, fakeRows } from "./helpers/fake-rows.mjs";
+import { ACCOUNT, fakeStripe, PASTED_SECRET, startInput, TEST_KEY } from "./helpers/fake-stripe.ts";
+import { DAY, HOUR, MINUTE, reconcileStore, ring } from "./helpers/reconcile-store.mjs";
+
+const NOW = 1_800_000_000_000;
+
+function makeLedgerRow(overrides = {}) {
+  return buildLedgerRecord({
+    provider: "authorize_net",
+    merchantAccountId: MERCHANT,
+    mode: "test",
+    storeId: "store_demo_001",
+    orderId: "order:1001",
+    lockVersion: 1,
+    operationType: "capture",
+    providerOpId: "60000000001",
+    amountMinor: 2500,
+    currency: "USD",
+    observedAt: NOW,
+    ...overrides,
+  });
+}
+
+async function stripeDirect(overrides = {}) {
+  const at = { now: NOW };
+  const stripe = fakeStripe(() => at.now);
+  const rows = {
+    attempts: fakeRows(overrides.attempts),
+    ledger: fakeRows(overrides.ledger),
+    operations: fakeRows(overrides.operations),
+    cursors: fakeCursors(),
+  };
+  const storage = Object.fromEntries(Object.entries(rows).map(([k, v]) => [k, v.rows]));
+  let owners = 0;
+  const service = meterService(
+    ({ storage: ms, fetch: mf }) => createDirectService({
+      storage: ms,
+      ring,
+      now: () => at.now,
+      newId: () => `w-${++owners}`,
+      stripe: createStripeClient(mf, TEST_KEY),
+      keys: { provider: "stripe", key: TEST_KEY, mode: "test", accountId: ACCOUNT, ready: true, webhook: null, binding: "" },
+    }),
+    { storage, fetch: stripe.fetch },
+  );
+  return { at, stripe, rows, storage, service, saved: k => [...rows[k].saved.values()] };
+}
+
+async function anetDirect(overrides = {}) {
+  const at = { now: NOW };
+  const anet = fakeAnet(() => at.now);
+  const rows = {
+    attempts: fakeRows(overrides.attempts),
+    ledger: fakeRows(overrides.ledger),
+    operations: fakeRows(overrides.operations),
+    cursors: fakeCursors(),
+  };
+  const storage = Object.fromEntries(Object.entries(rows).map(([k, v]) => [k, v.rows]));
+  const keys = { provider: "authorize_net", mode: "test", merchantId: MERCHANT, apiLoginId: LOGIN, transactionKey: TRANSACTION_KEY, signatureKey: SIGNATURE_KEY, ready: true, webhook: null, binding: "" };
+  let owners = 0;
+  const make = () => meterService(
+    ({ storage: ms, fetch: mf }) => createAnetService({
+      storage: ms, ring, now: () => at.now, newId: () => `w-${++owners}`, anet: createAnetClient(mf, keys), keys,
+    }),
+    { storage, fetch: anet.fetch },
+  );
+  return { at, anet, rows, storage, service: make(), make, saved: k => [...rows[k].saved.values()] };
+}
+
+function meteredReconcile(f, { max = CALL_LIMIT, extraReads = 2 } = {}) {
+  let lastCalls = 0;
+  const meter = createBridgeMeter(max, extraReads);
+  return {
+    lastCalls: () => lastCalls,
+    async tick() {
+      const m = createBridgeMeter(max, extraReads);
+      const { createBudget } = await import("../src/direct/budget.ts");
+      const budget = createBudget(f.now);
+      for (let i = 0; i < extraReads; i += 1) await budget.counted(async () => {})();
+      try {
+        const res = await reconcile({
+          budget,
+          storage: budget.storage(m.wrapStorage(f.storage)),
+          fetch: budget.fetch(m.wrapFn(f.fake.fetch, "http.fetch")),
+          ring,
+          keys: f.settings.keys,
+          siteUrl: "https://shop.example",
+          now: f.now,
+          newId: () => "rec-worker",
+          saveWebhook: budget.counted(m.wrapFn(async webhook => { f.settings.keys = { ...f.settings.keys, webhook }; return true; }, "settings.compareAndSet")),
+        });
+        lastCalls = res.summary.calls;
+        assert.ok(lastCalls <= max, `calls=${lastCalls} exceeded ${max}`);
+        return res;
+      } finally {
+        m.assertWithinBudget();
+      }
+    },
+    meter,
+  };
+}
+
+// ===========================================================================
+// D20: Key-first ledger resolution, 50-key chunking, Stripe continuations & order isolation
+// ===========================================================================
+
+test("D20: resolves existing ledger facts past 400 Stripe / 200 Authorize.net rows and records new facts in <= 30 calls", async () => {
+  // Stripe: > 400 ledger rows already on order before verify sees existing + 1 new refund
+  const s = await stripeDirect();
+  await s.service.start(startInput());
+  const pi = s.stripe.pay();
+  for (let i = 0; i < 420; i += 1) {
+    const id = `re_old_${String(i).padStart(4, "0")}`;
+    const row = makeLedgerRow({
+      provider: "stripe",
+      merchantAccountId: ACCOUNT,
+      operationType: "partial_refund",
+      providerOpId: id,
+      amountMinor: 1,
+      observedAt: NOW - 100_000 + i,
+    });
+    await s.storage.ledger.compareAndSet(row.id, null, row);
+  }
+  s.stripe.refundInDashboard(pi, 500, "succeeded");
+  const newRefId = s.stripe.refunds[0].id;
+  let res = await s.service.verify("attempt-1001");
+  for (let step = 0; step < 12 && res.more; step += 1) {
+    s.at.now += MINUTE;
+    res = await s.service.verify("attempt-1001");
+  }
+  assert.equal(res.outcome, "paid");
+  assert.equal(res.more, false);
+  assert.ok(res.events.some(e => e.evidence.providerOpId === newRefId));
+
+  // Authorize.net: > 200 ledger rows already on order before a new refund settles
+  const a = await anetDirect();
+  await a.service.start(anetInput());
+  const cap = a.anet.pay();
+  await a.service.verify("attempt-1001");
+  for (let i = 0; i < 220; i += 1) {
+    const r = makeLedgerRow({
+      operationType: "partial_refund",
+      providerOpId: `6000009${String(i).padStart(4, "0")}`,
+      amountMinor: 1,
+      observedAt: NOW - 50_000 + i,
+    });
+    await a.storage.ledger.compareAndSet(r.id, null, r);
+  }
+  a.anet.settle();
+  const ref = a.anet.add({
+    type: "refundTransaction",
+    status: "refundSettledSuccessfully",
+    refTransId: cap.transId,
+    amount: 500,
+    invoice: cap.invoice,
+  });
+  a.anet.settle();
+  let ar = await a.service.verify("attempt-1001");
+  for (let step = 0; step < 10 && ar.more; step += 1) {
+    a.at.now += MINUTE;
+    ar = await a.service.verify("attempt-1001");
+  }
+  assert.equal(ar.outcome, "paid");
+  assert.equal(ar.more, false);
+  assert.ok(ar.events.some(e => e.evidence.providerOpId === ref.transId));
+});
+
+test("D20: chunks candidate ledger keys at boundary counts 49, 50, 51, 100, 101 via <= 50-ID getMany", async () => {
+  for (const count of [49, 50, 51, 100, 101]) {
+    const sizes = [];
+    const baseLedger = fakeRows();
+    const origGetMany = baseLedger.rows.getMany;
+    const ledger = {
+      ...baseLedger.rows,
+      async getMany(ids) {
+        sizes.push(ids.length);
+        assert.ok(ids.length >= 1 && ids.length <= 50, `count=${count}: getMany batch ${ids.length} outside [1, 50]`);
+        return origGetMany(ids);
+      },
+    };
+    const core = createDirectCore(
+      {
+        storage: {
+          attempts: fakeRows().rows,
+          ledger,
+          operations: fakeRows().rows,
+          cursors: fakeCursors().rows,
+        },
+        ring,
+        now: () => NOW,
+      },
+      { provider: "authorize_net", mode: "test", accountId: MERCHANT },
+      () => null,
+    );
+    const specs = Array.from({ length: count }, (_, i) => ({ operationType: "capture", providerOpId: `tx-${i}` }));
+    const res = await core.resolveKeys(
+      { provider: "authorize_net", merchantAccountId: MERCHANT, mode: "test", storeId: "store-1", orderId: "order:1", lockVersion: 1, amountMinor: 2500, currency: "USD" },
+      specs,
+    );
+    assert.equal(res.size, count);
+    const expectedBatches = Math.ceil(count / 50);
+    assert.equal(sizes.length, expectedBatches);
+    assert.equal(sizes.reduce((a, b) => a + b, 0), count);
+  }
+});
+
+test("D20: concurrent insert winner consumes 0 insert slots when matching and triggers ledger_conflict when mismatched", async () => {
+  const f1 = await stripeDirect();
+  await f1.service.start(startInput());
+  const pi = f1.stripe.pay();
+  // Two partial refunds + capture = 3 facts. Race capture insert so concurrent worker already committed identical capture.
+  f1.stripe.refundInDashboard(pi, 500, "succeeded");
+  f1.stripe.refundInDashboard(pi, 500, "succeeded");
+  const realCas = f1.storage.ledger.compareAndSet;
+  let injectedMatch = false;
+  f1.rows.ledger.rows.compareAndSet = async (id, rev, data) => {
+    if (!injectedMatch && id.includes(":capture:")) {
+      injectedMatch = true;
+      await realCas(id, null, data);
+      return { applied: false };
+    }
+    return realCas(id, rev, data);
+  };
+  const r1 = await f1.service.verify("attempt-1001");
+  assert.equal(r1.outcome, "paid");
+  // Capture used 0 slots, so both new refunds (MAX_INSERTS = 2) inserted in the same pass!
+  assert.equal(r1.events.length, 3);
+  assert.equal(r1.more, false);
+
+  // Conflicting concurrent winner -> ledger_conflict review
+  const f2 = await stripeDirect();
+  await f2.service.start(startInput());
+  f2.stripe.pay();
+  const realCas2 = f2.storage.ledger.compareAndSet;
+  let injectedConflict = false;
+  f2.rows.ledger.rows.compareAndSet = async (id, rev, data) => {
+    if (!injectedConflict && id.includes(":capture:")) {
+      injectedConflict = true;
+      await realCas2(id, null, { ...data, orderId: "order:OTHER" });
+      return { applied: false };
+    }
+    return realCas2(id, rev, data);
+  };
+  const r2 = await f2.service.verify("attempt-1001");
+  assert.deepEqual([r2.outcome, r2.reason, r2.events.length], ["review", "ledger_conflict", 0]);
+});
+
+test("D20: Stripe resolves failed refunds even when amount_refunded === 0 across multi-page refunds, persists resume state, and escalates stalled continuations", async () => {
+  const f = await stripeDirect();
+  await f.service.start(startInput());
+  const pi = f.stripe.pay();
+  assert.equal((await f.service.verify("attempt-1001")).outcome, "paid");
+  const recordedRefund = makeLedgerRow({
+    provider: "stripe",
+    merchantAccountId: ACCOUNT,
+    operationType: "partial_refund",
+    providerOpId: "re_fail_01",
+    amountMinor: 500,
+  });
+  await f.storage.ledger.compareAndSet(recordedRefund.id, null, recordedRefund);
+  // Multi-page refunds with 101 succeeded + 1 failed at end while charge.amount_refunded === 0
+  for (let i = 0; i < 101; i += 1) {
+    f.stripe.refunds.push({
+      object: "refund", id: `re_ok_${i}`, payment_intent: pi, amount: 10, currency: "usd", status: "succeeded",
+    });
+  }
+  f.stripe.refunds.push({
+    object: "refund", id: "re_fail_01", payment_intent: pi, amount: 500, currency: "usd", status: "failed",
+  });
+  // Force charge.amount_refunded = 0 on session read
+  const origFetch = f.stripe.fetch;
+  let sessionReads = 0;
+  f.stripe.fetch = async (url, init) => {
+    const resp = await origFetch(url, init);
+    if (url.includes("/v1/checkout/sessions/cs_")) {
+      sessionReads += 1;
+      const body = await resp.json();
+      if (body.payment_intent?.latest_charge) body.payment_intent.latest_charge.amount_refunded = 0;
+      return Response.json(body);
+    }
+    return resp;
+  };
+  let r = await f.service.verify("attempt-1001");
+  assert.equal(r.more, true);
+  const cont = f.saved("attempts")[0].continuation;
+  assert.ok(cont?.stripe?.pi === pi && typeof cont.stripe.amt === "number" && cont.stripe.cur === "USD");
+  const readsAfterFirst = sessionReads;
+  for (let i = 0; i < 15 && r.more; i += 1) {
+    f.at.now += MINUTE;
+    r = await f.service.verify("attempt-1001");
+  }
+  assert.equal(sessionReads, readsAfterFirst, "persisted Stripe continuation must not repeat session fetch");
+  assert.deepEqual([r.outcome, r.reason], ["review", "refund_failed"]);
+
+  // Also verify true multi-page Stripe refunds (> 1 page) + stall escalation when disputes list fails repeatedly
+  const s = await stripeDirect();
+  await s.service.start(startInput());
+  const pi2 = s.stripe.pay();
+  s.stripe.dispute(pi2, "needs_response");
+  s.stripe.before = req => req.path === "/v1/disputes" ? s.stripe.fail(500, { code: "api_error" }) : undefined;
+  let sr = await s.service.verify("attempt-1001");
+  for (let i = 0; i < 12 && sr.more; i += 1) {
+    s.at.now += MINUTE;
+    sr = await s.service.verify("attempt-1001");
+  }
+  assert.deepEqual([sr.outcome, sr.reason, sr.more], ["review", "lookup_incomplete", false]);
+
+  // Multi-page Stripe refunds (> 1 page) resumes ra cursor without re-reading page 1
+  const mp = await stripeDirect();
+  await mp.service.start(startInput());
+  const mpi = mp.stripe.pay();
+  assert.equal((await mp.service.verify("attempt-1001")).outcome, "paid");
+  const pagesSeen = [];
+  mp.stripe.refundInDashboard(mpi, 300, "succeeded");
+  mp.stripe.before = req => {
+    if (req.path === "/v1/refunds") {
+      const after = req.query.get("starting_after") ?? "page0";
+      pagesSeen.push(after);
+      if (after === "page0") {
+        return Response.json({ object: "list", has_more: true, data: [{ object: "refund", id: "re_pg1", payment_intent: mpi, amount: 200, currency: "usd", status: "succeeded" }] });
+      }
+      return Response.json({ object: "list", has_more: false, data: [{ object: "refund", id: "re_pg2", payment_intent: mpi, amount: 300, currency: "usd", status: "succeeded" }] });
+    }
+    return undefined;
+  };
+  let mpr = await mp.service.verify("attempt-1001");
+  for (let i = 0; i < 8 && mpr.more; i += 1) {
+    mp.at.now += MINUTE;
+    mpr = await mp.service.verify("attempt-1001");
+  }
+  assert.equal(mpr.outcome, "paid");
+  assert.deepEqual(pagesSeen, ["page0", "re_pg1"]);
+  assert.ok(mpr.events.some(e => e.evidence.providerOpId === "re_pg2"));
+});
+
+test("D20: isolates orderId during order-wide accounting and restarts scan cleanly when concurrent append bumps order epoch", async () => {
+  const f = await anetDirect();
+  await f.service.start(anetInput({ orderId: "order:A" }, { attemptId: "attempt-A" }));
+  await f.service.start(anetInput({ orderId: "order:B" }, { attemptId: "attempt-B" }));
+  // Seed 120 ledger captures on order:B (same store/merchant) + 1 capture on order:A
+  for (let i = 0; i < 120; i += 1) {
+    const row = makeLedgerRow({ orderId: "order:B", providerOpId: `6000010${String(i).padStart(4, "0")}`, amountMinor: 2500 });
+    await f.storage.ledger.compareAndSet(row.id, null, row);
+  }
+  // Also seed > 100 rows on order:A so scanOrder uses cursor + epoch, and verify order:B never leaks into order:A!
+  for (let i = 0; i < 105; i += 1) {
+    const row = makeLedgerRow({
+      orderId: "order:A",
+      operationType: "partial_refund",
+      providerOpId: `6000020${String(i).padStart(4, "0")}`,
+      amountMinor: 1,
+      observedAt: NOW - 20_000 + i,
+    });
+    await f.storage.ledger.compareAndSet(row.id, null, row);
+  }
+  // Pay attempt-A once (kept = 2500 - 105 = 2395 <= 2500, 1 capture -> NOT paid_twice, zero leakage from order:B)
+  const capA = f.anet.pay();
+  let rA = await f.service.verify("attempt-A");
+  // Inject a second capture on order:A via ledger before scanOrder finishes multi-page pause to force epoch invalidation + restart!
+  if (rA.more) {
+    const core = createDirectCore(
+      { storage: f.storage, ring, now: () => f.at.now },
+      { provider: "authorize_net", mode: "test", accountId: MERCHANT },
+      () => null,
+    );
+    const secondCap = makeLedgerRow({ orderId: "order:A", operationType: "capture", providerOpId: "60000999999", amountMinor: 2500 });
+    await f.storage.ledger.compareAndSet(secondCap.id, null, secondCap);
+    // Bump epoch via cursors just like core.record() does on insert
+    const ek = `ord:authorize_net:${MERCHANT}:test:order:A`;
+    const cur = await f.storage.cursors.getVersioned(ek);
+    await f.storage.cursors.compareAndSet(ek, cur?.revision ?? null, { value: String((Number(cur?.value.value) || 0) + 1), updatedAt: new Date(f.at.now).toISOString() });
+    for (let step = 0; step < 8 && rA.more; step += 1) {
+      f.at.now += MINUTE;
+      rA = await f.service.verify("attempt-A");
+    }
+    assert.deepEqual([rA.outcome, rA.reason, rA.more], ["paid", "paid_twice", false]);
+  }
+  assert.ok(capA.transId);
+  // order:A events never include order:B rows
+  assert.ok(rA.events.every(e => e.evidence.orderId === "order:A"));
+});
+
+// ===========================================================================
+// D21: Validated exact void lookup, fenced reversals & paid_twice_wake
+// ===========================================================================
+
+test("D21: void capture identity mismatch across any of the 10 D11 fields fails closed to ledger_conflict review without writing a void row", async () => {
+  const mismatchCases = [
+    ["operationType", { operationType: "full_refund" }],
+    ["providerOpId", { providerOpId: "60000999998" }],
+    ["provider", { provider: "stripe" }],
+    ["merchantAccountId", { merchantAccountId: "999999" }],
+    ["mode", { mode: "live" }],
+    ["storeId", { storeId: "other-store" }],
+    ["orderId", { orderId: "order:OTHER" }],
+    ["lockVersion", { lockVersion: 9 }],
+    ["currency", { currency: "EUR" }],
+    ["amountMinor", { amountMinor: 2499 }],
+  ];
+  for (const [label, patch] of mismatchCases) {
+    const f = await anetDirect();
+    await f.service.start(anetInput());
+    const tx = f.anet.pay();
+    await f.service.verify("attempt-1001");
+    // Replace stored capture row under exact capture key with 1 mismatched identity field
+    const capId = `authorize_net:${MERCHANT}:test:capture:${tx.transId}`;
+    const validCap = await f.storage.ledger.get(capId);
+    assert.ok(validCap, label);
+    // Recreate rows with mutated field under identical ledger capture ID
+    const clean = await anetDirect();
+    await clean.storage.attempts.compareAndSet("attempt-1001", null, f.saved("attempts")[0]);
+    await clean.storage.ledger.compareAndSet(capId, null, { ...validCap, ...patch });
+    clean.anet.transactions.push({ ...tx });
+    const rev = await clean.service.reverse({ commandId: `cmd-${label}`, attemptId: "attempt-1001", amountMinor: 2500 });
+    assert.deepEqual([rev.outcome, rev.reason, rev.events.length], ["review", "ledger_conflict", 0], `field=${label}`);
+    assert.equal(clean.saved("ledger").some(r => r.operationType === "void"), false, `void row must not exist on ${label}`);
+  }
+});
+
+test("D21: absent void capture backs off to capture_missing review at 5 attempts, recovers if capture arrives, and skips check on uncapturedHold", async () => {
+  const f = await anetDirect();
+  await f.service.start(anetInput());
+  const tx = f.anet.pay();
+  // Seed attempt as already paid with paymentId WITHOUT inserting capture ledger row while tx is already voided (D11 absent capture)
+  const capRes = await f.service.verify("attempt-1001");
+  assert.equal(capRes.outcome, "paid");
+  const f2 = await anetDirect();
+  await f2.storage.attempts.compareAndSet("attempt-1001", null, f.saved("attempts")[0]);
+  f2.anet.transactions.push({ ...tx, status: "voided" });
+  let rev = await f2.service.reverse({ commandId: "void-absent", attemptId: "attempt-1001", amountMinor: 2500 });
+  assert.deepEqual([rev.outcome, rev.reason], ["pending", "capture_pending"]);
+  // Across attempts 2..5 -> stays pending until attempt >= 5, then hits capture_missing review
+  for (let i = 0; i < 4; i += 1) {
+    f2.at.now += HOUR;
+    rev = await f2.service.reverse({ commandId: "void-absent", attemptId: "attempt-1001", amountMinor: 2500 });
+  }
+  assert.deepEqual([rev.outcome, rev.reason], ["review", "capture_missing"]);
+
+  // Recovery when capture arrives before attempt 5
+  const f3 = await anetDirect();
+  await f3.storage.attempts.compareAndSet("attempt-1001", null, f.saved("attempts")[0]);
+  f3.anet.transactions.push({ ...tx, status: "voided" });
+  const pending = await f3.service.reverse({ commandId: "void-recover", attemptId: "attempt-1001", amountMinor: 2500 });
+  assert.equal(pending.outcome, "pending");
+  const capRow = await f.storage.ledger.get(`authorize_net:${MERCHANT}:test:capture:${tx.transId}`);
+  await f3.storage.ledger.compareAndSet(capRow.id, null, capRow);
+  f3.at.now += HOUR;
+  const done = await f3.service.reverse({ commandId: "void-recover", attemptId: "attempt-1001", amountMinor: 2500 });
+  assert.deepEqual([done.outcome, done.events[0]?.evidence.operationType], ["done", "void"]);
+
+  // Uncaptured FDS hold void succeeds cleanly with zero capture row
+  const f4 = await anetDirect();
+  await f4.service.start(anetInput());
+  f4.anet.add({ invoice: f4.saved("attempts")[0].invoiceRef, status: "FDSPendingReview", code: 4 });
+  await f4.service.verify("attempt-1001");
+  const holdVoid = await f4.service.reverse({ commandId: "void-hold", attemptId: "attempt-1001", amountMinor: 2500 });
+  assert.deepEqual([holdVoid.outcome, holdVoid.events.length], ["done", 0]);
+});
+
+test("D21: fences completeReversal on operation lease and persists paid_twice_wake durably across attempt contention and crashes", async () => {
+  // Lease contention on completeReversal: operations.updateIf returns applied:false -> busy without writing void/refund ledger event
+  const f = await stripeDirect();
+  await f.service.start(startInput());
+  f.stripe.pay();
+  await f.service.verify("attempt-1001");
+  const origUpdateIf = f.rows.operations.rows.updateIf;
+  let blockComplete = true;
+  f.rows.operations.rows.updateIf = async (id, args) => {
+    if (blockComplete && args.set?.externalSettled === true) return { applied: false };
+    return origUpdateIf(id, args);
+  };
+  const rBusy = await f.service.reverse({ commandId: "ref-lease", attemptId: "attempt-1001", amountMinor: 2500 });
+  assert.deepEqual([rBusy.outcome, rBusy.reason], ["pending", "busy"]);
+  assert.equal(f.saved("ledger").some(r => r.operationType === "full_refund"), false);
+  blockComplete = false;
+
+  // paid_twice_wake race: attempt is held/leased during wake delivery regardless of reason ("declined" here),
+  // operation STILL finishes externalSettled + status=done + paidTwiceWake="pending", then clears to "done" on resumeReversal!
+  const f2 = await stripeDirect();
+  await f2.service.start(startInput());
+  f2.stripe.pay();
+  await f2.service.verify("attempt-1001");
+  const att = f2.saved("attempts")[0];
+  await f2.rows.attempts.rows.updateIf(att.id, { where: { id: att.id }, set: { reason: "declined", leaseUntil: f2.at.now + 30_000, leaseOwner: "other-worker" } });
+  const rev1 = await f2.service.reverse({ commandId: "ref-wake", attemptId: "attempt-1001", amountMinor: 2500 });
+  assert.equal(rev1.outcome, "done");
+  assert.equal(f2.saved("operations")[0].paidTwiceWake, "pending");
+  assert.equal(f2.saved("operations")[0].externalSettled, true);
+  assert.ok(f2.saved("operations")[0].dueAt !== null, "operation must stay due while paidTwiceWake is pending");
+
+  // Once attempt lease clears, reconcile / resumeReversal delivers wake without touching external refund again
+  f2.at.now += 40_000;
+  const op = f2.saved("operations")[0];
+  const core = createDirectCore(
+    { storage: f2.storage, ring, now: () => f2.at.now },
+    { provider: "stripe", mode: "test", accountId: ACCOUNT },
+    () => null,
+  );
+  const claimedOp = await core.claim(f2.storage.operations, op.id);
+  const rev2 = await core.advance(claimedOp, f2.saved("attempts")[0], async () => assert.fail("must not re-execute external reversal"));
+  assert.equal(rev2.outcome, "done");
+  assert.equal(f2.saved("operations")[0].paidTwiceWake, "done");
+  assert.equal(f2.saved("operations")[0].dueAt, null);
+
+  // Crash between external reversal settlement and ledger insertion converges cleanly to 1 refund + done wake
+  const f3 = await stripeDirect();
+  await f3.service.start(startInput());
+  f3.stripe.pay();
+  await f3.service.verify("attempt-1001");
+  const realLedgerCas = f3.rows.ledger.rows.compareAndSet;
+  let crashLedger = true;
+  f3.rows.ledger.rows.compareAndSet = async (id, rev, data) => {
+    if (crashLedger && id.includes("refund")) { crashLedger = false; throw new Error("crash_before_ledger"); }
+    return realLedgerCas(id, rev, data);
+  };
+  await assert.rejects(() => f3.service.reverse({ commandId: "ref-crash", attemptId: "attempt-1001", amountMinor: 2500 }), /crash_before_ledger/);
+  assert.equal(f3.saved("operations")[0].externalSettled, true);
+  assert.equal(f3.saved("operations")[0].paidTwiceWake, "pending");
+  f3.at.now += 40_000;
+  const rAfterCrash = await f3.service.reverse({ commandId: "ref-crash", attemptId: "attempt-1001", amountMinor: 2500 });
+  assert.equal(rAfterCrash.outcome, "done");
+  assert.equal(f3.saved("operations")[0].paidTwiceWake, "done");
+  assert.equal(f3.stripe.refunds.length, 1, "external refund must never be called twice after crash");
+});
+
+// ===========================================================================
+// D22 & D23: Authorize.net sweep quarantine, separate watermarks, spill, pagination & version fence
+// ===========================================================================
+
+test("D22: quarantines > 200 missing items (with & without ref) into cursors spill, protects open carts, escalates unref after 24h, and stays <= 30 calls", async () => {
+  const f = await reconcileStore("authorize_net");
+  const meter = meteredReconcile(f);
+
+  // 210 missing referenced carts + 10 unreferenced missing items in same batch window
+  for (let i = 1; i <= 210; i += 1) {
+    await f.service().start(anetInput({ orderId: `order:${i}` }, { attemptId: `attempt-${i}` }));
+    f.fake.pay();
+  }
+  for (let i = 1; i <= 10; i += 1) {
+    f.fake.add({ invoice: "", transId: `600999000${String(i).padStart(2, "0")}`, status: "settledSuccessfully", code: 1 });
+  }
+  f.at.now += 31 * MINUTE;
+  f.fake.settle();
+  // Remove ALL detail lookups (E00040) so every tx turns missing!
+  const hidden = new Set(f.fake.transactions.map(t => t.transId));
+  const origTx = f.fake.transactions;
+  f.fake.before = req => {
+    if (req.name === "getTransactionDetailsRequest" && hidden.has(String(req.body.transId))) return f.fake.error("E00040");
+    return undefined;
+  };
+
+  // Run enough ticks to trigger spill overflow & MAX_MISSING quarantines without exceeding 30 calls/tick
+  for (let tick = 0; tick < 120; tick += 1) {
+    f.at.now += 2 * MINUTE;
+    await meter.tick();
+  }
+  const cursorRow = [...f.rows.cursors.saved.values()][0];
+  const sweep = JSON.parse(cursorRow.value.value).sweep;
+  assert.ok(sweep.waiting.length <= 200, `waiting queue must stay bounded (${sweep.waiting.length})`);
+  assert.ok(sweep.spill.m[4] > 0 || sweep.spill.u.length > 0, "spill ring or unref windows populated");
+  // None of the missing txns may be marked seen!
+  assert.equal(sweep.seen.some(s => hidden.has(s.split(":")[0])), false);
+  // None of the 210 protected open carts should be expired while protected by waiting or spill buckets
+  assert.equal(f.saved("attempts").some(a => a.status === "expired"), false);
+
+  // Restore details after > 24h for unref window test + verify referenced spill drains cleanly
+  hidden.clear();
+  for (let tick = 0; tick < 350; tick += 1) {
+    f.at.now += 15 * MINUTE;
+    const res = await meter.tick();
+    if (res.proofs.length) await acknowledge(f.storage, { ledgerIds: res.proofs.map(p => p.ledgerId) }, f.at.now);
+    const cur = JSON.parse([...f.rows.cursors.saved.values()][0].value.value).sweep;
+    if (!res.more && cur.waiting.length === 0 && cur.spill.m[4] === 0 && f.saved("attempts").filter(a => a.status === "paid").length === 210) break;
+  }
+  const paidCount = f.saved("attempts").filter(a => a.status === "paid").length;
+  assert.equal(paidCount, 210);
+  assert.ok(origTx.length > 0);
+});
+
+test("D22: > 50 concurrent batch gaps and cuts > 5 passes pin settledTo until gaps repair (including out-of-order repair)", async () => {
+  const f = await reconcileStore("authorize_net");
+  const meter = meteredReconcile(f);
+
+  // Create 55 settled batches inside the 7-day sweep window so discovery advances across batches while gaps persist
+  const t0 = f.at.now - 6 * DAY;
+  for (let b = 1; b <= 55; b += 1) {
+    f.fake.add({
+      invoice: `other.${b}`,
+      status: "settledSuccessfully",
+      submittedAt: t0 + b * 2 * HOUR,
+      settledAt: t0 + b * 2 * HOUR,
+      batchId: `batch-${String(b).padStart(3, "0")}`,
+    });
+  }
+  // Cut batch-001 and batches 002..055 on first visit so > 50 gaps accumulate across > 5 passes!
+  const cutBatches = new Set(Array.from({ length: 55 }, (_, i) => `batch-${String(i + 1).padStart(3, "0")}`));
+  f.fake.before = req => {
+    if (req.name === "getTransactionListRequest" && cutBatches.has(String(req.body.batchId))) {
+      return Response.json({ messages: { resultCode: "Ok", message: [] }, transactions: [], totalNumInResultSet: 5 });
+    }
+    return undefined;
+  };
+
+  let initialSettledTo = null;
+  for (let i = 0; i < 120; i += 1) {
+    f.at.now += 5 * MINUTE;
+    await meter.tick();
+    const sweep = JSON.parse([...f.rows.cursors.saved.values()][0].value.value).sweep;
+    if (initialSettledTo === null) initialSettledTo = sweep.settledTo;
+    if (sweep.spill.g[4] > 50 && sweep.discoverTo > sweep.settledTo) break;
+  }
+  const midSweep = JSON.parse([...f.rows.cursors.saved.values()][0].value.value).sweep;
+  assert.ok(midSweep.spill.g[4] > 50, `expected > 50 gaps, got ${midSweep.spill.g[4]}`);
+  assert.ok(midSweep.discoverTo > midSweep.settledTo, "discoverTo advanced past cut batches while settledTo remained pinned");
+  assert.ok(midSweep.settledTo <= t0 + 2 * HOUR, "settledTo must NOT advance past earliest unresolved gap");
+
+  // Out-of-order repair: repair batch-002..055 FIRST while keeping batch-001 cut -> settledTo must STAY pinned to batch-001!
+  for (const id of [...cutBatches]) if (id !== "batch-001") cutBatches.delete(id);
+  for (let i = 0; i < 40; i += 1) {
+    f.at.now += HOUR;
+    await meter.tick();
+  }
+  const pinnedSweep = JSON.parse([...f.rows.cursors.saved.values()][0].value.value).sweep;
+  assert.equal(pinnedSweep.settledTo <= t0 + 2 * HOUR, true, "settledTo must remain pinned behind earliest gap batch-001");
+
+  // Now repair batch-001 -> settledTo advances contiguously to discoverTo!
+  cutBatches.clear();
+  for (let i = 0; i < 40; i += 1) {
+    f.at.now += HOUR;
+    await meter.tick();
+    const sw = JSON.parse([...f.rows.cursors.saved.values()][0].value.value).sweep;
+    if (sw.spill.g[4] === 0 && sw.settledTo === sw.discoverTo) break;
+  }
+  const finalSweep = JSON.parse([...f.rows.cursors.saved.values()][0].value.value).sweep;
+  assert.deepEqual([finalSweep.spill.g[4], finalSweep.settledTo >= finalSweep.discoverTo], [0, true]);
+});
+
+test("D22 & D23: paginates multi-page held & unsettled lists, defers close on unreadable bucket, escalates 24h unref open cart, and fails closed on cursor v > 2", async () => {
+  // Multi-page pendingApproval (held > 1000 items) & unsettled finds attempt on page 2
+  const f = await reconcileStore("authorize_net");
+  const meter = meteredReconcile(f);
+  await f.service().start(anetInput({ orderId: "order:page2" }, { attemptId: "attempt-page2" }));
+  const row = f.saved("attempts")[0];
+  f.fake.add({ invoice: row.invoiceRef, status: "FDSPendingReview", code: 4, submittedAt: f.at.now + 100 });
+  for (let i = 0; i < 1005; i += 1) {
+    f.fake.add({ invoice: `heldother.${i}`, status: "FDSPendingReview", code: 4, submittedAt: f.at.now + 200 + i });
+  }
+  for (let i = 0; i < 15; i += 1) {
+    f.at.now += MINUTE;
+    await meter.tick();
+    if (f.saved("attempts")[0].status === "held") break;
+  }
+  assert.equal(f.saved("attempts")[0].status, "held");
+  // Settle and verify payment from page 2 of unsettled list
+  const heldTx = f.fake.transactions.find(t => t.invoice === row.invoiceRef);
+  heldTx.status = "capturedPendingSettlement";
+  heldTx.code = 1;
+  for (let i = 0; i < 15; i += 1) {
+    f.at.now += MINUTE;
+    const res = await meter.tick();
+    if (res.proofs.length) await acknowledge(f.storage, { ledgerIds: res.proofs.map(p => p.ledgerId) }, f.at.now);
+    if (f.saved("attempts")[0].status === "paid") break;
+  }
+  assert.equal(f.saved("attempts")[0].status, "paid");
+
+  // Unreadable r: bucket in close() defers instead of expiring protected open cart; retired unref escalates open cart after 24h
+  const fClose = await reconcileStore("authorize_net");
+  await fClose.service().start(anetInput({ orderId: "order:close-protect" }, { attemptId: "attempt-close" }));
+  const closeAtt = fClose.saved("attempts")[0];
+  const cursorIdClose = `authorize_net:${MERCHANT}:test`;
+  // Seed sweep cursor in stage="close" with retired unref window matching closeAtt + 24h elapsed
+  const refTime = Date.parse(closeAtt.createdAt);
+  await fClose.storage.cursors.compareAndSet(cursorIdClose, null, {
+    value: JSON.stringify({
+      v: 2, turn: 0, events: null,
+      sweep: {
+        v: 2, since: refTime - DAY, settledTo: refTime, discoverTo: refTime, cuts: 0, seen: [], returnedRescanned: true, waiting: [],
+        spill: { m: [0, 0, 0, 0, 0, 0], g: [0, 0, 0, 0, 0, 0], gs: [0, 0, 0], bm: 0, u: [[refTime - 600_000, refTime + 600_000, 2500, refTime, 1]] },
+        pass: { at: fClose.at.now + 40 * MINUTE, stage: "close", page: 1, whole: true, queue: [], until: fClose.at.now, last: true, cut: false },
+        scan: { at: fClose.at.now + 35 * MINUTE, from: null, queue: [], page: 1 }, health: { status: "active", at: fClose.at.now, next: fClose.at.now + DAY },
+      },
+    }),
+    updatedAt: new Date(fClose.at.now).toISOString(),
+  });
+  fClose.at.now += 2 * DAY;
+  await meteredReconcile(fClose).tick();
+  assert.deepEqual([fClose.saved("attempts")[0].status, fClose.saved("attempts")[0].reason], ["review", "lookup_incomplete"]);
+
+  // D23 version fence: cursor state.v > 2 OR state.sweep.v > 2 fails closed with cursor_version_unsupported
+  const fFence = await reconcileStore("authorize_net");
+  await fFence.service().start(anetInput({ orderId: "order:fence" }, { attemptId: "attempt-fence" }));
+  const cursorId = `authorize_net:${MERCHANT}:test`;
+  await fFence.storage.cursors.compareAndSet(cursorId, null, {
+    value: JSON.stringify({ v: 99, turn: 0, events: null, sweep: { v: 99, since: 0, settledTo: 0, cuts: 0, seen: [], waiting: [], pass: null, scan: { at: fFence.at.now, from: null, queue: [], page: 1 }, health: null } }),
+    updatedAt: new Date(fFence.at.now).toISOString(),
+  });
+  fFence.at.now += 40 * MINUTE;
+  const fencedRes = await meteredReconcile(fFence).tick();
+  assert.deepEqual([fencedRes.status, fencedRes.summary.problem], ["degraded", "cursor_version_unsupported"]);
+  assert.equal(fFence.saved("attempts")[0].status, "open", "fenced tick must not expire or close attempts");
+});
+
+// ===========================================================================
+// Verifier regression tests (Findings 1–6)
+// ===========================================================================
+
+test("regression: Stripe multi-page continuation preserves pendingFacts across phase=lookup without losing page-1 refunds", async () => {
+  const f = await stripeDirect();
+  await f.service.start(startInput());
+  const pi = f.stripe.pay();
+  assert.equal((await f.service.verify("attempt-1001")).outcome, "paid");
+  f.stripe.refundInDashboard(pi, 600, "succeeded");
+  let page2FailsOnce = true;
+  f.stripe.before = req => {
+    if (req.path !== "/v1/refunds") return undefined;
+    const after = req.query.get("starting_after");
+    if (!after) {
+      return Response.json({
+        object: "list",
+        has_more: true,
+        data: [
+          { object: "refund", id: "re_p1_a", payment_intent: pi, amount: 100, currency: "usd", status: "succeeded" },
+          { object: "refund", id: "re_p1_b", payment_intent: pi, amount: 100, currency: "usd", status: "succeeded" },
+          { object: "refund", id: "re_p1_c", payment_intent: pi, amount: 100, currency: "usd", status: "succeeded" },
+        ],
+      });
+    }
+    if (page2FailsOnce) {
+      page2FailsOnce = false;
+      return f.stripe.fail(500, { code: "api_error" });
+    }
+    return Response.json({
+      object: "list",
+      has_more: false,
+      data: [{ object: "refund", id: "re_p2_a", payment_intent: pi, amount: 100, currency: "usd", status: "succeeded" }],
+    });
+  };
+  const r1 = await f.service.verify("attempt-1001");
+  assert.equal(r1.more, true);
+  const cont1 = f.saved("attempts")[0].continuation;
+  assert.equal(cont1?.phase, "lookup");
+  assert.equal(cont1?.stripe?.ra, "re_p1_c");
+  assert.deepEqual(cont1?.pendingFacts?.map(x => x.providerOpId), ["re_p1_c"]);
+
+  let r = r1;
+  for (let i = 0; i < 8 && r.more; i += 1) {
+    f.at.now += MINUTE;
+    r = await f.service.verify("attempt-1001");
+  }
+  assert.deepEqual([r.outcome, r.more], ["paid", false]);
+  const savedOps = new Set(f.saved("ledger").map(x => x.providerOpId));
+  for (const opId of ["re_p1_a", "re_p1_b", "re_p1_c", "re_p2_a"]) {
+    assert.ok(savedOps.has(opId), `expected ${opId} in ledger`);
+  }
+});
+
+test("regression: multi-shard sp.gs preserves earliest settledTo, latest close() bound, and ring[5] wrap across shards", async () => {
+  const f = await reconcileStore("authorize_net");
+  const t1 = f.at.now - 5 * DAY;
+  const t55 = f.at.now - HOUR;
+  const cursorId = `authorize_net:${MERCHANT}:test`;
+  await f.storage.cursors.compareAndSet(cursorId, null, {
+    value: JSON.stringify({
+      v: 2, turn: 0, events: null,
+      sweep: {
+        v: 2, since: t1 - DAY, settledTo: t1, discoverTo: t55, cuts: 0, seen: [], returnedRescanned: true, waiting: [],
+        spill: { m: [0, 0, 0, 0, 0, 0], g: [0, 1, 1, 1, 2, f.at.now], gs: [t1, t55, 0], bm: 0, u: [] },
+        pass: null,
+        scan: { at: f.at.now, from: null, queue: [], page: 1 },
+        health: { status: "active", at: f.at.now, next: f.at.now + DAY },
+      },
+    }),
+    updatedAt: new Date(f.at.now).toISOString(),
+  });
+  await f.storage.cursors.compareAndSet(`${cursorId}:gs:0`, null, {
+    value: JSON.stringify({ i: [{ id: "batch-001", sa: t1, wf: t1, p: 1, tr: 1, at: f.at.now + MINUTE }] }),
+    updatedAt: new Date(f.at.now).toISOString(),
+  });
+  await f.storage.cursors.compareAndSet(`${cursorId}:gs:1`, null, {
+    value: JSON.stringify({ i: [{ id: "batch-055", sa: t55, wf: t55, p: 1, tr: 10, at: f.at.now }] }),
+    updatedAt: new Date(f.at.now).toISOString(),
+  });
+  f.fake.before = req => req.name === "getTransactionListRequest"
+    ? Response.json({ messages: { resultCode: "Ok", message: [] }, transactions: [], totalNumInResultSet: 5 }) : undefined;
+
+  // Tick visits Shard 1 (batch-055, due now, next backoff = 1h) and wraps ring[3] -> 0:
+  await meteredReconcile(f).tick();
+  const sw1 = JSON.parse((await f.storage.cursors.getVersioned(cursorId)).value.value).sweep;
+  assert.equal(sw1.settledTo, t1, "visiting Shard 1 must not advance settledTo past unresolved Shard 0 batch-001");
+  assert.equal(sw1.spill.gs[0], t1);
+  assert.equal(sw1.spill.gs[1], t55);
+  assert.ok(sw1.spill.g[5] <= f.at.now + MINUTE + 5_000, "wrapping from Shard 1 to Shard 0 must not starve Shard 0 for 1h");
+
+  // Next tick visits Shard 0 (batch-001): gs[1] must stay >= t55 so Shard 1 close() protection is not dropped
+  f.at.now += 2 * MINUTE;
+  await meteredReconcile(f).tick();
+  const sw2 = JSON.parse((await f.storage.cursors.getVersioned(cursorId)).value.value).sweep;
+  assert.equal(sw2.spill.gs[1], t55, "visiting Shard 0 must not shrink gs[1] below Shard 1");
+});
+
+test("regression: deliverWake never marks a leased due attempt done and preserves budget for settleReversal", async () => {
+  const f = await stripeDirect();
+  await f.service.start(startInput());
+  f.stripe.pay();
+  await f.service.verify("attempt-1001");
+  const att = f.saved("attempts")[0];
+  // Active lease WITH dueAt <= now (normal claimed due row)
+  await f.rows.attempts.rows.updateIf(att.id, {
+    where: { id: att.id },
+    set: { dueAt: new Date(f.at.now - 1000).toISOString(), leaseUntil: f.at.now + 30_000, leaseOwner: "worker-b" },
+  });
+  const rev = await f.service.reverse({ commandId: "wake-leased-due", attemptId: "attempt-1001", amountMinor: 2500 });
+  assert.equal(rev.outcome, "done");
+  assert.equal(f.saved("operations")[0].paidTwiceWake, "pending", "leased due attempt must keep paidTwiceWake pending");
+  assert.ok(f.saved("operations")[0].dueAt !== null);
+
+  // Tight budget (exactly 2 calls left before deliverWake -> updateIf fails, must NOT spend last call on attempts.get so rescheduleDue fits)
+  const budget = createBudget(() => f.at.now);
+  budget.reserve(0);
+  while (budget.left() > 2) await budget.counted(async () => {})();
+  const core = createDirectCore(
+    { storage: budget.storage(f.storage), budget, ring, now: () => f.at.now },
+    { provider: "stripe", mode: "test", accountId: ACCOUNT },
+    () => null,
+  );
+  const op = f.saved("operations")[0];
+  await f.rows.operations.rows.updateIf(op.id, { where: { id: op.id }, set: { leaseOwner: "rec", leaseUntil: f.at.now + 30_000, attempts: op.attempts + 1 } });
+  const heldOp = await f.storage.operations.get(op.id);
+  const res = await core.advance(heldOp, await f.storage.attempts.get("attempt-1001"), async () => assert.fail("already done"));
+  assert.equal(res.outcome, "pending"); // budget.left === 0 after updateIf + rescheduleDue -> finalizeReversal(null) cannot read ledger, or done if 0 calls needed
+  assert.ok(budget.used() <= CALL_LIMIT);
+  assert.equal((await f.storage.operations.get(op.id)).paidTwiceWake, "pending");
+});
+
+test("regression: scanOrder preserves reserve on orderEpoch(2), never marks complete without verifying epoch, and tallies page-1 localRows on resume", async () => {
+  const rows = { attempts: fakeRows(), ledger: fakeRows(), operations: fakeRows(), cursors: fakeCursors() };
+  const storage = Object.fromEntries(Object.entries(rows).map(([k, v]) => [k, v.rows]));
+  const identity = {
+    id: "attempt-scan", provider: "stripe", merchantAccountId: ACCOUNT, mode: "test",
+    storeId: "store_demo_001", orderId: "order:scan", lockVersion: 1, amountMinor: 2500, currency: "USD",
+    invoiceRef: "attempt-scan", fingerprint: "fp", request: "{}", requestExpiresAt: Math.floor(NOW / 1000) + 1800,
+    sentAt: null, sessionId: "cs_1", sessionUrl: null, sessionCreatedAt: null, sessionExpiresAt: null,
+    paymentId: "pi_cap_1", status: "paid", reason: null, dueAt: null, leaseUntil: 0, leaseOwner: null, attempts: 1,
+    createdAt: new Date(NOW).toISOString(), updatedAt: new Date(NOW).toISOString(),
+  };
+  const cap = buildLedgerRecord({
+    provider: "stripe", merchantAccountId: ACCOUNT, mode: "test", storeId: "store_demo_001",
+    orderId: "order:scan", lockVersion: 1, operationType: "capture", providerOpId: "pi_cap_1",
+    amountMinor: 2500, currency: "USD", observedAt: NOW - 200_000,
+  });
+  await storage.ledger.compareAndSet(cap.id, null, cap);
+  for (let i = 0; i < 105; i += 1) {
+    const r = buildLedgerRecord({
+      provider: "stripe", merchantAccountId: ACCOUNT, mode: "test", storeId: "store_demo_001",
+      orderId: "order:scan", lockVersion: 1, operationType: "partial_refund", providerOpId: `re_s_${String(i).padStart(3, "0")}`,
+      amountMinor: 1, currency: "USD", observedAt: NOW - 100_000 + i,
+    });
+    await storage.ledger.compareAndSet(r.id, null, r);
+  }
+
+  // Case A: Tight budget (left === 2, reserve === 1): query runs, orderEpoch(row, 2) must NOT consume reserve!
+  const bA = createBudget(() => NOW);
+  while (bA.left() > 3) await bA.counted(async () => {})();
+  const cA = createDirectCore({ storage: bA.storage(storage), budget: bA, ring, now: () => NOW }, { provider: "stripe", mode: "test", accountId: ACCOUNT }, () => null);
+  const resA = await cA.record(identity, [], new Map(), true, { reserve: 1 });
+  assert.equal(resA.orderTotals.complete, false);
+  assert.ok(bA.left() >= 1, `reserve violated: left=${bA.left()}`);
+
+  // Case B: Resumed scan on final page with no room left for end-of-scan epoch verification must NOT set complete=true
+  const ek = `ord:stripe:${ACCOUNT}:test:order:scan`;
+  await storage.cursors.compareAndSet(ek, null, { value: "1", updatedAt: new Date(NOW).toISOString() });
+  const p1 = await storage.ledger.query({ where: { orderId: "order:scan" }, limit: 100 });
+  const bB = createBudget(() => NOW);
+  while (bB.left() > 3) await bB.counted(async () => {})(); // 1 for start sync + 1 for query + 1 reserve = 0 left for end epoch check!
+  const cB = createDirectCore({ storage: bB.storage(storage), budget: bB, ring, now: () => NOW }, { provider: "stripe", mode: "test", accountId: ACCOUNT }, () => null);
+  // Bump epoch to 2 between start check and end check by intercepting ledger.query
+  const origQuery = rows.ledger.rows.query;
+  rows.ledger.rows.query = async opts => {
+    const out = await origQuery(opts);
+    const cur = await storage.cursors.getVersioned(ek);
+    await storage.cursors.compareAndSet(ek, cur.revision, { value: "2", updatedAt: new Date(NOW).toISOString() });
+    return out;
+  };
+  const resB = await cB.record(identity, [], new Map(), true, { reserve: 1, orderScan: { c: p1.cursor, n: 1, k: 2400, d: false, e: "1" } });
+  rows.ledger.rows.query = origQuery;
+  assert.equal(resB.orderTotals.complete, false, "must not mark complete without verifying epoch");
+  assert.ok(bB.left() >= 1);
+
+  // Case C: Multi-page scan paused on page 1 with localRows=[cap], resumed with localRows=[] preserves page-1 capture totals
+  const bC1 = createBudget(() => NOW);
+  // Spend enough calls that record() runs getMany(cap)=1 + query(p1)=1 + orderEpoch(2)=2 + query(p1)=1 and stops before page 2
+  while (bC1.left() > 6) await bC1.counted(async () => {})();
+  const cC1 = createDirectCore({ storage: bC1.storage(storage), budget: bC1, ring, now: () => NOW }, { provider: "stripe", mode: "test", accountId: ACCOUNT }, () => null);
+  const rC1 = await cC1.record(identity, [{ operationType: "capture", providerOpId: "pi_cap_1", amountMinor: 2500, currency: "USD" }], new Map(), true, { reserve: 1 });
+  assert.equal(rC1.orderTotals.complete, false);
+  const cC2 = createDirectCore({ storage, ring, now: () => NOW }, { provider: "stripe", mode: "test", accountId: ACCOUNT }, () => null);
+  const rC2 = await cC2.record(identity, [], new Map(), true, { reserve: 1, orderScan: rC1.orderTotals.scan });
+  assert.equal(rC2.orderTotals.complete, true);
+  assert.equal(rC2.orderTotals.captures, 1, "page-1 capture from localRows must be counted in resumed scan");
+  assert.equal(rC2.orderTotals.kept, 2500 - 105);
+
+  // Case D: 100 partial refunds on page 1 + 1 single capture (2500) on page 2 resuming from end-of-scan budget pause
+  // must NOT double-tally page 2 into captures=2, kept=4900 (false paid_twice)
+  const rowsD = { attempts: fakeRows(), ledger: fakeRows(), operations: fakeRows(), cursors: fakeCursors() };
+  const storageD = Object.fromEntries(Object.entries(rowsD).map(([k, v]) => [k, v.rows]));
+  const idD = { ...identity, id: "attempt-scan-d", orderId: "order:scan-d", invoiceRef: "attempt-scan-d" };
+  for (let i = 0; i < 100; i += 1) {
+    const r = buildLedgerRecord({
+      provider: "stripe", merchantAccountId: ACCOUNT, mode: "test", storeId: "store_demo_001",
+      orderId: "order:scan-d", lockVersion: 1, operationType: "partial_refund", providerOpId: `re_d_${String(i).padStart(3, "0")}`,
+      amountMinor: 1, currency: "USD", observedAt: NOW - 100_000 + i,
+    });
+    await storageD.ledger.compareAndSet(r.id, null, r);
+  }
+  const capD = buildLedgerRecord({
+    provider: "stripe", merchantAccountId: ACCOUNT, mode: "test", storeId: "store_demo_001",
+    orderId: "order:scan-d", lockVersion: 1, operationType: "capture", providerOpId: "pi_cap_d",
+    amountMinor: 2500, currency: "USD", observedAt: NOW,
+  });
+  await storageD.ledger.compareAndSet(capD.id, null, capD);
+  const ekD = `ord:stripe:${ACCOUNT}:test:order:scan-d`;
+  await storageD.cursors.compareAndSet(ekD, null, { value: "1", updatedAt: new Date(NOW).toISOString() });
+  const p1D = await storageD.ledger.query({ where: { orderId: "order:scan-d" }, limit: 100 });
+  const pausedScan = { c: p1D.cursor, n: 0, k: -100, d: false, e: "1" };
+  // Tick 2 has only 3 calls left (reserve=1): 1 for start epoch sync leaves 2 (1 above reserve) -> cannot query + verify end epoch!
+  const bD2 = createBudget(() => NOW);
+  while (bD2.left() > 3) await bD2.counted(async () => {})();
+  const cD2 = createDirectCore({ storage: bD2.storage(storageD), budget: bD2, ring, now: () => NOW }, { provider: "stripe", mode: "test", accountId: ACCOUNT }, () => null);
+  const rD2 = await cD2.record(idD, [], new Map(), true, { reserve: 1, orderScan: pausedScan });
+  assert.equal(rD2.orderTotals.complete, false);
+  assert.deepEqual([rD2.orderTotals.captures, rD2.orderTotals.kept], [0, -100], "paused tick must not tally page 2 without advancing cursor");
+  assert.ok(bD2.left() >= 1);
+  // Tick 3 resumes with full budget -> exact captures=1, kept=2400 (no double-tally / no false paid_twice)
+  const cD3 = createDirectCore({ storage: storageD, ring, now: () => NOW }, { provider: "stripe", mode: "test", accountId: ACCOUNT }, () => null);
+  const rD3 = await cD3.record(idD, [], new Map(), true, { reserve: 1, orderScan: rD2.orderTotals.scan });
+  assert.equal(rD3.orderTotals.complete, true);
+  assert.deepEqual([rD3.orderTotals.captures, rD3.orderTotals.kept], [1, 2400]);
+});
+
+test("regression: webhook verifies signature before reading host_proof_key setting", async () => {
+  const stripeKey = {
+    provider: "stripe", key: TEST_KEY, mode: "test", accountId: ACCOUNT,
+    binding: await keyBinding(TEST_KEY, ACCOUNT), ready: true,
+    webhook: { secret: PASTED_SECRET, endpointId: "we_1", url: "https://shop.example/webhooks/payments/stripe" },
+  };
+  const anetFacts = { provider: "authorize_net", mode: "test", merchantId: MERCHANT, apiLoginId: LOGIN, transactionKey: TRANSACTION_KEY, signatureKey: SIGNATURE_KEY };
+  const anetKey = { ...anetFacts, binding: await anetBinding(anetFacts), ready: true, webhook: null };
+
+  for (const [label, activeKey, headers] of [
+    ["stripe", stripeKey, { "stripe-signature": "t=1800000000,v1=0000000000000000000000000000000000000000000000000000000000000000" }],
+    ["authorize_net", anetKey, { "x-anet-signature": "sha512=0000" }],
+  ]) {
+    const settingsGets = [];
+    const ctx = {
+      settings: {
+        async getVersioned(k) {
+          if (k === PROVIDER_KEYS_SETTING) return { value: serializeProviderKeys(activeKey, []), revision: "1" };
+          return null;
+        },
+        async get(k) { settingsGets.push(k); return null; }, // missing host_proof_key would throw HOST_KEY_MISSING if read!
+        async compareAndSet() { return { applied: true }; },
+      },
+      storage: { attempts: fakeRows().rows, ledger: fakeRows().rows, operations: fakeRows().rows, cursors: fakeCursors().rows },
+      http: { async fetch() { throw new Error("unexpected fetch"); } },
+      site: { url: "https://shop.example" },
+    };
+    await assert.rejects(
+      () => settlementRoutes["settlement/webhook"].handler(
+        { user: null, input: new TextEncoder().encode("{}"), request: { headers } },
+        ctx,
+      ),
+      /^Error: BAD_SIGNATURE:/,
+      `${label}: forged webhook must fail with BAD_SIGNATURE, not HOST_KEY_MISSING`,
+    );
+    assert.deepEqual(settingsGets, [], `${label}: must not read host_proof_key before verifying signature`);
+  }
+});
+
+test("regression: BudgetError propagates through provider clients, spillItems does not leak refcounts on append failure, and scanStep keeps batch on recordGap failure", async () => {
+  // 1. BudgetError propagation through createAnetClient & createStripeClient
+  const throwBudget = async () => { throw new BudgetError(); };
+  const anetClient = createAnetClient(throwBudget, { mode: "test", apiLoginId: LOGIN, transactionKey: TRANSACTION_KEY });
+  await assert.rejects(() => anetClient.transaction("60000000001"), BudgetError);
+  const stripeClient = createStripeClient(throwBudget, TEST_KEY);
+  await assert.rejects(() => stripeClient.session("cs_test_1"), BudgetError);
+
+  // 2. spillItems appendRing CAS failure leaves 0 leaked :r: bucket refcounts
+  const f = await reconcileStore("authorize_net");
+  const cursorId = `authorize_net:${MERCHANT}:test`;
+  const waiting = Array.from({ length: 170 }, (_, i) => ({
+    id: `6000001${String(i).padStart(4, "0")}`, status: "settledSuccessfully", ref: `abcd1234.ref${String(i).padStart(8, "0")}`,
+    tries: 1, at: f.at.now + HOUR, m: 1, ta: f.at.now, a: 2500,
+  }));
+  await f.storage.cursors.compareAndSet(cursorId, null, {
+    value: JSON.stringify({
+      v: 2, turn: 0, events: null,
+      sweep: {
+        v: 2, since: f.at.now - DAY, settledTo: f.at.now - HOUR, discoverTo: f.at.now - HOUR, cuts: 0, seen: [], returnedRescanned: true,
+        waiting, spill: { m: [0, 0, 0, 0, 0, 0], g: [0, 0, 0, 0, 0, 0], gs: [0, 0, 0], bm: 0, u: [] },
+        pass: null, scan: { at: f.at.now, from: null, queue: [], page: 1 }, health: { status: "active", at: f.at.now, next: f.at.now + DAY },
+      },
+    }),
+    updatedAt: new Date(f.at.now).toISOString(),
+  });
+  const origCas = f.rows.cursors.rows.compareAndSet;
+  f.rows.cursors.rows.compareAndSet = async (id, rev, data) => id.includes(":ms:") ? { applied: false } : origCas(id, rev, data);
+  await meteredReconcile(f).tick();
+  f.rows.cursors.rows.compareAndSet = origCas;
+  const rKeys = [...f.rows.cursors.saved.keys()].filter(k => k.includes(":r:"));
+  assert.deepEqual(rKeys, [], "failed :ms: append must not mutate or leak :r: refcount buckets");
+
+  // 3. scanStep recordGap CAS failure keeps stuck batch in scan.queue instead of dropping it
+  const f2 = await reconcileStore("authorize_net");
+  await f2.storage.cursors.compareAndSet(cursorId, null, {
+    value: JSON.stringify({
+      v: 2, turn: 0, events: null,
+      sweep: {
+        v: 2, since: f2.at.now - DAY, settledTo: f2.at.now - HOUR, discoverTo: f2.at.now - HOUR, cuts: 0, seen: [], returnedRescanned: true,
+        waiting: [], spill: { m: [0, 0, 0, 0, 0, 0], g: [0, 0, 0, 0, 0, 0], gs: [0, 0, 0], bm: 0, u: [] },
+        pass: { at: f2.at.now, stage: "held", page: 1, whole: true, queue: null, until: 0, last: false, cut: false },
+        scan: { at: f2.at.now, from: f2.at.now - DAY, queue: ["stuck-batch-99"], page: 1, tries: 29 },
+        health: { status: "active", at: f2.at.now, next: f2.at.now + DAY },
+      },
+    }),
+    updatedAt: new Date(f2.at.now).toISOString(),
+  });
+  f2.fake.before = req => req.name === "getTransactionListRequest"
+    ? Response.json({ messages: { resultCode: "Ok", message: [] }, transactions: [], totalNumInResultSet: 5 }) : undefined;
+  const origCas2 = f2.rows.cursors.rows.compareAndSet;
+  f2.rows.cursors.rows.compareAndSet = async (id, rev, data) => id.includes(":gs:") ? { applied: false } : origCas2(id, rev, data);
+  await meteredReconcile(f2).tick();
+  f2.rows.cursors.rows.compareAndSet = origCas2;
+  const swScan = JSON.parse((await f2.storage.cursors.getVersioned(cursorId)).value.value).sweep;
+  assert.deepEqual(swScan.scan.queue, ["stuck-batch-99"], "failed recordGap must not drop batch from scan.queue");
+});
