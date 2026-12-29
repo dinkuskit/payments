@@ -182,13 +182,17 @@ export async function directHost({ siteUrl = "https://shop.example", stripe = fa
 export type DirectHost = Awaited<ReturnType<typeof directHost>>;
 
 /** Every call the sandboxed plugin makes out of its isolate, which is what EmDash's limit of 30 counts. */
-export function countBridgeCalls() {
+export function countBridgeCalls(limit = 30) {
   const calls: string[] = [];
   const spies = (["settingsGet", "settingsGetVersioned", "settingsCompareAndSet", "settingsCompareAndDelete", "storageGet", "storageGetMany",
-    "storageGetVersioned", "storageCompareAndSet", "storageUpdateIf", "storageQuery", "httpFetch"] as const).map(name => {
+    "storageGetVersioned", "storageCompareAndSet", "storageCompareAndDelete", "storageUpdateIf", "storageQuery", "storagePut", "storageDelete",
+    "storageCount", "httpFetch"] as const).map(name => {
     const original = PluginBridge.prototype[name] as (...args: unknown[]) => Promise<unknown>;
     return vi.spyOn(PluginBridge.prototype, name).mockImplementation(async function (this: unknown, ...args: unknown[]) {
       calls.push(name);
+      if (calls.length > limit) {
+        throw new Error(`bridge call ${calls.length} exceeded ${limit}: ${name}`);
+      }
       return original.apply(this, args);
     } as never);
   });
