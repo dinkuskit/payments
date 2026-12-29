@@ -13,8 +13,8 @@ webhooks to Payments and run its schedule every minute. The
 [Store Template](https://github.com/dinkuskit/template-store) uses
 [Host](https://github.com/dinkuskit/host) for that work.
 
-Start with [the deployment checklist](docs/DEPLOY.md). If your store used
-DinkusKit Connect, [prepare for the upgrade](docs/website/reference/payments.md#if-you-used-dinkuskit-connect-before)
+Start with [the deployment checklist](https://github.com/dinkuskit/payments/blob/main/docs/DEPLOY.md). If your store used
+DinkusKit Connect, [prepare for the upgrade](https://github.com/dinkuskit/payments/blob/main/docs/website/reference/payments.md#if-you-used-dinkuskit-connect-before)
 before changing the plugin.
 
 ## Match a test payment to an order
@@ -28,7 +28,7 @@ before changing the plugin.
 
 If the processor shows a payment and the order is missing, **don’t pay
 again**. Check webhook delivery and the one-minute schedule. The
-[test order guide](docs/DEPLOY.md#check-a-test-order) also covers test
+[test order guide](https://github.com/dinkuskit/payments/blob/main/docs/DEPLOY.md#check-a-test-order) also covers test
 refunds and voids.
 
 ## What’s supported
@@ -44,5 +44,5 @@ and pass the default export to EmDash. The descriptor points to
 `@dinkuskit/payments/sandbox`.
 
 [Payment settings](https://dinkuskit.com/docs/reference/payments) ·
-[Stripe](docs/direct-stripe.md) · [Authorize.net](docs/direct-authorize-net.md) ·
-[Versions and integration](docs/guide.md) · [Local verification](docs/guide.md#development)
+[Stripe](https://github.com/dinkuskit/payments/blob/main/docs/direct-stripe.md) · [Authorize.net](https://github.com/dinkuskit/payments/blob/main/docs/direct-authorize-net.md) ·
+[Versions and integration](https://github.com/dinkuskit/payments/blob/main/docs/guide.md) · [Local verification](https://github.com/dinkuskit/payments/blob/main/docs/guide.md#development)
