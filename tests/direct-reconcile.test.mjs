@@ -5,7 +5,7 @@ import { verifyFinancialEvent } from "../src/direct/evidence.ts";
 import { reconcile } from "../src/direct/reconcile.ts";
 import { acknowledge } from "../src/direct/service.ts";
 import { settlesAt } from "../src/direct/anet.ts";
-import { ANET_WEBHOOK_URL, anetInput } from "./helpers/fake-anet.ts";
+import { ANET_WEBHOOK_URL, anetInput, MERCHANT } from "./helpers/fake-anet.ts";
 import { startInput } from "./helpers/fake-stripe.ts";
 import { DAY, HOUR, MINUTE, reconcileStore, ring } from "./helpers/reconcile-store.mjs";
 
@@ -1048,4 +1048,528 @@ test("stripe: a provider failure on the final permitted work call still reports 
   assert.equal(exhaustedAtFailure, false);
   assert.equal(answer.status, "degraded");
   assert.ok(answer.summary.problem);
+});
+
+/** Strict 30-call EmDash sandbox bridge meter for Authorize.net sweep tests. Throws on call 31. */
+function meteredTickRunner(f) {
+  const seenInQueries = [];
+  const ledgerGetManySizes = [];
+  const tickBridgeCalls = [];
+  let exhaustedCount = 0;
+
+  async function runMeteredTick() {
+    let calls = 0;
+    const take = name => {
+      if (calls >= CALL_LIMIT) {
+        throw new Error(`SANDBOX_BRIDGE_LIMIT (${CALL_LIMIT}) exceeded on ${name}`);
+      }
+      calls += 1;
+    };
+    const meterRows = (name, rows) => ({
+      get: async id => { take(`${name}.get`); return rows.get(id); },
+      getMany: async ids => {
+        take(`${name}.getMany`);
+        if (name === "ledger") ledgerGetManySizes.push(ids.length);
+        return rows.getMany(ids);
+      },
+      compareAndSet: async (id, rev, data) => { take(`${name}.compareAndSet`); return rows.compareAndSet(id, rev, data); },
+      updateIf: async (id, args) => { take(`${name}.updateIf`); return rows.updateIf(id, args); },
+      query: async opts => {
+        take(`${name}.query`);
+        const inRefs = opts?.where?.invoiceRef?.in;
+        if (Array.isArray(inRefs)) seenInQueries.push(inRefs);
+        return rows.query(opts);
+      },
+    });
+    const meteredStorage = {
+      attempts: meterRows("attempts", f.storage.attempts),
+      ledger: meterRows("ledger", f.storage.ledger),
+      operations: meterRows("operations", f.storage.operations),
+      cursors: {
+        getVersioned: async id => { take("cursors.getVersioned"); return f.storage.cursors.getVersioned(id); },
+        compareAndSet: async (id, rev, data) => { take("cursors.compareAndSet"); return f.storage.cursors.compareAndSet(id, rev, data); },
+      },
+    };
+    const meteredFetch = async (url, init) => {
+      take("http.fetch");
+      return f.fake.fetch(url, init);
+    };
+    const budget = createBudget(f.now);
+    // Simulate the 2 settings bridge calls (`provider_keys` + `host_proof_key`) made by `runReconcile`.
+    await budget.counted(async () => { take("settings.getVersioned"); })();
+    await budget.counted(async () => { take("settings.get"); })();
+    const answer = await reconcile({
+      budget,
+      storage: budget.storage(meteredStorage),
+      fetch: budget.fetch(meteredFetch),
+      ring,
+      keys: f.settings.keys,
+      siteUrl: "https://shop.example",
+      now: f.now,
+      newId: () => "metered-worker",
+      saveWebhook: budget.counted(async webhook => {
+        take("settings.compareAndSet");
+        f.settings.keys = { ...f.settings.keys, webhook };
+        return true;
+      }),
+    });
+    if (budget.exhausted()) exhaustedCount += 1;
+    assert.equal(answer.summary.calls, calls);
+    assert.ok(calls <= CALL_LIMIT, `bridge calls ${calls} exceeded ${CALL_LIMIT}`);
+    tickBridgeCalls.push(calls);
+    return answer;
+  }
+
+  return {
+    tickBridgeCalls,
+    seenInQueries,
+    ledgerGetManySizes,
+    exhaustedCount: () => exhaustedCount,
+    runMeteredTick,
+    async drainAll({ maxTicks = 400 } = {}) {
+      const answers = [];
+      for (let i = 0; i < maxTicks; i += 1) {
+        f.at.now += MINUTE;
+        const answer = await runMeteredTick();
+        answers.push(answer);
+        if (answer.proofs.length > 0) {
+          await acknowledge(f.storage, { ledgerIds: answer.proofs.map(({ ledgerId }) => ledgerId) }, f.at.now);
+        }
+        const cursorRow = [...f.rows.cursors.saved.values()][0];
+        const sweep = cursorRow ? JSON.parse(cursorRow.value.value).sweep : null;
+        if (!answer.more && sweep?.pass === null && sweep?.waiting?.length === 0 &&
+          f.saved("ledger").every(row => row.ackedAt !== null) &&
+          f.saved("attempts").every(row => row.dueAt === null || Date.parse(row.dueAt) > f.at.now)) {
+          break;
+        }
+      }
+      return answers;
+    },
+  };
+}
+
+test("authorize.net: 1,000-transaction settled page batches ledger.getMany, deduplicates invoiceRef queries, and stays within 30 bridge calls", async () => {
+  const f = await reconcileStore("authorize_net");
+  const meter = meteredTickRunner(f);
+  const matchingCount = 25;
+  for (let i = 1; i <= matchingCount; i += 1) {
+    await f.service().start(cart("authorize_net", i));
+    const tx = f.fake.pay();
+    // Duplicate invoiceRef transactions (declined retries + voided) on the same checkout.
+    f.fake.add({ invoice: tx.invoice, status: "declined", code: 2 });
+    f.fake.add({ invoice: tx.invoice, status: "voided", code: 1 });
+  }
+  // Fill the rest of the 1,000-transaction page with shared-account OUR_REFERENCE-shaped settled transactions + settled voids.
+  for (let i = f.fake.transactions.length; i < 600; i += 1) {
+    f.fake.add({ invoice: `0a1b2c3d.other${String(i).padStart(6, "0")}` });
+  }
+  for (let i = f.fake.transactions.length; i < 1000; i += 1) {
+    f.fake.add({ invoice: `other-${i}`, status: "voided", submittedAt: f.at.now - 2 * HOUR });
+  }
+  f.fake.settle();
+  f.fake.requests.length = 0;
+
+  const answers = await meter.drainAll({ maxTicks: 80 });
+  assert.ok(answers.every(a => a.status === "ok" && a.summary.calls <= CALL_LIMIT));
+  assert.equal(meter.exhaustedCount(), 0, "sweep should pause cleanly before exhausting the call budget");
+  assert.ok(Math.max(...meter.tickBridgeCalls) <= CALL_LIMIT);
+  for (const refs of meter.seenInQueries) {
+    assert.equal(new Set(refs).size, refs.length, "attempts.query invoiceRef IN list must be deduplicated");
+    assert.ok(refs.length <= 50);
+  }
+  // A 1,000-transaction page must batch ledger lookups instead of calling getMany per transaction or per 50 rows.
+  assert.ok(meter.ledgerGetManySizes.some(size => size >= 1500), `expected batched ledger.getMany, got sizes ${meter.ledgerGetManySizes}`);
+  assert.equal(f.saved("attempts").filter(r => r.status === "paid").length, matchingCount);
+  assert.equal(f.saved("ledger").length, matchingCount);
+  assert.ok(f.saved("ledger").every(r => r.ackedAt !== null));
+});
+
+test("authorize.net: large matching page (>200 waiting + recent voided) resumes mid-page across ticks within 30 bridge calls without dropping rows", async () => {
+  for (const mode of ["unsettled", "settled"]) {
+    const f = await reconcileStore("authorize_net");
+    const meter = meteredTickRunner(f);
+    const matchingCount = 240;
+    for (let i = 1; i <= matchingCount; i += 1) {
+      await f.service().start(cart("authorize_net", i));
+      f.fake.pay();
+    }
+    // Add 550 recent voided transactions (< 1 hour old) so the page exceeds 750 items.
+    for (let i = 0; i < 550; i += 1) {
+      f.fake.add({ invoice: `void-${i}`, status: "voided", submittedAt: f.at.now - 5 * MINUTE });
+    }
+    if (mode === "settled") f.fake.settle();
+    f.fake.requests.length = 0;
+
+    const answers = await meter.drainAll({ maxTicks: 320 });
+    assert.ok(answers.every(a => a.status === "ok" && a.summary.calls <= CALL_LIMIT), `${mode}: exceeded 30 calls`);
+    assert.equal(meter.exhaustedCount(), 0, `${mode}: hit BudgetError mid-page`);
+    for (const refs of meter.seenInQueries) {
+      assert.equal(new Set(refs).size, refs.length);
+    }
+    const cursorRow = [...f.rows.cursors.saved.values()][0];
+    const sweep = JSON.parse(cursorRow.value.value).sweep;
+    assert.equal(sweep.waiting.length, 0, `${mode}: waiting queue must drain completely`);
+    assert.equal(sweep.pass, null, `${mode}: pass should finish cleanly`);
+    assert.equal(f.saved("attempts").filter(r => r.status === "paid").length, matchingCount, `${mode}: all rows settled`);
+    assert.equal(f.saved("ledger").length, matchingCount, `${mode}: no duplicate or missing ledger rows`);
+    assert.ok(f.saved("ledger").every(r => r.ackedAt !== null));
+  }
+});
+
+test("authorize.net: pre-upgrade stored ledger, attempt, operation, and SweepCursor resume cleanly within 30 bridge calls", async () => {
+  const f = await reconcileStore("authorize_net");
+  const meter = meteredTickRunner(f);
+
+  // Seed legacy attempts without post-upgrade optional fields (`flow`, `cancelRequested`, `inFlightSubmission`, `scannedTo`).
+  await f.service().start(cart("authorize_net", 1001));
+  const paidTx = f.fake.pay();
+  await f.service().start(cart("authorize_net", 1002));
+  const pendingTx = f.fake.pay();
+  await f.service().start(cart("authorize_net", 1003));
+  const batchId = f.fake.settle();
+
+  const stripPostUpgradeFields = (row) => {
+    const copy = structuredClone(row);
+    delete copy.flow;
+    delete copy.cancelRequested;
+    delete copy.inFlightSubmission;
+    delete copy.scannedTo;
+    return copy;
+  };
+  const a1 = stripPostUpgradeFields(f.rows.attempts.saved.get("attempt-1001"));
+  const a2 = stripPostUpgradeFields(f.rows.attempts.saved.get("attempt-1002"));
+  const a3 = stripPostUpgradeFields(f.rows.attempts.saved.get("attempt-1003"));
+  const legacyExpiredAt = new Date(f.at.now - 2 * HOUR).toISOString();
+  Object.assign(a1, {
+    status: "paid", paymentId: paidTx.transId, dueAt: null,
+    sessionId: "legacy-token-1001", sessionUrl: "https://test.authorize.net/payment/payment",
+  });
+  Object.assign(a2, {
+    status: "open", paymentId: null, dueAt: new Date(f.at.now + 6 * HOUR).toISOString(),
+    sessionId: "legacy-token-1002", sessionUrl: "https://test.authorize.net/payment/payment",
+  });
+  Object.assign(a3, {
+    status: "open", paymentId: null, createdAt: legacyExpiredAt,
+    requestExpiresAt: Math.floor((f.at.now - 2 * HOUR) / 1000),
+    sessionId: "legacy-token-1003", sessionUrl: "https://test.authorize.net/payment/payment",
+    sessionExpiresAt: Math.floor((f.at.now - 2 * HOUR) / 1000),
+    dueAt: new Date(f.at.now + 4 * HOUR).toISOString(),
+  });
+  f.rows.attempts.saved.set("attempt-1001", a1);
+  f.rows.attempts.saved.set("attempt-1002", a2);
+  f.rows.attempts.saved.set("attempt-1003", a3);
+
+  // Pre-upgrade unacked ledger row for attempt-1001 and completed reversal record.
+  const preLedgerId = `authorize_net:${MERCHANT}:test:capture:${paidTx.transId}`;
+  f.rows.ledger.saved.set(preLedgerId, {
+    id: preLedgerId,
+    provider: "authorize_net",
+    merchantAccountId: MERCHANT,
+    mode: "test",
+    storeId: "store_demo_001",
+    orderId: "order:1001",
+    lockVersion: 1,
+    operationType: "capture",
+    providerOpId: paidTx.transId,
+    amountMinor: 2500,
+    currency: "USD",
+    dueAt: new Date(f.at.now).toISOString(),
+    leaseUntil: 0,
+    leaseOwner: null,
+    attempts: 0,
+    createdAt: new Date(f.at.now - MINUTE).toISOString(),
+    updatedAt: new Date(f.at.now - MINUTE).toISOString(),
+    ackedAt: null,
+  });
+  f.rows.operations.saved.set("rev-pre-1", {
+    id: "rev-pre-1",
+    provider: "authorize_net",
+    merchantAccountId: MERCHANT,
+    mode: "test",
+    storeId: "store_demo_001",
+    orderId: "order:1001",
+    lockVersion: 1,
+    amountMinor: 2500,
+    currency: "USD",
+    attemptId: "attempt-1001",
+    operationType: "full_refund",
+    paymentId: paidTx.transId,
+    refundRef: "legacy-ref-1",
+    status: "done",
+    providerOpId: paidTx.transId,
+    sentAt: new Date(f.at.now - MINUTE).toISOString(),
+    reason: null,
+    dueAt: null,
+    leaseUntil: 0,
+    leaseOwner: null,
+    attempts: 1,
+    createdAt: new Date(f.at.now - MINUTE).toISOString(),
+    updatedAt: new Date(f.at.now - MINUTE).toISOString(),
+  });
+
+  // Pre-upgrade SweepCursor (no `returnedRescanned`, no `pass.skip`).
+  const cursorId = `authorize_net:${MERCHANT}:test`;
+  const preUpgradeCursor = {
+    turn: 0,
+    events: null,
+    sweep: {
+      since: f.at.now - 3 * DAY,
+      settledTo: f.at.now - DAY,
+      cuts: 0,
+      seen: [`${paidTx.transId}:capture`, `${paidTx.transId}:returnedItem`],
+      waiting: [],
+      pass: {
+        at: f.at.now,
+        stage: "batches",
+        page: 1,
+        whole: true,
+        queue: [batchId],
+        until: f.at.now,
+        last: true,
+        cut: false,
+      },
+      scan: { at: f.at.now, from: null, queue: [], page: 1 },
+      health: { status: "active", at: f.at.now, next: f.at.now + DAY },
+    },
+  };
+  await f.storage.cursors.compareAndSet(cursorId, null, { value: JSON.stringify(preUpgradeCursor), updatedAt: new Date(f.at.now).toISOString() });
+
+  const answers = await meter.drainAll({ maxTicks: 20 });
+  assert.ok(answers.every(a => a.status === "ok" && a.summary.calls <= CALL_LIMIT));
+  assert.equal(meter.exhaustedCount(), 0);
+  assert.equal(f.rows.attempts.saved.get("attempt-1001").status, "paid");
+  assert.equal(f.rows.attempts.saved.get("attempt-1002").status, "paid");
+  assert.equal(f.rows.attempts.saved.get("attempt-1002").paymentId, pendingTx.transId);
+  assert.equal(f.rows.attempts.saved.get("attempt-1003").status, "expired");
+  assert.equal(f.saved("ledger").length, 2, "pre-upgrade capture preserved without duplication and new capture added");
+  assert.ok(f.saved("ledger").every(row => row.ackedAt !== null));
+  const upgradedSweep = JSON.parse((await f.storage.cursors.getVersioned(cursorId)).value.value).sweep;
+  assert.equal(upgradedSweep.returnedRescanned, true);
+  assert.equal(upgradedSweep.pass, null);
+});
+
+test("authorize.net: 1,000-transaction page with 1,000 unique references pauses across ticks within 30 bridge calls without re-querying unmatched refs", async () => {
+  const f = await reconcileStore("authorize_net");
+  const meter = meteredTickRunner(f);
+  const matchingCount = 20;
+  for (let i = 1; i <= matchingCount; i += 1) {
+    await f.service().start(cart("authorize_net", i));
+    f.fake.pay();
+  }
+  for (let i = f.fake.transactions.length; i < 1000; i += 1) {
+    f.fake.add({ invoice: `0a1b2c3d.uniq${String(i).padStart(7, "0")}` });
+  }
+  f.fake.settle();
+  f.fake.requests.length = 0;
+
+  const answers = await meter.drainAll({ maxTicks: 80 });
+  assert.ok(answers.every(a => a.status === "ok" && a.summary.calls <= CALL_LIMIT));
+  assert.equal(meter.exhaustedCount(), 0);
+  assert.ok(f.fake.count("getTransactionListRequest") >= 2, "expected multi-tick pause on 1,000 unique refs");
+  const allQueried = meter.seenInQueries.flat();
+  assert.equal(allQueried.length, 1000, "every unique ref queried exactly once");
+  assert.equal(new Set(allQueried).size, allQueried.length, "no already-checked unmatched ref may be re-queried across ticks");
+  assert.equal(f.saved("attempts").filter(r => r.status === "paid").length, matchingCount);
+  assert.equal(f.saved("ledger").length, matchingCount);
+  assert.ok(f.saved("ledger").every(r => r.ackedAt !== null));
+});
+
+test("authorize.net: paused settled page left-shift and index-0 insertion never skip or duplicate transactions", async () => {
+  const f = await reconcileStore("authorize_net");
+  const meter = meteredTickRunner(f);
+  const readSweep = () => {
+    const row = [...f.rows.cursors.saved.values()][0];
+    return row ? JSON.parse(row.value.value).sweep : null;
+  };
+  const stepTick = async () => {
+    f.at.now += MINUTE;
+    const answer = await meter.runMeteredTick();
+    assert.equal(answer.status, "ok");
+    assert.ok(answer.summary.calls <= CALL_LIMIT);
+    if (answer.proofs.length > 0) {
+      await acknowledge(f.storage, { ledgerIds: answer.proofs.map(({ ledgerId }) => ledgerId) }, f.at.now);
+    }
+    return answer;
+  };
+
+  const baseTime = f.at.now;
+  // Place 30 recent (< 1h) voids at the head, 940 unmatched OUR_REFERENCE txs in the middle (forcing a budget pause),
+  // and 15 matching payments at the tail so tick 1 pauses before reaching the tail.
+  const recentVoids = [];
+  for (let i = 0; i < 30; i += 1) {
+    recentVoids.push(f.fake.add({ invoice: `void-recent-${i}`, status: "voided", submittedAt: baseTime - 5 * MINUTE + i }));
+  }
+  for (let i = 0; i < 940; i += 1) {
+    f.fake.add({ invoice: `0a1b2c3d.mid${String(i).padStart(8, "0")}`, submittedAt: baseTime - 15 * MINUTE - i });
+  }
+  const matchingCount = 15;
+  const matchingTxs = [];
+  for (let i = 1; i <= matchingCount; i += 1) {
+    await f.service().start(cart("authorize_net", i));
+    matchingTxs.push(f.fake.pay({ submittedAt: baseTime - 30 * MINUTE - i }));
+  }
+  const batchId = f.fake.settle();
+  f.fake.requests.length = 0;
+
+  // Advance until the first settled batch page read pauses mid-page.
+  for (let i = 0; i < 10 && f.fake.count("getTransactionListRequest") < 1; i += 1) await stepTick();
+  assert.equal(f.fake.count("getTransactionListRequest"), 1);
+  const sweep1 = readSweep();
+  assert.equal(sweep1.pass?.stage, "batches");
+  assert.equal(sweep1.pass?.skip?.length, 30, "all 30 recent voided keys recorded in pass.skip");
+  const tailUnprocessed = matchingTxs.at(-1);
+  assert.ok(!sweep1.waiting.some(w => w.id === tailUnprocessed.transId) && !sweep1.seen.includes(`${tailUnprocessed.transId}:settledSuccessfully`));
+
+  // Between tick 1 and tick 2: left-shift the page by removing 20 recent voids,
+  // insert a brand-new settled matching payment at index 0, and move the unprocessed tail payment to index 1.
+  const droppedIds = new Set(recentVoids.slice(0, 20).map(tx => tx.transId));
+  f.fake.transactions = f.fake.transactions.filter(tx => !droppedIds.has(tx.transId));
+  await f.service().start(cart("authorize_net", matchingCount + 1));
+  const insertedTx = f.fake.pay({ status: "settledSuccessfully", batchId, submittedAt: f.at.now + 2000, settledAt: baseTime });
+  tailUnprocessed.submittedAt = f.at.now + 1000;
+
+  // Drain all remaining work and prove ZERO skipped transactions and ZERO duplicates.
+  const rest = await meter.drainAll({ maxTicks: 80 });
+  assert.ok(rest.every(a => a.status === "ok" && a.summary.calls <= CALL_LIMIT));
+  assert.equal(meter.exhaustedCount(), 0);
+  const finalSweep = readSweep();
+  assert.equal(finalSweep.pass, null);
+  assert.equal(finalSweep.waiting.length, 0);
+  assert.equal(f.saved("attempts").filter(r => r.status === "paid").length, matchingCount + 1);
+  assert.equal(f.rows.attempts.saved.get(`attempt-${matchingCount + 1}`).paymentId, insertedTx.transId);
+  assert.equal(f.rows.attempts.saved.get(`attempt-${matchingCount}`).paymentId, tailUnprocessed.transId);
+  assert.equal(f.saved("ledger").length, matchingCount + 1);
+  assert.ok(f.saved("ledger").every(r => r.ackedAt !== null));
+});
+
+test("authorize.net: pass.skip prunes keys no longer present on a paused page under continuous churn", async () => {
+  const f = await reconcileStore("authorize_net");
+  const meter = meteredTickRunner(f);
+  const readSweep = () => {
+    const row = [...f.rows.cursors.saved.values()][0];
+    return row ? JSON.parse(row.value.value).sweep : null;
+  };
+  const stepTick = async () => {
+    f.at.now += MINUTE;
+    const answer = await meter.runMeteredTick();
+    assert.equal(answer.status, "ok");
+    assert.ok(answer.summary.calls <= CALL_LIMIT);
+    return answer;
+  };
+
+  const baseTime = f.at.now;
+  // Seed an unsettled page with 30 recent (< 1h) voids at the head + 950 unmatched OUR_REFERENCE txs so tick 1 pauses.
+  const recentVoids = [];
+  for (let i = 0; i < 30; i += 1) {
+    recentVoids.push(f.fake.add({ invoice: `void-churn-${i}`, status: "voided", submittedAt: baseTime - 5 * MINUTE + i }));
+  }
+  for (let i = 0; i < 950; i += 1) {
+    f.fake.add({ invoice: `0a1b2c3d.ch1${String(i).padStart(8, "0")}`, submittedAt: baseTime - 15 * MINUTE - i });
+  }
+  f.fake.requests.length = 0;
+
+  for (let i = 0; i < 5 && readSweep()?.pass?.stage !== "unsettled"; i += 1) await stepTick();
+  const sweep1 = readSweep();
+  assert.equal(sweep1.pass?.stage, "unsettled");
+  assert.equal(sweep1.pass?.skip?.length, 30, "all 30 recent voided keys saved in pass.skip");
+
+  // Drop 20 of the 30 voids and churn 950 new unmatched refs onto the page so the next read also pauses mid-page.
+  const keptVoids = recentVoids.slice(20);
+  const keptVoidKeys = new Set(keptVoids.map(tx => `${tx.transId}:voided`));
+  f.fake.transactions = [...keptVoids];
+  for (let i = 0; i < 950; i += 1) {
+    f.fake.add({ invoice: `0a1b2c3d.ch2${String(i).padStart(8, "0")}`, submittedAt: baseTime - 15 * MINUTE - i });
+  }
+  await stepTick();
+  const sweep2 = readSweep();
+  assert.equal(sweep2.pass?.stage, "unsettled");
+  assert.equal(sweep2.pass?.skip?.length, 10, "20 absent voided keys must be dropped immediately from pass.skip");
+  assert.deepEqual(new Set(sweep2.pass.skip), keptVoidKeys);
+
+  // Drop the remaining 10 voids while keeping the page paused; pass.skip must clear completely.
+  f.fake.transactions = [];
+  for (let i = 0; i < 950; i += 1) {
+    f.fake.add({ invoice: `0a1b2c3d.ch3${String(i).padStart(8, "0")}`, submittedAt: baseTime - 15 * MINUTE - i });
+  }
+  await stepTick();
+  const sweep3 = readSweep();
+  assert.equal(sweep3.pass?.stage, "unsettled");
+  assert.equal(sweep3.pass?.skip, undefined, "pass.skip must be deleted when no skipped keys remain on the page");
+  assert.equal(meter.exhaustedCount(), 0);
+});
+
+test("authorize.net: paused daily scan catches earlier transactions that flip to chargeback or returnedItem between ticks without skips or duplicates", async () => {
+  const f = await reconcileStore("authorize_net");
+  const meter = meteredTickRunner(f);
+  const readSweep = () => {
+    const row = [...f.rows.cursors.saved.values()][0];
+    return row ? JSON.parse(row.value.value).sweep : null;
+  };
+  const stepTick = async () => {
+    f.at.now += MINUTE;
+    const answer = await meter.runMeteredTick();
+    assert.equal(answer.status, "ok");
+    assert.ok(answer.summary.calls <= CALL_LIMIT);
+    if (answer.proofs.length > 0) {
+      await acknowledge(f.storage, { ledgerIds: answer.proofs.map(({ ledgerId }) => ledgerId) }, f.at.now);
+    }
+    return answer;
+  };
+
+  const baseTime = f.at.now;
+  await f.service().start(cart("authorize_net", 1));
+  const tx1 = f.fake.pay({ submittedAt: baseTime + 2000 });
+  await f.service().start(cart("authorize_net", 2));
+  const tx2 = f.fake.pay({ submittedAt: baseTime + 1000 });
+  const otherTxs = [];
+  for (let i = 0; i < 205; i += 1) {
+    otherTxs.push(f.fake.add({ invoice: `other-${i}`, submittedAt: baseTime - 10 * MINUTE - i }));
+  }
+  const batchId = f.fake.settle();
+  await meter.drainAll({ maxTicks: 30 });
+  // Advance settledTo past batchId.settledAt + CLOCK_MS so only the daily scan reads batchId 40 days later.
+  f.at.now += 20 * MINUTE;
+  await meter.drainAll({ maxTicks: 15 });
+  assert.deepEqual(
+    [f.rows.attempts.saved.get("attempt-1").status, f.rows.attempts.saved.get("attempt-2").status],
+    ["paid", "paid"],
+  );
+
+  // Trigger the daily dispute scan 40 days later with 205 chargebacks forcing scanStep to pause mid-page.
+  f.at.now += 40 * DAY;
+  for (const tx of otherTxs) tx.status = "chargeback";
+  f.fake.requests.length = 0;
+
+  for (let i = 0; i < 40 && f.fake.count("getTransactionListRequest") < 1; i += 1) await stepTick();
+  assert.equal(f.fake.count("getTransactionListRequest"), 1);
+  const paused = readSweep();
+  assert.notEqual(paused.scan.from, null);
+  assert.equal(paused.scan.queue[0], batchId);
+  assert.ok(paused.waiting.length >= 195, `expected scanStep pause near MAX_WAITING, got ${paused.waiting.length}`);
+
+  // Flip the two earliest transactions (indices 0 and 1 on the page) to chargeback and returnedItem between tick 1 and tick 2.
+  tx1.status = "chargeback";
+  tx2.status = "returnedItem";
+
+  for (let i = 0; i < 400; i += 1) {
+    await stepTick();
+    const s = readSweep();
+    if (s.scan.from === null && s.waiting.length === 0 && f.saved("ledger").every(r => r.ackedAt !== null)) break;
+  }
+
+  assert.equal(meter.exhaustedCount(), 0);
+  const finalSweep = readSweep();
+  assert.equal(finalSweep.scan.from, null);
+  assert.equal(finalSweep.waiting.length, 0);
+  assert.deepEqual(
+    [f.rows.attempts.saved.get("attempt-1").status, f.rows.attempts.saved.get("attempt-1").reason],
+    ["review", "payment_chargeback"],
+  );
+  assert.deepEqual(
+    [f.rows.attempts.saved.get("attempt-2").status, f.rows.attempts.saved.get("attempt-2").reason],
+    ["review", "payment_returnedItem"],
+  );
+  assert.equal(f.saved("ledger").filter(r => r.operationType === "capture").length, 2);
+  assert.equal(f.saved("ledger").filter(r => r.operationType === "dispute_opened").length, 1);
+  assert.ok(f.saved("ledger").every(r => r.ackedAt !== null));
 });
