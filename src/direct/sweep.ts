@@ -69,6 +69,8 @@ export interface SweepCursor {
     until: number;
     last: boolean;
     cut: boolean;
+    /** Keys already evaluated on the current page while paused mid-page. */
+    skip?: string[];
     /** Where the search for checkouts to end goes on. */
     after?: string;
   };
@@ -134,24 +136,89 @@ export function createSweep(tick: Tick, cursor: SweepCursor, { anet, core, follo
    * Most declined cards never were a payment, and the unsettled list shows them again with every pass. So only in a
    * settled batch, which is read once, is each of them held against the ledger.
    */
-  async function take(items: JsonRecord[], settled = false): Promise<boolean> {
+  async function take(
+    items: JsonRecord[],
+    settled = false,
+    skip?: Set<string>,
+    filterItem?: (item: JsonRecord) => boolean,
+  ): Promise<boolean> {
+    if (cursor.waiting.length >= MAX_WAITING) return false;
     const waiting = new Set(cursor.waiting.map(({ id, status }) => `${id}:${status}`));
-    const fresh = items.map(item => ({
-      id: String(item.transId), status: String(item.transactionStatus), ref: String(item.invoiceNumber ?? ""), at: Date.parse(String(item.submitTimeUTC)),
-    }))
-      .map(item => ({ ...item, key: `${item.id}:${item.status}`, live: ![...DEAD, ...REFUNDED, ...DISPUTED].includes(item.status), ours: OUR_REFERENCE.test(item.ref) }))
-      .filter(item => !seen.has(item.key) && !waiting.has(item.key) && (item.live && item.status !== RETURNED ? item.ours
-        : settled || !DEAD.includes(item.status) || ["voided", "settlementError"].includes(item.status)));
-    for (let start = 0; start < fresh.length; start += QUERY_VALUES) {
-      if (!budget.room(2) || cursor.waiting.length >= MAX_WAITING) return false;
-      const some = fresh.slice(start, start + QUERY_VALUES);
-      const kinds = ["capture", "void", "full_refund", "partial_refund", "dispute_opened", "dispute_won"] as const;
-      const saved = await ledger.getMany(some.flatMap(({ id }) => kinds.map(kind => core.ledgerId(kind, id))));
-      const has = (id: string, ...of: Array<typeof kinds[number]>) => of.some(kind => saved.has(core.ledgerId(kind, id)));
-      const refs = some.filter(({ live, ours, status }) => live || (ours && DISPUTED.includes(status))).map(({ ref }) => ref);
-      const rows = refs.length === 0 ? [] : (await attempts.query({ where: { invoiceRef: { in: refs } }, limit: 100 })).items.map(({ data }) => data);
-      for (const { id, status, ref, at, key, live, ours } of some) {
-        const row = rows.find(({ invoiceRef }) => invoiceRef === ref);
+    const seenInPage = new Set<string>();
+    const fresh: Array<{
+      id: string;
+      status: string;
+      ref: string;
+      at: number;
+      key: string;
+      live: boolean;
+      ours: boolean;
+    }> = [];
+    for (const item of items) {
+      if (filterItem && !filterItem(item)) continue;
+      const id = String(item.transId);
+      const status = String(item.transactionStatus);
+      const ref = String(item.invoiceNumber ?? "");
+      const at = Date.parse(String(item.submitTimeUTC));
+      const key = `${id}:${status}`;
+      if (seenInPage.has(key)) continue;
+      seenInPage.add(key);
+      const live = ![...DEAD, ...REFUNDED, ...DISPUTED].includes(status);
+      const ours = OUR_REFERENCE.test(ref);
+      const relevant = live && status !== RETURNED
+        ? ours
+        : settled || !DEAD.includes(status) || ["voided", "settlementError"].includes(status);
+      if (!relevant || seen.has(key) || waiting.has(key) || skip?.has(key)) continue;
+      fresh.push({ id, status, ref, at, key, live, ours });
+    }
+    if (fresh.length === 0) return true;
+
+    // Batch all ledger checks for the page into a single `getMany` call, asking only for kinds each status inspects.
+    const ledgerIds = new Set<string>();
+    for (const { id, status, live } of fresh) {
+      if (status === "voided" || UNSETTLED.includes(status)) {
+        for (const kind of ["capture", "void", "full_refund", "partial_refund"] as const) ledgerIds.add(core.ledgerId(kind, id));
+      } else if (REFUNDED.includes(status)) {
+        ledgerIds.add(core.ledgerId("full_refund", id));
+        ledgerIds.add(core.ledgerId("partial_refund", id));
+      } else if (status === "chargeback") {
+        ledgerIds.add(core.ledgerId("dispute_opened", id));
+      } else if (status === "chargebackReversal") {
+        ledgerIds.add(core.ledgerId("dispute_won", id));
+      } else if (live && CAPTURED.includes(status)) {
+        ledgerIds.add(core.ledgerId("capture", id));
+      }
+    }
+    if (ledgerIds.size > 0 && !budget.room(1)) return false;
+    const saved = ledgerIds.size === 0 ? new Map() : await ledger.getMany([...ledgerIds]);
+    type LedgerKind = "capture" | "void" | "full_refund" | "partial_refund" | "dispute_opened" | "dispute_won";
+    const has = (id: string, ...of: LedgerKind[]) => of.some(kind => saved.has(core.ledgerId(kind, id)));
+
+    let index = 0;
+    while (index < fresh.length) {
+      if (cursor.waiting.length >= MAX_WAITING) return false;
+      const batch: typeof fresh = [];
+      const batchRefs = new Set<string>();
+      let batchEnd = index;
+      while (batchEnd < fresh.length) {
+        const candidate = fresh[batchEnd];
+        const needRef = candidate.live || (candidate.ours && DISPUTED.includes(candidate.status));
+        if (needRef && !batchRefs.has(candidate.ref) && batchRefs.size >= QUERY_VALUES) break;
+        if (needRef) batchRefs.add(candidate.ref);
+        batch.push(candidate);
+        batchEnd += 1;
+      }
+      if (batchRefs.size > 0 && !budget.room(1)) return false;
+      const rows = batchRefs.size === 0 ? [] : (await attempts.query({
+        where: { invoiceRef: { in: [...batchRefs] } },
+        limit: 100,
+      })).items.map(({ data }) => data);
+      const rowByRef = new Map(rows.map(row => [row.invoiceRef, row]));
+
+      for (const item of batch) {
+        if (cursor.waiting.length >= MAX_WAITING) return false;
+        const { id, status, ref, at, key, live } = item;
+        const row = rowByRef.get(ref);
         // The attempt is asked as well: a call can die between writing the ledger and the attempt.
         const known = row && (row.status === "paid" || row.status === "review" || (row.status === "held" && !CAPTURED.includes(status)));
         // Voided, or never settled: a payment that was recorded, or a refund that was, which then never reached the shopper.
@@ -166,10 +233,17 @@ export function createSweep(tick: Tick, cursor: SweepCursor, { anet, core, follo
           : false);
         // A held payment is no payment yet, and another card may have been used since.
         const unpaid = (live || DISPUTED.includes(status)) && row && (!row.paymentId || row.status === "held") && row.merchantAccountId === core.account.accountId && row.mode === core.account.mode;
-        if (news) cursor.waiting.push({ id, status, ref: unpaid ? ref : "", tries: 0, at: now() });
+        if (news) {
+          cursor.waiting.push({ id, status, ref: unpaid ? ref : "", tries: 0, at: now() });
+          waiting.add(key);
         // A refund can be voided in the moment before the call that made it has put it on record.
-        else if (status !== "voided" || !(now() - at < HOUR_MS)) seen.add(key);
+        } else if (status !== "voided" || !(now() - at < HOUR_MS)) {
+          seen.add(key);
+        } else {
+          skip?.add(key);
+        }
       }
+      index = batchEnd;
     }
     return true;
   }
@@ -181,10 +255,24 @@ export function createSweep(tick: Tick, cursor: SweepCursor, { anet, core, follo
       const at = now(), until = Math.min(at, cursor.settledTo + BATCH_RANGE_MS);
       const batches = await anet.batches(cursor.settledTo - CLOCK_MS, until);
       Object.assign(pass, { queue: batches.map(({ batchId }) => batchId), until, last: until === at, page: 1 });
+      delete pass.skip;
     } else {
+      if (cursor.waiting.length >= MAX_WAITING) { tick.more = true; return; }
       const batchId = pass.stage === "batches" ? pass.queue![0] : undefined;
       const { items, total } = await anet.transactions(batchId ? { batchId } : pass.stage === "held" ? { status: "pendingApproval" } : {}, pass.page);
-      if (!await take(items, batchId !== undefined)) { tick.more = true; return; }
+      const skip = new Set<string>();
+      if (pass.skip?.length) {
+        const pageKeys = new Set(items.map(item => `${String(item.transId)}:${String(item.transactionStatus)}`));
+        for (const key of pass.skip) if (pageKeys.has(key)) skip.add(key);
+      }
+      const done = await take(items, batchId !== undefined, skip);
+      if (!done) {
+        if (skip.size > 0) pass.skip = [...skip];
+        else delete pass.skip;
+        tick.more = true;
+        return;
+      }
+      delete pass.skip;
       const full = items.length === PAGE;
       const short = !full && (pass.page - 1) * PAGE + items.length < total;
       if (short) pass.whole = false;
@@ -242,8 +330,15 @@ export function createSweep(tick: Tick, cursor: SweepCursor, { anet, core, follo
       scan.from = until;
       scan.page = 1;
     } else {
+      if (cursor.waiting.length >= MAX_WAITING) { tick.more = true; return; }
       const { items } = await anet.transactions({ batchId: scan.queue[0] }, scan.page);
-      if (!await take(items.filter(({ transactionStatus }) => [...DISPUTED, RETURNED].includes(String(transactionStatus))))) { tick.more = true; return; }
+      const done = await take(
+        items,
+        false,
+        undefined,
+        ({ transactionStatus }) => [...DISPUTED, RETURNED].includes(String(transactionStatus)),
+      );
+      if (!done) { tick.more = true; return; }
       if (items.length === PAGE) scan.page += 1;
       else { scan.queue.shift(); scan.page = 1; }
     }
@@ -304,9 +399,12 @@ export function createSweep(tick: Tick, cursor: SweepCursor, { anet, core, follo
       else return;
       if (!await drain()) return;
     }
-    if (cursor.pass?.stage === "close" && await close(cursor.pass)) cursor.pass = null;
-    // What settled since the last pass is news. The rest of the round has time.
-    if (cursor.pass?.queue?.length) tick.more = true;
+    if (cursor.pass?.stage === "close") {
+      if (await close(cursor.pass)) cursor.pass = null;
+      else tick.more = true;
+    }
+    // What settled since the last pass is news, as is a page paused mid-read.
+    if (cursor.pass?.queue?.length || cursor.pass?.skip?.length) tick.more = true;
   }
 
   return { run };

@@ -358,3 +358,38 @@ test("Payment settings keeps recent alerts separate by provider and payment mode
   assert.match(sandbox[0].description!, /and more: .*Authorize\.net.*No real money moved/);
   assert.doesNotMatch(sandbox[0].description!, /order:new-|Pay the shopper back/);
 }, 60_000);
+
+test("Authorize.net: large settled page with mixed traffic and duplicate invoiceRefs stays within 30 bridge calls per tick in workerd", async () => {
+  const host = await store();
+  await host.connectAnet();
+  const matching = 18;
+  for (let i = 1; i <= matching; i += 1) {
+    await host.call("settlement/start", anetInput({ orderId: `order:${i}` }, { attemptId: `attempt-${i}` }));
+    const tx = host.anet.pay();
+    host.anet.add({ invoice: tx.invoice, status: "declined", code: 2 });
+    host.anet.add({ invoice: tx.invoice, status: "voided", code: 1 });
+  }
+  for (let i = host.anet.transactions.length; i < 300; i += 1) {
+    host.anet.add({ invoice: `other-${i}` });
+  }
+  host.anet.settle();
+
+  const calls: number[] = [];
+  const told = new Set<string>();
+  for (let count = 0; count < 30; count += 1) {
+    const answer = await tick(host);
+    assert.equal(answer.summary.problem, null);
+    calls.push(answer.summary.calls);
+    for (const { ledgerId } of answer.proofs) told.add(ledgerId);
+    if (answer.proofs.length > 0) await host.call("settlement/ack", { ledgerIds: answer.proofs.map(({ ledgerId }) => ledgerId) });
+    if (!answer.more && told.size >= matching) break;
+  }
+
+  const { attempts, ledger } = await host.rows();
+  assert.equal(attempts.filter(({ data }) => (data as { status: string }).status === "paid").length, matching);
+  assert.equal(ledger.length, matching);
+  assert.equal(told.size, matching);
+  assert.ok(ledger.every(({ data }) => (data as { ackedAt: string | null }).ackedAt !== null));
+  assert.ok(Math.max(...calls) <= 30, `calls per tick: ${calls.join(", ")}`);
+  trace("7 large-page", `300-tx settled page with duplicate refs: max ${Math.max(...calls)} of 30 bridge calls across ${calls.length} ticks, ${ledger.length} captures settled`);
+}, 120_000);
