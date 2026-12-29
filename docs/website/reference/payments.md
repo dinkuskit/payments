@@ -114,6 +114,15 @@ A shopper who leaves Stripe's payment page without trying a card can check out a
 
 If the order total is below the smallest amount Stripe will charge, Stripe refuses before it opens a payment page, and the cart is released. The shopper can change the cart and check out again.
 
+### Recovery review outcomes
+
+When bounded background recovery cannot confirm a payment or reversal on its own, Payments stops retrying and marks the record for `review` instead of guessing:
+
+| Review reason | When it happens | What to do |
+| --- | --- | --- |
+| `lookup_incomplete` | A Stripe verification or recovery continuation makes no progress across 10 consecutive attempts (for example, repeated Stripe list errors), or an Authorize.net sweep cannot confirm an open checkout went unpaid after an unreferenced missing transaction stays unresolved for 24 hours | Check the payment, refunds, and disputes in the Stripe Dashboard or Authorize.net Merchant Interface and compare them with the order in Commerce. Once the provider issue clears, retry verification or settle the order manually |
+| `capture_missing` | An Authorize.net reversal settles as a void, but the original payment's capture record is still absent from the ledger after 5 attempts (uncaptured fraud-review holds void without a capture record and do not trigger this) | Check the original transaction in the Authorize.net Merchant Interface and the order's payment record in Commerce to confirm whether funds were captured and voided. Do not fulfill an order whose payment was voided, and reconcile the ledger state manually if needed |
+
 ## Next steps
 
 Follow [Complete and verify a test order](/docs/store-owners/test-order). Developers should read the [Commerce reference](/docs/reference/commerce) for checkout authority.
