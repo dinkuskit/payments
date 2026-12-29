@@ -104,10 +104,10 @@ export function createSweep(
     const [cur, rev] = await readCur<D>(key), n = fn(cur);
     return n ? (await saveCursor(cursors, key, rev, n, now())).applied : true;
   };
-  const getBucket = async (b: number) => {
+  const getBucket = async (b: number, need = 2) => {
     if (!(sp.bm & (1 << b))) return {};
     if (!bCache.has(b)) {
-      if (!budget.room(2)) return null;
+      if (!budget.room(need)) return null;
       bCache.set(b, (await readCur<{ m?: Record<string, number> }>(shardKey("r", b)))[0]?.m ?? {});
     }
     return bCache.get(b)!;
@@ -232,11 +232,11 @@ export function createSweep(
     return true;
   }
 
-  async function readPage(params: JsonRecord, page: number, settled: boolean, holder: { skip?: string[] }, filter?: (i: JsonRecord) => boolean) {
+  async function readPage(params: JsonRecord, page: number, settled: boolean, holder: { skip?: string[] }, filter?: (i: JsonRecord) => boolean, save = 0) {
     if (cursor.waiting.length >= MAX_WAITING && !await ensureCapacity()) { tick.more = true; return "pause" as const; }
     const { items, total } = await anet.transactions(params, page), skip = new Set<string>();
-    if (holder.skip?.length) for (const i of items) { const k = `${String(i.transId)}:${String(i.transactionStatus)}`; if (holder.skip.includes(k)) skip.add(k); }
-    const done = await take(items, settled, skip, filter), full = items.length === PAGE;
+    if (holder.skip?.length) { const hs = new Set(holder.skip); for (const i of items) { const k = `${String(i.transId)}:${String(i.transactionStatus)}`; if (hs.has(k)) skip.add(k); } }
+    const done = await take(items, settled, skip, filter, save), full = items.length === PAGE;
     if (!done) { if (skip.size) holder.skip = [...skip]; else delete holder.skip; tick.more = true; return "pause" as const; }
     delete holder.skip;
     return full ? "next" as const : (page - 1) * PAGE + items.length < total ? "short" as const : "done" as const;
@@ -257,10 +257,11 @@ export function createSweep(
     return ok;
   }
 
-  async function take(items: JsonRecord[], settled = false, skip?: Set<string>, filterItem?: (item: JsonRecord) => boolean): Promise<boolean> {
+  async function take(items: JsonRecord[], settled = false, skip?: Set<string>, filterItem?: (item: JsonRecord) => boolean, save = 0): Promise<boolean> {
     if (!await ensureCapacity()) return false;
     const waiting = new Set(cursor.waiting.map(idKey)), seenInPage = new Set<string>();
     const fresh: Array<[string, string, string, number, number | undefined, string, boolean, boolean]> = [];
+    let full = true;
     for (const item of items) {
       if (filterItem && !filterItem(item)) continue;
       const id = String(item.transId), status = String(item.transactionStatus), ref = String(item.invoiceNumber ?? "");
@@ -271,12 +272,12 @@ export function createSweep(
       const live = !DONE_SET.includes(status), ours = OUR_REFERENCE.test(ref);
       const relevant = live && status !== RETURNED ? ours : settled || !DEAD.includes(status) || ["voided", "settlementError"].includes(status);
       if (!relevant || seen.has(key) || waiting.has(key) || skip?.has(key)) continue;
-      const m = await getBucket(refBucket(key));
-      if (!m) return false;
-      if (m[`q:${key}`]) continue;
+      const m = await getBucket(refBucket(key), 3 + save);
+      if (!m) { full = false; break; }
+      if (m[`q:${key}`]) { skip?.add(key); continue; }
       fresh.push([id, status, ref, at, amt, key, live, ours]);
     }
-    if (!fresh.length) return true;
+    if (!fresh.length) return full;
 
     const ledgerIds = new Set<string>();
     for (const [id, status, , , , , live] of fresh) {
@@ -287,7 +288,7 @@ export function createSweep(
         : live && isCap(status) ? [LEDGER_KINDS[0]] : [];
       for (const k of kinds) ledgerIds.add(core.ledgerId(k, id));
     }
-    if (ledgerIds.size > 0 && !budget.room(1)) return false;
+    if (ledgerIds.size > 0 && !budget.room(1 + save)) return false;
     const saved = ledgerIds.size === 0 ? new Map() : await ledger.getMany([...ledgerIds]);
     type LK = (typeof LEDGER_KINDS)[number];
     const has = (id: string, ...of: LK[]) => of.some(kind => saved.has(core.ledgerId(kind, id)));
@@ -300,7 +301,7 @@ export function createSweep(
         if (needRef) batchRefs.add(c[2]);
         batch.push(c); index += 1;
       }
-      if (batchRefs.size > 0 && !budget.room(1)) return false;
+      if (batchRefs.size > 0 && !budget.room(1 + save)) return false;
       const rows = batchRefs.size === 0 ? [] : (await attempts.query({ where: { invoiceRef: { in: [...batchRefs] } }, limit: 100 })).items.map(({ data }) => data);
       const rowByRef = new Map(rows.map(row => [row.invoiceRef, row]));
 
@@ -321,7 +322,7 @@ export function createSweep(
         else skip?.add(key);
       }
     }
-    return true;
+    return full;
   }
 
   const advanceBatch = async (q: string[], st: "pause" | "next" | "short" | "done", onNext: () => void, onShort: () => Promise<boolean> | boolean, onDone: () => void) => {
@@ -488,7 +489,7 @@ export function createSweep(
             changed = true;
             const holder = { skip: g.sk };
             let st: Awaited<ReturnType<typeof readPage>>;
-            try { st = await readPage({ batchId: g.id }, g.p, true, holder); } catch (error) {
+            try { st = await readPage({ batchId: g.id }, g.p, true, holder, undefined, 1); } catch (error) {
               rethrowBudget(error);
               tick.problem ??= problemCode(error); st = "short";
             }

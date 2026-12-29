@@ -1395,3 +1395,211 @@ test("compatibility: pre-upgrade v1 cursor, attempt, ledger, and operation rows 
   assert.ok(ackedS.has(sCapId), "legacy Stripe capture ledger row preserved and delivered");
   assert.ok([...ackedS].some(id => id.startsWith(`stripe:${ACCOUNT}:test:full_refund:`)), "legacy Stripe refund recorded and delivered");
 });
+
+test("regression: take() makes bounded prefix progress across all 32 populated :r: hash buckets without livelock", async () => {
+  const refBucket = key => [...key].reduce((h, c) => Math.imul(h ^ c.charCodeAt(0), 16777619), 2166136261) & 31;
+  const pick32Buckets = (prefix, status) => {
+    const byBucket = new Map();
+    for (let n = 1; byBucket.size < 32; n += 1) {
+      const id = `${prefix}${String(n).padStart(4, "0")}`;
+      const key = `${id}:${status}`;
+      const b = refBucket(key);
+      if (!byBucket.has(b)) byBucket.set(b, { b, id, key });
+    }
+    return [...byBucket.values()].sort((a, b) => a.b - b.b);
+  };
+
+  // --- Part 1: Daily dispute/return scan (scan.skip) spanning all 32 buckets with retired q: markers + fresh chargeback at tail ---
+  const f1 = await reconcileStore("authorize_net");
+  const meter1 = meteredReconcile(f1);
+  const cursorId = `authorize_net:${MERCHANT}:test`;
+
+  await f1.service().start(anetInput({ orderId: "order:scan-32-cb" }, { attemptId: "attempt-scan-32-cb" }));
+  const cap1 = f1.fake.pay();
+  assert.equal((await f1.service().verify("attempt-scan-32-cb")).outcome, "paid");
+  f1.fake.settle();
+
+  const scanBatchId = "batch-scan-32";
+  const scanBase = f1.at.now - 10 * DAY;
+  const retiredScan = pick32Buckets("6008100", "chargeback");
+  // Place all 32 retired q: chargebacks at the HEAD (higher submittedAt) and the fresh chargeback at the TAIL (lowest submittedAt)
+  for (let i = 0; i < retiredScan.length; i += 1) {
+    const { b, id, key } = retiredScan[i];
+    f1.fake.add({
+      transId: id, status: "chargeback", code: 1, amount: 500, invoice: "",
+      submittedAt: scanBase + (40 - i) * 1000, settledAt: scanBase, batchId: scanBatchId,
+    });
+    await f1.storage.cursors.compareAndSet(`${cursorId}:r:${b}`, null, {
+      value: JSON.stringify({ m: { [`q:${key}`]: 2 } }),
+      updatedAt: new Date(f1.at.now).toISOString(),
+    });
+  }
+  const freshCb = f1.fake.add({
+    transId: "60089990001", status: "chargeback", code: 1, amount: 2500, invoice: cap1.invoice, refTransId: cap1.transId,
+    submittedAt: scanBase - 60_000, settledAt: scanBase, batchId: scanBatchId,
+  });
+
+  await f1.storage.cursors.compareAndSet(cursorId, null, {
+    value: JSON.stringify({
+      v: 2, turn: 0, events: null,
+      sweep: {
+        v: 2, since: scanBase - DAY, settledTo: f1.at.now, discoverTo: f1.at.now, cuts: 0, seen: [], returnedRescanned: true, waiting: [],
+        spill: { m: [0, 0, 0, 0, 0, 0], g: [0, 0, 0, 0, 0, 0], gs: [0, 0, 0], bm: -1, u: [] },
+        pass: { at: f1.at.now, stage: "batches", page: 1, whole: true, queue: [], until: f1.at.now, last: true, cut: false },
+        scan: { at: f1.at.now, from: f1.at.now, queue: [scanBatchId], page: 1 },
+        health: { status: "active", at: f1.at.now, next: f1.at.now + DAY },
+      },
+    }),
+    updatedAt: new Date(f1.at.now).toISOString(),
+  });
+
+  const scanSkipProgress = [];
+  let lastScanReads = 0;
+  for (let i = 0; i < 15; i += 1) {
+    const res = await meter1.tick();
+    assert.equal(res.status, "ok");
+    if (res.proofs.length) await acknowledge(f1.storage, { ledgerIds: res.proofs.map(p => p.ledgerId) }, f1.at.now);
+    const sw = JSON.parse((await f1.storage.cursors.getVersioned(cursorId)).value.value).sweep;
+    const scanReads = f1.fake.requests.filter(r => r.name === "getTransactionListRequest" && r.body.batchId === scanBatchId).length;
+    if (scanReads > lastScanReads) {
+      lastScanReads = scanReads;
+      scanSkipProgress.push(sw.scan.skip?.length ?? 0);
+    }
+    if (sw.scan.queue.length === 0 && f1.saved("ledger").some(r => r.providerOpId === freshCb.transId && r.operationType === "dispute_opened")) break;
+    f1.at.now += MINUTE;
+  }
+  const sw1Done = JSON.parse((await f1.storage.cursors.getVersioned(cursorId)).value.value).sweep;
+  assert.ok(lastScanReads >= 2 && lastScanReads <= 3, `32-bucket scan page must complete in 2-3 reads (got ${lastScanReads})`);
+  assert.ok(scanSkipProgress[0] > 0 && scanSkipProgress[0] < 32,
+    `first paused scan read must persist partial scan.skip progress (got ${JSON.stringify(scanSkipProgress)})`);
+  for (let i = 1; i < scanSkipProgress.length - 1; i += 1) {
+    assert.ok(scanSkipProgress[i] > scanSkipProgress[i - 1], `scan.skip must strictly advance on each paused scan read (${JSON.stringify(scanSkipProgress)})`);
+  }
+  assert.equal(scanSkipProgress.at(-1), 0, "final scan read must clear scan.skip upon completing page");
+  assert.equal(sw1Done.scan.queue.length, 0, "scan batch must complete without livelock");
+  assert.equal(sw1Done.scan.skip, undefined, "scan.skip clears once page finishes");
+  assert.ok(f1.saved("ledger").some(r => r.providerOpId === freshCb.transId && r.operationType === "dispute_opened"),
+    "fresh chargeback at end of 32-bucket page must be discovered and recorded");
+
+  // --- Part 2: Settled batch sweep (pass.skip) spanning all 32 retired-q: buckets + fresh payment & fresh refund at tail ---
+  const f2 = await reconcileStore("authorize_net");
+  const meter2 = meteredReconcile(f2);
+
+  // Open attempt whose fresh settled payment sits at the tail of the 32-bucket batch
+  await f2.service().start(anetInput({ orderId: "order:pass-32-pay" }, { attemptId: "attempt-pass-32-pay" }));
+  const openAtt = await f2.storage.attempts.get("attempt-pass-32-pay");
+  // Already-paid attempt whose fresh partial refund sits at the tail of the 32-bucket batch
+  await f2.service().start(anetInput({ orderId: "order:pass-32-ref" }, { attemptId: "attempt-pass-32-ref" }));
+  const cap2 = f2.fake.pay();
+  assert.equal((await f2.service().verify("attempt-pass-32-ref")).outcome, "paid");
+  f2.fake.settle();
+
+  const passBatchId = "batch-pass-32";
+  const passBase = f2.at.now - HOUR;
+  const retiredPass = pick32Buckets("6008200", "refundSettledSuccessfully");
+  for (let i = 0; i < retiredPass.length; i += 1) {
+    const { b, id, key } = retiredPass[i];
+    f2.fake.add({
+      transId: id, type: "refundTransaction", status: "refundSettledSuccessfully", code: 1, amount: 300, invoice: "",
+      submittedAt: passBase + (50 - i) * 1000, settledAt: passBase, batchId: passBatchId,
+    });
+    await f2.storage.cursors.compareAndSet(`${cursorId}:r:${b}`, null, {
+      value: JSON.stringify({ m: { [`q:${key}`]: 2 } }),
+      updatedAt: new Date(f2.at.now).toISOString(),
+    });
+  }
+  // Fresh payment + fresh refund at the very end of the page
+  const freshPay = f2.fake.add({
+    transId: "60089990101", status: "settledSuccessfully", code: 1, amount: 2500, invoice: openAtt.invoiceRef,
+    submittedAt: passBase - 60_000, settledAt: passBase, batchId: passBatchId,
+  });
+  const freshRef = f2.fake.add({
+    transId: "60089990102", type: "refundTransaction", status: "refundSettledSuccessfully", code: 1, amount: 500,
+    invoice: "", refTransId: cap2.transId, submittedAt: passBase - 120_000, settledAt: passBase, batchId: passBatchId,
+  });
+
+  await f2.storage.cursors.compareAndSet(cursorId, null, {
+    value: JSON.stringify({
+      v: 2, turn: 0, events: null,
+      sweep: {
+        v: 2, since: passBase - DAY, settledTo: passBase - HOUR, discoverTo: passBase - HOUR, cuts: 0, seen: [], returnedRescanned: true, waiting: [],
+        spill: { m: [0, 0, 0, 0, 0, 0], g: [0, 0, 0, 0, 0, 0], gs: [0, 0, 0], bm: -1, u: [] },
+        pass: { at: f2.at.now, stage: "batches", page: 1, whole: true, queue: [passBatchId], bm: { [passBatchId]: passBase }, until: f2.at.now, last: true, cut: false },
+        scan: { at: f2.at.now, from: null, queue: [], page: 1 },
+        health: { status: "active", at: f2.at.now, next: f2.at.now + DAY },
+      },
+    }),
+    updatedAt: new Date(f2.at.now).toISOString(),
+  });
+
+  const passSkipProgress = [];
+  for (let i = 0; i < 20; i += 1) {
+    const res = await meter2.tick();
+    assert.equal(res.status, "ok");
+    if (res.proofs.length) await acknowledge(f2.storage, { ledgerIds: res.proofs.map(p => p.ledgerId) }, f2.at.now);
+    const sw = JSON.parse((await f2.storage.cursors.getVersioned(cursorId)).value.value).sweep;
+    if (sw.pass?.skip?.length) passSkipProgress.push(sw.pass.skip.length);
+    const gotPay = (await f2.storage.attempts.get("attempt-pass-32-pay")).status === "paid";
+    const gotRef = f2.saved("ledger").some(r => r.providerOpId === freshRef.transId && r.operationType === "partial_refund");
+    if (sw.pass === null && gotPay && gotRef) break;
+    f2.at.now += MINUTE;
+  }
+  const sw2Done = JSON.parse((await f2.storage.cursors.getVersioned(cursorId)).value.value).sweep;
+  assert.ok(passSkipProgress.length >= 1 && passSkipProgress[0] > 0 && passSkipProgress[0] < 32,
+    `pass.skip must persist partial prefix progress on pause (got ${JSON.stringify(passSkipProgress)})`);
+  assert.equal(sw2Done.pass, null, "settled batch pass must complete cleanly");
+  assert.equal((await f2.storage.attempts.get("attempt-pass-32-pay")).paymentId, freshPay.transId);
+  assert.ok(f2.saved("ledger").some(r => r.providerOpId === freshPay.transId && r.operationType === "capture"));
+  assert.ok(f2.saved("ledger").some(r => r.providerOpId === freshRef.transId && r.operationType === "partial_refund" && r.amountMinor === 500));
+
+  // --- Part 3: 32 FRESH (non-q:) transactions spanning all 32 populated buckets + fresh payment at tail ---
+  const f3 = await reconcileStore("authorize_net");
+  const meter3 = meteredReconcile(f3);
+  await f3.service().start(anetInput({ orderId: "order:fresh-32-pay" }, { attemptId: "attempt-fresh-32-pay" }));
+  const openAtt3 = await f3.storage.attempts.get("attempt-fresh-32-pay");
+
+  const freshBatchId = "batch-fresh-32";
+  const freshBase = f3.at.now - HOUR;
+  const freshItems32 = pick32Buckets("6008300", "settledSuccessfully");
+  for (let i = 0; i < freshItems32.length; i += 1) {
+    const { b, id } = freshItems32[i];
+    // Seed each bucket with an UNRELATED retired q: marker so all 32 buckets must be read, while page items are all fresh
+    await f3.storage.cursors.compareAndSet(`${cursorId}:r:${b}`, null, {
+      value: JSON.stringify({ m: { [`q:6007000${String(b).padStart(4, "0")}:refundSettledSuccessfully`]: 2 } }),
+      updatedAt: new Date(f3.at.now).toISOString(),
+    });
+    f3.fake.add({
+      transId: id, status: "settledSuccessfully", code: 1, amount: 1000, invoice: `0a1b2c3d.unm${String(i).padStart(8, "0")}`,
+      submittedAt: freshBase + (50 - i) * 1000, settledAt: freshBase, batchId: freshBatchId,
+    });
+  }
+  const tailPay3 = f3.fake.add({
+    transId: "60089990201", status: "settledSuccessfully", code: 1, amount: 2500, invoice: openAtt3.invoiceRef,
+    submittedAt: freshBase - 60_000, settledAt: freshBase, batchId: freshBatchId,
+  });
+
+  await f3.storage.cursors.compareAndSet(cursorId, null, {
+    value: JSON.stringify({
+      v: 2, turn: 0, events: null,
+      sweep: {
+        v: 2, since: freshBase - DAY, settledTo: freshBase - HOUR, discoverTo: freshBase - HOUR, cuts: 0, seen: [], returnedRescanned: true, waiting: [],
+        spill: { m: [0, 0, 0, 0, 0, 0], g: [0, 0, 0, 0, 0, 0], gs: [0, 0, 0], bm: -1, u: [] },
+        pass: { at: f3.at.now, stage: "batches", page: 1, whole: true, queue: [freshBatchId], bm: { [freshBatchId]: freshBase }, until: f3.at.now, last: true, cut: false },
+        scan: { at: f3.at.now, from: null, queue: [], page: 1 },
+        health: { status: "active", at: f3.at.now, next: f3.at.now + DAY },
+      },
+    }),
+    updatedAt: new Date(f3.at.now).toISOString(),
+  });
+
+  for (let i = 0; i < 15; i += 1) {
+    const res = await meter3.tick();
+    assert.equal(res.status, "ok");
+    if (res.proofs.length) await acknowledge(f3.storage, { ledgerIds: res.proofs.map(p => p.ledgerId) }, f3.at.now);
+    const sw = JSON.parse((await f3.storage.cursors.getVersioned(cursorId)).value.value).sweep;
+    if (sw.pass === null && (await f3.storage.attempts.get("attempt-fresh-32-pay")).status === "paid") break;
+    f3.at.now += MINUTE;
+  }
+  assert.equal((await f3.storage.attempts.get("attempt-fresh-32-pay")).paymentId, tailPay3.transId);
+  assert.ok(f3.saved("ledger").some(r => r.providerOpId === tailPay3.transId && r.operationType === "capture"));
+});
