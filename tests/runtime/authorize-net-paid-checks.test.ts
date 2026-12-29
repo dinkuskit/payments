@@ -370,3 +370,353 @@ test("a store stored by the Worker before this change keeps working after the up
     provider.restore();
   }
 });
+
+test("Round-4 Blocker 1 & 2: DO alarm discovers pending paidTwice when openOf() is empty and deduplicates post-receiver crash", async () => {
+  const { siteId, owner, stub } = await store(["101", "102"]);
+  const result = await asAuthorizeNet(stub, async object => {
+    const sql = object.ctx.storage.sql;
+    const rec = JSON.parse(String(sql.exec("SELECT value FROM authorize_net_attempts WHERE attempt_id=?", attemptId).toArray()[0].value));
+
+    // Blocker 2: Crash immediately after disposition commit (alsoPaid + pendingPaidTwice on last open try; openOf() is [])
+    // BEFORE paidTwice callback and BEFORE authorize_net_open_tries / alarm scheduling.
+    sql.exec(
+      "UPDATE authorize_net_attempts SET value=? WHERE attempt_id=?",
+      JSON.stringify({ ...rec, paidId: "101", alsoPaid: ["102"], pendingPaidTwice: ["102"] }),
+      attemptId,
+    );
+    expect(sql.exec("SELECT attempt_id FROM authorize_net_open_tries").toArray()).toHaveLength(0);
+    expect(sql.exec("SELECT attempt_id FROM authorize_net_paid_twice").toArray()).toHaveLength(0);
+
+    await object.alarm();
+    const afterDiscovery = {
+      alerts: await object.paidTwice(owner),
+      row: sql.exec("SELECT transaction_ids AS ids, noticed_at AS noticedAt FROM authorize_net_paid_twice WHERE attempt_id=?", attemptId).toArray()[0],
+      attempt: JSON.parse(String(sql.exec("SELECT value FROM authorize_net_attempts WHERE attempt_id=?", attemptId).toArray()[0].value)),
+    };
+
+    // Blocker 1: Crash post-receiver-commit / pre-sender-ack -> receiver deduplicates (attemptId, "102") with 0 duplicate mutations.
+    sql.exec(
+      "UPDATE authorize_net_attempts SET value=? WHERE attempt_id=?",
+      JSON.stringify({ ...afterDiscovery.attempt, pendingPaidTwice: ["102"] }),
+      attemptId,
+    );
+    await object.alarm();
+    const afterDedup = {
+      alerts: await object.paidTwice(owner),
+      row: sql.exec("SELECT transaction_ids AS ids, noticed_at AS noticedAt FROM authorize_net_paid_twice WHERE attempt_id=?", attemptId).toArray()[0],
+      attempt: JSON.parse(String(sql.exec("SELECT value FROM authorize_net_attempts WHERE attempt_id=?", attemptId).toArray()[0].value)),
+    };
+    return { siteId, afterDiscovery, afterDedup };
+  });
+
+  expect(result.afterDiscovery.alerts).toHaveLength(1);
+  expect(result.afterDiscovery.attempt.pendingPaidTwice).toBeUndefined();
+  expect(result.afterDedup.alerts).toHaveLength(1);
+  expect(result.afterDedup.row).toEqual(result.afterDiscovery.row);
+  expect(result.afterDedup.attempt.pendingPaidTwice).toBeUndefined();
+});
+
+test("D9-D10 DO runtime: 1 paid + 19 semantic mismatches stays <=30 calls in 1 pass, and multi-attempt alarm does not starve", async () => {
+  const txIds = ["100", ...Array.from({ length: 19 }, (_, i) => String(201 + i))];
+  const { siteId, owner, invoiceNumber, stub } = await store(txIds);
+  const attemptB = "att-b-fast";
+  const invoiceB = await buildAuthorizeNetInvoiceReference(siteId, attemptB);
+  const originalFetch = globalThis.fetch;
+  let fetchCount = 0;
+  const fetchedIds: string[] = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url !== "https://apitest.authorize.net/xml/v1/request.api") return originalFetch(input, init);
+    fetchCount += 1;
+    const transId = JSON.parse(String(init?.body)).getTransactionDetailsRequest.transId as string;
+    fetchedIds.push(transId);
+    if (transId === "100") {
+      return Response.json({
+        messages: { resultCode: "Ok" },
+        transaction: { transId, responseCode: 1, transactionStatus: "settledSuccessfully", authAmount: "12.00", settleAmount: "12.00", order: { invoiceNumber } },
+      });
+    }
+    if (transId.startsWith("2")) {
+      return Response.json({
+        messages: { resultCode: "Ok" },
+        transaction: { transId, responseCode: 2, transactionStatus: "declined", authAmount: "9.00", settleAmount: "0.00", order: { invoiceNumber } },
+      });
+    }
+    if (transId.startsWith("3")) {
+      return Response.json({
+        messages: { resultCode: "Ok" },
+        transaction: { transId, responseCode: 2, transactionStatus: "settlementError", authAmount: "12.00", settleAmount: "0.00", order: { invoiceNumber } },
+      });
+    }
+    return Response.json({
+      messages: { resultCode: "Ok" },
+      transaction: { transId, responseCode: 1, transactionStatus: "settledSuccessfully", authAmount: "12.00", settleAmount: "12.00", order: { invoiceNumber: invoiceB } },
+    });
+  }) as typeof fetch;
+
+  try {
+    const outcome1 = await asAuthorizeNet(stub, async object => {
+      const sql = object.ctx.storage.sql;
+      let totalMetered = 0;
+      const origExec = sql.exec.bind(sql);
+      sql.exec = ((q: string, ...b: unknown[]) => {
+        totalMetered += 1;
+        return origExec(q, ...b);
+      }) as typeof sql.exec;
+      fetchCount = 0;
+      const res = await object.lookup(owner, request);
+      const callsPass1 = totalMetered + fetchCount;
+      totalMetered = 0;
+      fetchCount = 0;
+      const res2 = await object.lookup(owner, request);
+      const callsPass2 = totalMetered + fetchCount;
+      return { res, res2, callsPass1, callsPass2 };
+    });
+
+    expect(outcome1.res).toMatchObject({ outcome: "paid", paymentId: "100" });
+    expect(outcome1.callsPass1).toBeLessThanOrEqual(30);
+    expect(outcome1.res2).toMatchObject({ outcome: "paid", paymentId: "100" });
+    expect(outcome1.callsPass2).toBeLessThanOrEqual(5);
+    expect(fetchedIds).toHaveLength(20);
+
+    // Now test multi-attempt fair alarm: Attempt A has 19 persistent settlementError(0) open tries,
+    // Attempt B has 1 open paid try ("402") due at the same time -> Attempt B resolves on the first alarm tick!
+    const multi = await asAuthorizeNet(stub, async object => {
+      const sql = object.ctx.storage.sql;
+      const nowSec = Math.floor(Date.now() / 1000);
+      const openA = Array.from({ length: 19 }, (_, i) => String(301 + i));
+      sql.exec("UPDATE authorize_net_attempts SET value=? WHERE attempt_id=?", JSON.stringify({
+        token: "t", paidId: "100", transactionId: openA.at(-1), transactionIds: ["100", ...openA], createdAt: nowSec, expiresAt: nowSec + 1860,
+        bindingRef, siteId, amountMinor: "1200", currency: "USD", sessionId,
+        returnUrl: "https://store.example/checkout/success", cancelUrl: "https://store.example/checkout",
+      }), attemptId);
+      sql.exec("INSERT INTO authorize_net_attempts (attempt_id,value) VALUES (?,?)", attemptB, JSON.stringify({
+        token: "tb", paidId: "401", transactionId: "402", transactionIds: ["401", "402"], createdAt: nowSec, expiresAt: nowSec + 1860,
+        bindingRef, siteId, amountMinor: "1200", currency: "USD", sessionId: `${"0123456789abcdef".repeat(2)}.${attemptB}`,
+        returnUrl: "https://store.example/checkout/success", cancelUrl: "https://store.example/checkout",
+      }));
+      sql.exec("INSERT OR REPLACE INTO authorize_net_open_tries (attempt_id,site_id,next_at,tries,owner_account) VALUES (?,?,?,?,?)", attemptId, siteId, 0, 0, owner.accountId);
+      sql.exec("INSERT OR REPLACE INTO authorize_net_open_tries (attempt_id,site_id,next_at,tries,owner_account) VALUES (?,?,?,?,?)", attemptB, siteId, 0, 0, owner.accountId);
+      await object.alarm();
+      return {
+        alerts: await object.paidTwice(owner),
+        recordB: JSON.parse(String(sql.exec("SELECT value FROM authorize_net_attempts WHERE attempt_id=?", attemptB).toArray()[0].value)),
+        openRows: sql.exec("SELECT attempt_id AS id, tries FROM authorize_net_open_tries ORDER BY attempt_id").toArray(),
+      };
+    });
+
+    expect(multi.recordB.alsoPaid).toEqual(["402"]);
+    expect(multi.alerts?.some((a: unknown) => JSON.stringify(a).includes("402"))).toBe(true);
+    expect(multi.openRows).toEqual([{ id: attemptId, tries: 1 }]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("D9 hard call-31 DO meter across 2 paid+18 declined lookup, 1 paid+19 malformed ensureSession, payPage, and 15-try alarm", async () => {
+  function attachHard30Meter(object: Instance, onFetchCount: { count: number }) {
+    let total = 0;
+    const sql = object.ctx.storage.sql;
+    const origExec = sql.exec.bind(sql);
+    const origGetAlarm = object.ctx.storage.getAlarm.bind(object.ctx.storage);
+    const origSetAlarm = (object.ctx.storage as unknown as { setAlarm: (at: number) => Promise<void> }).setAlarm.bind(object.ctx.storage);
+    const bump = (label: string) => {
+      total += 1;
+      if (total > 30) throw new Error(`hard_30_limit_exceeded_at_${total}:${label}`);
+    };
+    sql.exec = ((q: string, ...b: unknown[]) => { bump("sql"); return origExec(q, ...b); }) as typeof sql.exec;
+    object.ctx.storage.getAlarm = () => { bump("getAlarm"); return origGetAlarm(); };
+    (object.ctx.storage as unknown as { setAlarm: (at: number) => Promise<void> }).setAlarm = (at: number) => {
+      bump("setAlarm");
+      return origSetAlarm(at);
+    };
+    return {
+      reset() { total = 0; onFetchCount.count = 0; },
+      used() { return total; },
+      bumpFetch() { bump("fetch"); onFetchCount.count += 1; },
+      restore() {
+        sql.exec = origExec;
+        object.ctx.storage.getAlarm = origGetAlarm;
+        (object.ctx.storage as unknown as { setAlarm: (at: number) => Promise<void> }).setAlarm = origSetAlarm;
+      },
+    };
+  }
+
+  const fetchTracker = { count: 0 };
+  let activeBump: (() => void) | null = null;
+  const originalFetch = globalThis.fetch;
+
+  const site = crypto.randomUUID();
+  const owner = { accountId: "synthetic-owner", siteId: site, siteOrigin: "https://store.example" };
+  const inv1 = await buildAuthorizeNetInvoiceReference(site, "att-2paid");
+  const inv2 = await buildAuthorizeNetInvoiceReference(site, "att-19malf");
+  const inv3 = await buildAuthorizeNetInvoiceReference(site, "att-paypg");
+  const inv4 = await buildAuthorizeNetInvoiceReference(site, "att-15open");
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url !== "https://apitest.authorize.net/xml/v1/request.api") return originalFetch(input, init);
+    activeBump?.();
+    const body = JSON.parse(String(init?.body));
+    if (body.getHostedPaymentPageRequest) {
+      return Response.json({ messages: { resultCode: "Ok" }, token: "tok-refreshed" });
+    }
+    const transId = body.getTransactionDetailsRequest.transId as string;
+    if (transId.startsWith("10")) {
+      return Response.json({
+        messages: { resultCode: "Ok" },
+        transaction: { transId, responseCode: 1, transactionStatus: "settledSuccessfully", authAmount: "12.00", settleAmount: "12.00", order: { invoiceNumber: inv1 } },
+      });
+    }
+    if (transId.startsWith("11")) {
+      return Response.json({
+        messages: { resultCode: "Ok" },
+        transaction: { transId, responseCode: 2, transactionStatus: "declined", authAmount: "12.00", settleAmount: "0.00", order: { invoiceNumber: inv1 } },
+      });
+    }
+    if (transId === "200") {
+      return Response.json({
+        messages: { resultCode: "Ok" },
+        transaction: { transId, responseCode: 1, transactionStatus: "settledSuccessfully", authAmount: "12.00", settleAmount: "12.00", order: { invoiceNumber: inv2 } },
+      });
+    }
+    if (transId.startsWith("21")) {
+      return Response.json({
+        messages: { resultCode: "Ok" },
+        transaction: { transId, responseCode: 2, transactionStatus: "settlementError", authAmount: "12.00", settleAmount: "0.00", order: { invoiceNumber: inv2 } },
+      });
+    }
+    if (transId.startsWith("30")) {
+      return Response.json({
+        messages: { resultCode: "Ok" },
+        transaction: { transId, responseCode: 2, transactionStatus: "declined", authAmount: "12.00", settleAmount: "0.00", order: { invoiceNumber: inv3 } },
+      });
+    }
+    return Response.json({
+      messages: { resultCode: "Ok" },
+      transaction: { transId, responseCode: 1, transactionStatus: "settledSuccessfully", authAmount: "12.00", settleAmount: "12.00", order: { invoiceNumber: inv4 } },
+    });
+  }) as typeof fetch;
+
+  try {
+    const stub = env.PAYMENT_CONNECTIONS.getByName(JSON.stringify(["test", site]));
+    const res = await asAuthorizeNet(stub, async object => {
+      const sql = object.ctx.storage.sql;
+      const nowSec = Math.floor(Date.now() / 1000);
+      sql.exec("INSERT INTO connection_state (id,value) VALUES (1,?)", JSON.stringify({
+        bindingRef, owner, mode: "test", providerId: "authorize_net", startedAt: Date.now(), stripeAccountId: null, authorizeNetMerchantId: "synthetic-merchant",
+      }));
+      const makeRec = (id: string, txIds: string[], tokenAtOffset = 0, extra: Record<string, unknown> = {}) => ({
+        token: "t0", transactionId: txIds.at(-1) ?? null, transactionIds: txIds, createdAt: nowSec - 1000, expiresAt: nowSec + 1800,
+        tokenAt: nowSec + tokenAtOffset, bindingRef, siteId: site, amountMinor: "1200", currency: "USD",
+        sessionId: `${"0123456789abcdef".repeat(2)}.${id}`,
+        returnUrl: "https://store.example/checkout/success", cancelUrl: "https://store.example/checkout",
+        ...extra,
+      });
+
+      // 1) lookup with 2 paid + 18 declined
+      const tx1 = ["101", "102", ...Array.from({ length: 18 }, (_, i) => String(1100 + i))];
+      sql.exec("INSERT INTO authorize_net_attempts (attempt_id,value) VALUES (?,?)", "att-2paid", JSON.stringify(makeRec("att-2paid", tx1)));
+
+      // 2) ensureSession with 1 paid + 19 settlementError/malformed
+      const tx2 = ["200", ...Array.from({ length: 19 }, (_, i) => String(2100 + i))];
+      sql.exec("INSERT INTO authorize_net_attempts (attempt_id,value) VALUES (?,?)", "att-19malf", JSON.stringify(makeRec("att-19malf", tx2)));
+
+      // 3) payPage with 19 declined + expired token
+      const tx3 = Array.from({ length: 19 }, (_, i) => String(3000 + i));
+      sql.exec("INSERT INTO authorize_net_attempts (attempt_id,value) VALUES (?,?)", "att-paypg", JSON.stringify(makeRec("att-paypg", tx3, -950)));
+
+      const meter = attachHard30Meter(object, fetchTracker);
+      activeBump = () => meter.bumpFetch();
+
+      meter.reset();
+      const r1 = await object.lookup(owner, { ...request, attemptId: "att-2paid" });
+      const u1 = meter.used();
+
+      meter.reset();
+      const r2 = await (object as unknown as { ensureSession(p: unknown, r: unknown): Promise<{ outcome: string }> }).ensureSession(owner, { ...request, attemptId: "att-19malf" });
+      const u2 = meter.used();
+      meter.restore();
+      const openRowsAfterEnsure = sql.exec("SELECT attempt_id FROM authorize_net_open_tries WHERE attempt_id='att-19malf'").toArray();
+      const alarmAfterEnsure = await object.ctx.storage.getAlarm();
+
+      // Re-attach meter for payPage
+      const meter2 = attachHard30Meter(object, fetchTracker);
+      activeBump = () => meter2.bumpFetch();
+      meter2.reset();
+      const r3 = await object.authorizeNetPayPage(site, `${"0123456789abcdef".repeat(2)}.att-paypg`);
+      const u3 = meter2.used();
+      meter2.restore();
+
+      // 4) alarm on 1 attempt with 15 open tries where >=1 settles paid
+      sql.exec("DELETE FROM authorize_net_open_tries");
+      sql.exec("UPDATE authorize_net_attempts SET value=? WHERE attempt_id='att-2paid'", JSON.stringify(makeRec("att-2paid", tx1, 0, { paidId: "101", alsoPaid: ["102"] })));
+      sql.exec("UPDATE authorize_net_attempts SET value=? WHERE attempt_id='att-19malf'", JSON.stringify(makeRec("att-19malf", tx2, 0, { paidId: "200" })));
+      const tx4 = ["400", ...Array.from({ length: 15 }, (_, i) => String(4100 + i))];
+      sql.exec("INSERT INTO authorize_net_attempts (attempt_id,value) VALUES (?,?)", "att-15open", JSON.stringify(makeRec("att-15open", tx4, 0, { paidId: "400" })));
+      sql.exec("INSERT INTO authorize_net_open_tries (attempt_id,site_id,next_at,tries,owner_account) VALUES (?,?,?,?,?)", "att-15open", site, 0, 0, owner.accountId);
+
+      const meter3 = attachHard30Meter(object, fetchTracker);
+      activeBump = () => meter3.bumpFetch();
+      meter3.reset();
+      await object.alarm();
+      const u4 = meter3.used();
+      meter3.restore();
+      const alarmAfterTick = await object.ctx.storage.getAlarm();
+      const att4After = JSON.parse(String(sql.exec("SELECT value FROM authorize_net_attempts WHERE attempt_id='att-15open'").toArray()[0].value));
+      return { r1, u1, r2, u2, openRowsAfterEnsure, alarmAfterEnsure, r3, u3, u4, alarmAfterTick, att4After };
+    });
+
+    expect(res.r1).toMatchObject({ outcome: "paid", paymentId: "101" });
+    expect(res.u1).toBeLessThanOrEqual(30);
+    expect(res.r2).toMatchObject({ outcome: "paid", paymentId: "200" });
+    expect(res.u2).toBeLessThanOrEqual(30);
+    expect(res.openRowsAfterEnsure).toHaveLength(1);
+    expect(typeof res.alarmAfterEnsure).toBe("number");
+    expect(res.r3).toEqual({ action: "post", hostedUrl: "https://test.authorize.net/payment/payment", token: "tok-refreshed" });
+    expect(res.u3).toBeLessThanOrEqual(30);
+    expect(res.u4).toBeLessThanOrEqual(30);
+    expect(res.att4After.alsoPaid.length).toBeGreaterThanOrEqual(1);
+    expect(typeof res.alarmAfterTick).toBe("number");
+  } finally {
+    activeBump = null;
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("D8/D10 backoff-respecting pendingPaidTwice retry and orphaned connection cleanup prevent 1s alarm spin", async () => {
+  const { siteId, owner, stub } = await store(["101", "102"]);
+  const res = await asAuthorizeNet(stub, async object => {
+    const sql = object.ctx.storage.sql;
+    const rec = JSON.parse(String(sql.exec("SELECT value FROM authorize_net_attempts WHERE attempt_id=?", attemptId).toArray()[0].value));
+    const futureNextAt = Date.now() + 600_000;
+    // Tracked in authorize_net_open_tries with future backoff + pendingPaidTwice -> scheduleAlarm MUST respect futureNextAt (not 1s!)
+    // and alarm() MUST NOT re-select it with tries: 0 before futureNextAt.
+    sql.exec("UPDATE authorize_net_attempts SET value=? WHERE attempt_id=?", JSON.stringify({
+      ...rec, paidId: "101", alsoPaid: ["102"], pendingPaidTwice: ["102"],
+    }), attemptId);
+    sql.exec("INSERT INTO authorize_net_open_tries (attempt_id,site_id,next_at,tries,owner_account) VALUES (?,?,?,?,?)",
+      attemptId, siteId, futureNextAt, 2, owner.accountId);
+
+    await object.alarm();
+    const alarmWhileBackedOff = await object.ctx.storage.getAlarm();
+    const rowWhileBackedOff = sql.exec("SELECT tries, next_at AS nextAt FROM authorize_net_open_tries WHERE attempt_id=?", attemptId).toArray()[0];
+
+    // Now disconnect/replace connection -> orphaned pendingPaidTwice is cleared so alarm stops spinning.
+    sql.exec("DELETE FROM connection_state");
+    sql.exec("UPDATE authorize_net_open_tries SET next_at=0 WHERE attempt_id=?", attemptId);
+    await (object.ctx.storage as unknown as { deleteAlarm(): Promise<void> }).deleteAlarm();
+    await object.alarm();
+    const alarmAfterDisconnect = await object.ctx.storage.getAlarm();
+    const openAfterDisconnect = sql.exec("SELECT attempt_id FROM authorize_net_open_tries").toArray();
+    const recAfterDisconnect = JSON.parse(String(sql.exec("SELECT value FROM authorize_net_attempts WHERE attempt_id=?", attemptId).toArray()[0].value));
+    return { futureNextAt, alarmWhileBackedOff, rowWhileBackedOff, alarmAfterDisconnect, openAfterDisconnect, recAfterDisconnect };
+  });
+
+  expect(res.alarmWhileBackedOff).toBe(res.futureNextAt);
+  expect(res.rowWhileBackedOff).toEqual({ tries: 2, nextAt: res.futureNextAt });
+  expect(res.alarmAfterDisconnect).toBeNull();
+  expect(res.openAfterDisconnect).toHaveLength(0);
+  expect(res.recAfterDisconnect.pendingPaidTwice).toBeUndefined();
+});

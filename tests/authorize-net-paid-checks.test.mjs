@@ -25,7 +25,7 @@ const payment = {
 };
 const identity = await buildAuthorizeNetInvoiceReference(siteId, payment.attemptId);
 const paidTry = { responseCode: 1, transactionStatus: "settledSuccessfully", authAmount: "12.00", settleAmount: "12.00" };
-const declinedTry = { responseCode: 2, transactionStatus: "declined", authAmount: "12.00", settleAmount: "12.00" };
+const declinedTry = { responseCode: 2, transactionStatus: "declined", authAmount: "12.00", settleAmount: "0.00" };
 
 function harness() {
   const records = new Map();
@@ -83,7 +83,7 @@ test("G1-03: a try for another amount or checkout never hides the paid one, whic
 test("G1-03: a mismatched try refuses the checkout only when no other try decides it", async () => {
   const { transactions, port } = harness();
   await port.ensureSession(payment);
-  transactions[201] = { ...declinedTry, authAmount: "4.00", settleAmount: "4.00" };
+  transactions[201] = { ...declinedTry, authAmount: "4.00", settleAmount: "0.00" };
   port.recordTransaction(payment.attemptId, "201");
   await assert.rejects(port.lookup(payment), /amount_or_currency_mismatch/);
   // A try that can't be read yet might still be the payment: the checkout is undecided, not refused.
@@ -91,11 +91,13 @@ test("G1-03: a mismatched try refuses the checkout only when no other try decide
   assert.deepEqual(await port.lookup(payment), { outcome: "unknown" });
   transactions[202] = declinedTry;
   await assert.rejects(port.lookup(payment), /amount_or_currency_mismatch/);
-  transactions[202] = paidTry;
-  assert.equal((await port.lookup(payment)).paymentId, "202");
+  // A definitive decline is terminal, so a shopper retry arrives as a new transaction ID.
+  transactions[203] = paidTry;
+  port.recordTransaction(payment.attemptId, "203");
+  assert.equal((await port.lookup(payment)).paymentId, "203");
 });
 
-test("G1-14: the first proven paid try is kept for good, however many tries come after it", async () => {
+test("G1-14: the first proven paid try is kept for good, however many resolved tries come after it", async () => {
   const { records, state, transactions, port } = harness();
   await port.ensureSession(payment);
   transactions[301] = paidTry;
@@ -104,6 +106,7 @@ test("G1-14: the first proven paid try is kept for good, however many tries come
   for (let id = 400; id < 430; id++) {
     transactions[id] = declinedTry;
     port.recordTransaction(payment.attemptId, String(id));
+    if ((id - 399) % 10 === 0) await port.recheck(payment.attemptId);
   }
   assert.equal(records.get(payment.attemptId).transactionIds.includes("301"), false);
   state.reads = [];
@@ -197,11 +200,17 @@ test("a partial capture stays unconfirmed, then a full payment settles it once",
   assert.equal((await port.lookup(payment)).outcome, "unknown");
   assert.deepEqual(state.reads, ["901"]);
   assert.equal(records.get(payment.attemptId).paidId, undefined);
-  // Once a full payment is counted, the same short capture is settled once and is not a second payment.
+  // Once a full payment is counted, an interim capturedPendingSettlement partial stays open
+  // until batch settlement (settledSuccessfully), when it is settled once and not refetched.
   transactions[902] = paidTry;
   port.recordTransaction(payment.attemptId, "902");
   assert.equal((await port.lookup(payment)).paymentId, "902");
   assert.equal(records.get(payment.attemptId).alsoPaid, undefined);
+  assert.equal(records.get(payment.attemptId).settled, undefined);
+  transactions[901] = {
+    ...paidTry, transactionType: "priorAuthCaptureTransaction", transactionStatus: "settledSuccessfully", settleAmount: "6.00",
+  };
+  assert.equal(await port.recheck(payment.attemptId), true);
   assert.deepEqual(records.get(payment.attemptId).settled, ["901"]);
   const readsAfter = state.reads.length;
   await port.checkLateTry(payment.attemptId, "901");
@@ -382,8 +391,8 @@ test("concurrency guards: lookup never reports expired-unpaid or open over a mid
   let clock = 1_800_000_000_000 + 2_200_000; // past expiresAt (1860s) and initial settle margin (900+300=1200s)
   const records = new Map();
   const transactions = {
-    101: { responseCode: 2, transactionStatus: "declined" },
-    102: { responseCode: 1, transactionStatus: "settledSuccessfully" },
+    101: { responseCode: 2, transactionStatus: "declined", settleAmount: "0.00" },
+    102: { responseCode: 1, transactionStatus: "settledSuccessfully", settleAmount: "12.00" },
   };
   let onGetTx = null;
   const gateway = createAuthorizeNetGateway({
@@ -420,7 +429,9 @@ test("concurrency guards: lookup never reports expired-unpaid or open over a mid
     }
   };
   const first = await port.lookup(payment);
-  assert.equal(first.outcome, "unknown", "mid-flight new transaction fails closed as unknown instead of expired-unpaid");
+  // D7: concurrent delta "102" arrived mid-flight and is scanned inline within budget -> "paid" (never expired-unpaid).
+  assert.equal(first.outcome, "paid");
+  assert.equal(first.paymentId, "102");
   onGetTx = null;
   const second = await port.lookup(payment);
   assert.equal(second.outcome, "paid");
@@ -468,9 +479,7 @@ test("concurrency guards: payPage redirects back and never renders a card form w
   transactions[102] = paidTry;
   port.recordTransaction(payment.attemptId, "101");
 
-  // Case 1: New transaction arrives while payPage is fetching unpaid try 101 -> redirect back, never post.
-  const origLookup = await port.lookup(payment);
-  assert.equal(origLookup.outcome, "open");
+  // Case 1: New transaction arrives while payPage is fetching uninspected unpaid try 101 -> redirect back, never post.
   let once = false;
   const gwWait = createAuthorizeNetGateway({
     ...credentials,
