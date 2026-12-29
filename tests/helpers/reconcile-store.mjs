@@ -4,6 +4,7 @@ import { reconcile } from "../../src/direct/reconcile.ts";
 import { acknowledge, createDirectService } from "../../src/direct/service.ts";
 import { keyBinding } from "../../src/direct/keys.ts";
 import { createStripeClient } from "../../src/direct/stripe.ts";
+import { BRIDGE_LIMIT, createBridgeMeter, meterService } from "./bridge-meter.mjs";
 import { fakeAnet, LOGIN, MERCHANT, SIGNATURE_KEY, TRANSACTION_KEY } from "./fake-anet.ts";
 import { fakeCursors, fakeRows } from "./fake-rows.mjs";
 import { ACCOUNT, fakeStripe, TEST_KEY } from "./fake-stripe.ts";
@@ -33,18 +34,32 @@ export async function reconcileStore(provider, { siteUrl = "https://shop.example
   const parts = (wrap = {}) => ({ storage: wrap.storage ?? storage, fetch: wrap.fetch ?? fake.fetch });
   const service = wrap => {
     const { storage: from, fetch } = parts(wrap);
-    const options = { storage: from, ring, now, newId, keys: settings.keys };
-    return isStripe ? createDirectService({ ...options, stripe: createStripeClient(fetch, TEST_KEY) })
-      : createAnetService({ ...options, anet: createAnetClient(fetch, settings.keys) });
+    return meterService(
+      ({ storage: meteredStorage, fetch: meteredFetch }) => {
+        const options = { storage: meteredStorage, ring, now, newId, keys: settings.keys };
+        return isStripe
+          ? createDirectService({ ...options, stripe: createStripeClient(meteredFetch, TEST_KEY) })
+          : createAnetService({ ...options, anet: createAnetClient(meteredFetch, settings.keys) });
+      },
+      { storage: from, fetch, initialCalls: 2, limit: BRIDGE_LIMIT },
+    );
   };
   async function tick(wrap) {
     const { storage: from, fetch } = parts(wrap);
+    const outer = createBridgeMeter(BRIDGE_LIMIT, 2);
     const budget = createBudget();
     // The route reads the keys and the proof key first.
     await budget.counted(async () => {})(); await budget.counted(async () => {})();
     return reconcile({
-      budget, storage: budget.storage(from), fetch: budget.fetch(fetch), ring, keys: settings.keys, siteUrl, now, newId,
-      saveWebhook: async webhook => { settings.keys = { ...settings.keys, webhook }; return true; },
+      budget,
+      storage: budget.storage(outer.wrapStorage(from)),
+      fetch: budget.fetch(outer.wrapFn(fetch, "http.fetch")),
+      ring,
+      keys: settings.keys,
+      siteUrl,
+      now,
+      newId,
+      saveWebhook: budget.counted(outer.wrapFn(async webhook => { settings.keys = { ...settings.keys, webhook }; return true; }, "settings.compareAndSet")),
     });
   }
   /** As the store's schedule does: a tick each minute, everything handed out given to Commerce and acknowledged. */

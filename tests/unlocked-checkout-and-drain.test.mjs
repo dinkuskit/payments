@@ -9,6 +9,7 @@ import { createDirectService } from "../src/direct/service.ts";
 import { createStripeClient } from "../src/direct/stripe.ts";
 import { reconcile } from "../src/direct/reconcile.ts";
 import { createBudget } from "../src/direct/budget.ts";
+import { bridgeMeter, meterService } from "./helpers/bridge-meter.mjs";
 import { fakeCursors, fakeRows } from "./helpers/fake-rows.mjs";
 import { anetInput, fakeAnet, LOGIN, MERCHANT, OTHER_MERCHANT, SIGNATURE_KEY, TRANSACTION_KEY } from "./helpers/fake-anet.ts";
 import { ACCOUNT, fakeStripe, joined, OTHER_ACCOUNT, OTHER_TEST_KEY, startInput, stripeEvent, TEST_KEY } from "./helpers/fake-stripe.ts";
@@ -64,10 +65,13 @@ function makeStripeFixture() {
   const rows = { attempts: fakeRows(), ledger: fakeRows(), operations: fakeRows(), cursors: fakeCursors() };
   const storage = Object.fromEntries(Object.entries(rows).map(([k, v]) => [k, v.rows]));
   let owners = 0;
-  const service = createDirectService({
-    storage, ring, now: () => at.now, newId: () => `w-${++owners}`, stripe: createStripeClient(stripe.fetch, TEST_KEY),
-    keys: { provider: "stripe", key: TEST_KEY, mode: "test", accountId: ACCOUNT, ready: true, webhook: null, binding: "" },
-  });
+  const service = meterService(
+    ({ storage: meteredStorage, fetch: meteredFetch }) => createDirectService({
+      storage: meteredStorage, ring, now: () => at.now, newId: () => `w-${++owners}`, stripe: createStripeClient(meteredFetch, TEST_KEY),
+      keys: { provider: "stripe", key: TEST_KEY, mode: "test", accountId: ACCOUNT, ready: true, webhook: null, binding: "" },
+    }),
+    { storage, fetch: stripe.fetch, initialCalls: 2 },
+  );
   return { at, stripe, expired, rows, storage, service, saved: k => [...rows[k].saved.values()] };
 }
 
@@ -79,11 +83,14 @@ function makeAnetFixture({ clientKey = "demo-public-client-key-01" } = {}) {
   const storage = Object.fromEntries(Object.entries(rows).map(([k, v]) => [k, v.rows]));
   let savedClientKey = null;
   let owners = 0;
-  const make = (keysOverride = {}) => createAnetService({
-    storage, ring, now: () => at.now, newId: () => `w-${++owners}`, anet: createAnetClient(anet.fetch, { mode: "test", ...anetSecrets }),
-    keys: { provider: "authorize_net", mode: "test", merchantId: MERCHANT, ...anetSecrets, ready: true, webhook: null, binding: "", clientKey, ...keysOverride },
-    onSaveClientKey: async k => { savedClientKey = k; },
-  });
+  const make = (keysOverride = {}) => meterService(
+    ({ storage: meteredStorage, fetch: meteredFetch }) => createAnetService({
+      storage: meteredStorage, ring, now: () => at.now, newId: () => `w-${++owners}`, anet: createAnetClient(meteredFetch, { mode: "test", ...anetSecrets }),
+      keys: { provider: "authorize_net", mode: "test", merchantId: MERCHANT, ...anetSecrets, ready: true, webhook: null, binding: "", clientKey, ...keysOverride },
+      onSaveClientKey: async k => { savedClientKey = k; },
+    }),
+    { storage, fetch: anet.fetch, initialCalls: 2 },
+  );
   return { at, anet, rows, storage, make, service: make(), savedClientKey: () => savedClientKey, saved: k => [...rows[k].saved.values()] };
 }
 
@@ -341,13 +348,16 @@ test("D18: switching provider retains outgoing key with open work, auto-retires 
   };
 
   // Connect Stripe first & leave one open attempt for Stripe account.
-  await directScreen(ctx, { type: "form_submit", action_id: "save_stripe_key", values: { stripeKey: TEST_KEY } });
+  await directScreen(bridgeMeter(ctx).ctx, { type: "form_submit", action_id: "save_stripe_key", values: { stripeKey: TEST_KEY } });
   const stripeKey = (await readProviderKeys(settings)).active;
-  const stripeSvc = createDirectService({ storage, ring, now: () => NOW, keys: stripeKey, stripe: createStripeClient(stripe.fetch, TEST_KEY) });
+  const stripeSvc = meterService(
+    ({ storage: meteredStorage, fetch: meteredFetch }) => createDirectService({ storage: meteredStorage, ring, now: () => NOW, keys: stripeKey, stripe: createStripeClient(meteredFetch, TEST_KEY) }),
+    { storage, fetch: stripe.fetch, initialCalls: 2 },
+  );
   await stripeSvc.start(startInput());
 
   // Switch straight to Authorize.net -> outgoing Stripe key moves into `draining` and webhook is preserved!
-  const screenAfterSwitch = await directScreen(ctx, {
+  const screenAfterSwitch = await directScreen(bridgeMeter(ctx).ctx, {
     type: "form_submit", action_id: "save_authorize_net",
     values: { mode: "test", ...anetSecrets },
   });
@@ -372,7 +382,7 @@ test("D18: switching provider retains outgoing key with open work, auto-retires 
 
   // Explicit Remove draining key override removes it & deletes its webhook.
   const prefix = afterSwitch.draining[0].binding.slice(0, 16);
-  await directScreen(ctx, { type: "block_action", action_id: `remove_draining:${prefix}` });
+  await directScreen(bridgeMeter(ctx).ctx, { type: "block_action", action_id: `remove_draining:${prefix}` });
   const afterRemove = await readProviderKeys(settings);
   assert.equal(afterRemove.draining.length, 0);
   assert.equal(stripe.webhooks.length, 0);
@@ -432,7 +442,7 @@ test("D18 regression: 5th draining account is refused before dropping any retain
   const svc5 = createDirectService({ storage, ring, now: () => NOW, keys: k5, stripe: createStripeClient(stripe.fetch, k5.key) });
   await svc5.start(startInput({ merchantAccountId: k5.accountId }));
   const ctx = { settings, storage, site: { url: "https://shop.example" }, http: { fetch: stripe.fetch } };
-  const screen = await directScreen(ctx, { type: "form_submit", action_id: "save_stripe_key", values: { stripeKey: k6.key } });
+  const screen = await directScreen(bridgeMeter(ctx).ctx, { type: "form_submit", action_id: "save_stripe_key", values: { stripeKey: k6.key } });
   assert.match(JSON.stringify(screen), /Too many draining accounts/);
   const after = await readProviderKeys(settings);
   assert.equal(after.active.accountId, k5.accountId, "active must stay k5");
@@ -494,18 +504,18 @@ test("D18 regression: promoting a draining Stripe account preserves its pasted w
   const ctx = { settings, storage, site: { url: "http://localhost:4321" }, http: { fetch: stripe.fetch } };
 
   // Connect on localhost with a pasted webhook secret, leave an open attempt, then disconnect so the key drains.
-  await directScreen(ctx, { type: "form_submit", action_id: "save_stripe_key", values: { stripeKey: TEST_KEY, webhookSecret: pastedSecret } });
+  await directScreen(bridgeMeter(ctx).ctx, { type: "form_submit", action_id: "save_stripe_key", values: { stripeKey: TEST_KEY, webhookSecret: pastedSecret } });
   const initial = await readProviderKeys(settings);
   assert.deepEqual(initial.active.webhook, { secret: pastedSecret, endpointId: null, url: null });
   const svc = createDirectService({ storage, ring, now: () => NOW, keys: initial.active, stripe: createStripeClient(stripe.fetch, TEST_KEY) });
   await svc.start(startInput());
-  await directScreen(ctx, { type: "block_action", action_id: "disconnect_stripe_anyway" });
+  await directScreen(bridgeMeter(ctx).ctx, { type: "block_action", action_id: "disconnect_stripe_anyway" });
   const draining = await readProviderKeys(settings);
   assert.deepEqual([draining.state, draining.active, draining.draining.length], ["draining", null, 1]);
   assert.equal(draining.draining[0].webhook.secret, pastedSecret);
 
   // Reconnect the same key WITHOUT repasting the optional secret: promotion must keep the retained webhook secret!
-  await directScreen(ctx, { type: "form_submit", action_id: "save_stripe_key", values: { stripeKey: TEST_KEY } });
+  await directScreen(bridgeMeter(ctx).ctx, { type: "form_submit", action_id: "save_stripe_key", values: { stripeKey: TEST_KEY } });
   const promoted = await readProviderKeys(settings);
   assert.deepEqual([promoted.state, promoted.draining.length], ["saved", 0]);
   assert.deepEqual(promoted.active.webhook, { secret: pastedSecret, endpointId: null, url: null });
