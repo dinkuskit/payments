@@ -1603,3 +1603,157 @@ test("regression: take() makes bounded prefix progress across all 32 populated :
   assert.equal((await f3.storage.attempts.get("attempt-fresh-32-pay")).paymentId, tailPay3.transId);
   assert.ok(f3.saved("ledger").some(r => r.providerOpId === tailPay3.transId && r.operationType === "capture"));
 });
+
+test("D25: protected 32-bucket closure prefix persists skip progress across ticks without repeating evaluated buckets and reaches provider-list discovery", async () => {
+  const refBucket = key => [...key].reduce((h, c) => Math.imul(h ^ c.charCodeAt(0), 16777619), 2166136261) & 31;
+  const f = await reconcileStore("authorize_net");
+  const cursorId = `authorize_net:${MERCHANT}:test`;
+
+  // Instrument cursor reads to record which reference buckets are read on each tick.
+  const bucketReadsByTick = [];
+  let currentTickBuckets = [];
+  const origGetVersioned = f.storage.cursors.getVersioned.bind(f.storage.cursors);
+  f.storage.cursors.getVersioned = async id => {
+    if (id.startsWith(`${cursorId}:r:`)) currentTickBuckets.push(Number(id.slice(`${cursorId}:r:`.length)));
+    return origGetVersioned(id);
+  };
+  const meter = meteredReconcile(f);
+
+  const startTime = f.at.now;
+  // Create 32 overdue open attempts spanning all 32 distinct reference buckets (0..31).
+  const protectedByBucket = new Map();
+  let seq = 1;
+  while (protectedByBucket.size < 32) {
+    const attemptId = `attempt-prot-${seq}`;
+    await f.service().start(anetInput({ orderId: `order:prot-${seq}` }, { attemptId }));
+    const row = f.rows.attempts.saved.get(attemptId);
+    const b = refBucket(row.invoiceRef);
+    if (protectedByBucket.has(b)) {
+      f.rows.attempts.saved.delete(attemptId);
+    } else {
+      protectedByBucket.set(b, attemptId);
+      // Place all 32 protected attempts strictly at the front of the closure page in bucket order,
+      // matching real `overdueAt` (> now, <= pass.at + OVERDUE_MS) so only sweep closure evaluates them.
+      row.dueAt = new Date(startTime + 6 * HOUR + b * 1000).toISOString();
+      await f.storage.cursors.compareAndSet(`${cursorId}:r:${b}`, null, {
+        value: JSON.stringify({ m: { [`r:${row.invoiceRef}`]: 1 } }),
+        updatedAt: new Date(startTime).toISOString(),
+      });
+    }
+    seq += 1;
+  }
+
+  // Add an unprotected overdue attempt after the 32 protected ones on the same closure page.
+  await f.service().start(anetInput({ orderId: "order:close-tail" }, { attemptId: "attempt-close-tail" }));
+  const tailRow = f.rows.attempts.saved.get("attempt-close-tail");
+  tailRow.dueAt = new Date(startTime + 6 * HOUR + 60_000).toISOString();
+
+  // Advance clock past settlement window so all 33 attempts are eligible for closure.
+  f.at.now = startTime + 45 * MINUTE;
+  const passAt = f.at.now;
+
+  // Create a fresh attempt (not overdue) whose payment sits in Authorize.net's unsettled list,
+  // discoverable only once closure completes and a fresh sweep pass runs provider-list discovery.
+  await f.service().start(anetInput({ orderId: "order:discover-after-close" }, { attemptId: "attempt-discover-after-close" }));
+  const discoverRow = f.rows.attempts.saved.get("attempt-discover-after-close");
+  discoverRow.dueAt = new Date(f.at.now + HOUR).toISOString();
+  const discoveredTx = f.fake.add({
+    transId: "60089990901", status: "capturedPendingSettlement", code: 1, amount: 2500, invoice: discoverRow.invoiceRef,
+  });
+
+  // Seed cursor in stage="close" with all 32 spill buckets marked active (bm = -1).
+  await f.storage.cursors.compareAndSet(cursorId, null, {
+    value: JSON.stringify({
+      v: 2, turn: 0, events: null,
+      sweep: {
+        v: 2, since: startTime - DAY, settledTo: passAt, discoverTo: passAt, cuts: 0, seen: [], returnedRescanned: true, waiting: [],
+        spill: { m: [0, 0, 0, 0, 0, 0], g: [0, 0, 0, 0, 0, 0], gs: [0, 0, 0], bm: -1, u: [] },
+        pass: { at: passAt, stage: "close", page: 1, whole: true, queue: [], until: passAt, last: true, cut: false },
+        scan: { at: passAt, from: null, queue: [], page: 1 },
+        health: { status: "active", at: passAt, next: passAt + DAY },
+      },
+    }),
+    updatedAt: new Date(passAt).toISOString(),
+  });
+
+  const closeSkipLengths = [];
+  let closureCompletedAtTick = -1;
+  let providerListStarted = false;
+  for (let i = 0; i < 15; i += 1) {
+    currentTickBuckets = [];
+    const res = await meter.tick();
+    assert.equal(res.status, "ok");
+    bucketReadsByTick.push(currentTickBuckets);
+    if (res.proofs.length) await acknowledge(f.storage, { ledgerIds: res.proofs.map(p => p.ledgerId) }, f.at.now);
+    const sw = JSON.parse((await f.storage.cursors.getVersioned(cursorId)).value.value).sweep;
+    if (closureCompletedAtTick < 0) {
+      if (sw.pass?.stage === "close") closeSkipLengths.push(sw.pass.skip?.length ?? 0);
+      else closureCompletedAtTick = i;
+    }
+    if (f.fake.requests.some(r => r.name === "getUnsettledTransactionListRequest")) providerListStarted = true;
+    if (closureCompletedAtTick >= 0 && (await f.storage.attempts.get("attempt-discover-after-close")).status === "paid") break;
+    f.at.now += MINUTE;
+  }
+
+  assert.ok(closeSkipLengths.length >= 1 && closeSkipLengths[0] > 0 && closeSkipLengths[0] < 32,
+    `first closure tick must persist partial evaluated prefix (got ${JSON.stringify(closeSkipLengths)})`);
+  assert.ok(closureCompletedAtTick >= 1 && closureCompletedAtTick <= 4,
+    `32-bucket protected closure must finish within 2-5 ticks (finished at tick ${closureCompletedAtTick})`);
+  // Verify Tick 2 did NOT repeat any bucket already evaluated on Tick 1 during closure.
+  const tick1Buckets = new Set(bucketReadsByTick[0]);
+  assert.ok(tick1Buckets.size >= 15 && tick1Buckets.size < 32, `tick 1 should read a bounded prefix of buckets (got ${tick1Buckets.size})`);
+  const repeatedOnTick2 = bucketReadsByTick[1].filter(b => tick1Buckets.has(b));
+  // At most 1 bucket overlap is possible if the unprotected tail row happened to hash into a tick-1 bucket.
+  const tailBucket = refBucket(tailRow.invoiceRef);
+  assert.deepEqual(repeatedOnTick2.filter(b => b !== tailBucket), [],
+    `tick 2 must not re-read already-evaluated protected buckets (tick1=${JSON.stringify([...tick1Buckets])}, tick2=${JSON.stringify(bucketReadsByTick[1])})`);
+
+  // All 32 protected attempts remain open; unprotected tail attempt is closed.
+  for (const attemptId of protectedByBucket.values()) {
+    assert.equal((await f.storage.attempts.get(attemptId)).status, "open", `protected ${attemptId} must stay open`);
+  }
+  assert.equal((await f.storage.attempts.get("attempt-close-tail")).status, "expired", "unprotected tail attempt must be closed");
+
+  // Provider-list discovery ran after closure and found the fresh payment.
+  assert.equal(providerListStarted, true, "subsequent sweep pass must reach provider-list discovery");
+  const discovered = await f.storage.attempts.get("attempt-discover-after-close");
+  assert.deepEqual([discovered.status, discovered.paymentId], ["paid", discoveredTx.transId]);
+  assert.ok(f.saved("ledger").some(r => r.providerOpId === discoveredTx.transId && r.operationType === "capture"));
+});
+
+test("D25: repeated AcceptUI cancellation preserves expired-unpaid while Stripe never-created cancellation stays not-created", async () => {
+  // AcceptUI: sessionUrl is deliberately null; first AND repeated cancel must both return expired-unpaid.
+  const ui = await anetDirect();
+  await ui.service.start({ ...anetInput({ orderId: "order:ui-repeat-cancel" }, { attemptId: "attempt-ui-repeat-cancel" }), flow: "accept_ui" });
+  const uiRow0 = await ui.storage.attempts.get("attempt-ui-repeat-cancel");
+  assert.deepEqual([uiRow0.flow, uiRow0.sessionUrl], ["accept_ui", null]);
+
+  const uiFirst = await ui.service.cancel("attempt-ui-repeat-cancel");
+  assert.deepEqual([uiFirst.outcome, uiFirst.cancelOutcome, uiFirst.more], ["expired-unpaid", "expired-unpaid", false]);
+  const uiSecond = await ui.service.cancel("attempt-ui-repeat-cancel");
+  assert.deepEqual([uiSecond.outcome, uiSecond.cancelOutcome, uiSecond.more], ["expired-unpaid", "expired-unpaid", false]);
+  const uiThird = await ui.service.cancel("attempt-ui-repeat-cancel");
+  assert.deepEqual([uiThird.outcome, uiThird.cancelOutcome, uiThird.more], ["expired-unpaid", "expired-unpaid", false]);
+
+  // Stripe never-created (cancelled before send): first and repeated cancel must return not-created.
+  const st = await stripeDirect();
+  st.stripe.before = r => { if (r.path === "/v1/checkout/sessions" && r.method === "POST") throw new Error("offline"); };
+  await st.service.start(startInput({ orderId: "order:st-never-created" }, { attemptId: "attempt-st-never-created" }));
+  st.stripe.before = undefined;
+  const stRow = st.rows.attempts.saved.get("attempt-st-never-created");
+  stRow.sentAt = null;
+  stRow.sessionId = null;
+  stRow.sessionUrl = null;
+  const stFirst = await st.service.cancel("attempt-st-never-created");
+  assert.deepEqual([stFirst.outcome, stFirst.cancelOutcome], ["not-created", "not-created"]);
+  const stSecond = await st.service.cancel("attempt-st-never-created");
+  assert.deepEqual([stSecond.outcome, stSecond.cancelOutcome, stSecond.more], ["not-created", "not-created", false]);
+
+  // Stripe expired attempt with sessionUrl === null (never got a hosted URL): cancel must still return not-created.
+  await st.service.start(startInput({ orderId: "order:st-expired-no-url" }, { attemptId: "attempt-st-expired-no-url" }));
+  const stNoUrl = st.rows.attempts.saved.get("attempt-st-expired-no-url");
+  stNoUrl.status = "expired";
+  stNoUrl.sessionUrl = null;
+  const stNoUrlCancel = await st.service.cancel("attempt-st-expired-no-url");
+  assert.deepEqual([stNoUrlCancel.outcome, stNoUrlCancel.cancelOutcome, stNoUrlCancel.more], ["not-created", "not-created", false]);
+});

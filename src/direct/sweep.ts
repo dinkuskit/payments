@@ -54,11 +54,14 @@ export interface SweepCursor {
 
 const zRing = (): RingMeta => [0, 0, 0, 0, 0, 0];
 const emptySpill = (): SweepSpill => ({ m: zRing(), g: zRing(), gs: [0, 0, 0], bm: 0, u: [] });
-export const newSweepCursor = (now: number): SweepCursor => ({
-  v: SWEEP_VERSION, since: now - FIRST_DAYS * DAY_MS, settledTo: now - FIRST_DAYS * DAY_MS, discoverTo: now - FIRST_DAYS * DAY_MS,
-  cuts: 0, seen: [], returnedRescanned: true, waiting: [], spill: emptySpill(), pass: null,
-  scan: { at: now, from: null, queue: [], page: 1 }, health: null,
-});
+export const newSweepCursor = (now: number): SweepCursor => {
+  const since = now - FIRST_DAYS * DAY_MS;
+  return {
+    v: SWEEP_VERSION, since, settledTo: since, discoverTo: since,
+    cuts: 0, seen: [], returnedRescanned: true, waiting: [], spill: emptySpill(), pass: null,
+    scan: { at: now, from: null, queue: [], page: 1 }, health: null,
+  };
+};
 
 export function problemCode(error: unknown): string {
   return error instanceof StripeError ? error.code : error instanceof AuthorizeNetError ? anetCode(error) : "internal";
@@ -88,7 +91,7 @@ export function createSweep(
     cursor.seen = kept;
     cursor.returnedRescanned = true;
   }
-  const seen = new Set(cursor.seen), DONE_SET = [...DEAD, ...REFUNDED, ...DISPUTED], REFS = ["full_refund", "partial_refund"] as const, DISP = ["dispute_opened", "dispute_won"] as const;
+  const seen = new Set(cursor.seen), DONE_SET = [...DEAD, ...REFUNDED, ...DISPUTED], REFS = LEDGER_KINDS.slice(2, 4), DISP = LEDGER_KINDS.slice(4);
   const isCap = (s: string) => CAPTURED.includes(s), isDisp = (s: string) => DISPUTED.includes(s), isRef = (s: string) => REFUNDED.includes(s);
   const shardKey = (pfx: string, idx: number | string) => `${cursorKey}:${pfx}:${idx}`;
   const bCache = new Map<number, Record<string, number>>();
@@ -175,9 +178,9 @@ export function createSweep(
     }
     onDone?.(next, !items.length);
     ring[3] = ring[3] >= ring[1] ? ring[0] : ring[3] + 1;
-    const minAt = next.length ? Math.min(...next.map(i => i.at)) : now();
-    if (ring[4] && minAt <= now()) tick.more = true;
-    ring[5] = !ring[4] ? 0 : minAt <= now() ? now() : Math.min(minAt, ring[0] === ring[1] ? 9e15 : now() + RETRY_MS);
+    const t = now(), minAt = next.length ? Math.min(...next.map(i => i.at)) : t;
+    if (ring[4] && minAt <= t) tick.more = true;
+    ring[5] = !ring[4] ? 0 : minAt <= t ? t : Math.min(minAt, ring[0] === ring[1] ? 9e15 : t + RETRY_MS);
   }
 
   /** Returns 1 = done, 2 = missing, -1 = failed, 0 = retry. */
@@ -232,12 +235,19 @@ export function createSweep(
     return true;
   }
 
+  const keepSkip = <T>(h: { skip?: string[] }, items: T[], f: (x: T) => string) => {
+    const p = h.skip;
+    if (!p?.length) return new Set<string>();
+    const a = new Set(items.map(f));
+    return new Set(p.filter(k => a.has(k)));
+  };
+  const setSkip = (h: { skip?: string[] }, s: Set<string>) => { if (s.size) h.skip = [...s]; else delete h.skip; };
+
   async function readPage(params: JsonRecord, page: number, settled: boolean, holder: { skip?: string[] }, filter?: (i: JsonRecord) => boolean, save = 0) {
     if (cursor.waiting.length >= MAX_WAITING && !await ensureCapacity()) { tick.more = true; return "pause" as const; }
-    const { items, total } = await anet.transactions(params, page), skip = new Set<string>();
-    if (holder.skip?.length) { const hs = new Set(holder.skip); for (const i of items) { const k = `${String(i.transId)}:${String(i.transactionStatus)}`; if (hs.has(k)) skip.add(k); } }
+    const { items, total } = await anet.transactions(params, page), skip = keepSkip(holder, items, i => `${String(i.transId)}:${String(i.transactionStatus)}`);
     const done = await take(items, settled, skip, filter, save), full = items.length === PAGE;
-    if (!done) { if (skip.size) holder.skip = [...skip]; else delete holder.skip; tick.more = true; return "pause" as const; }
+    if (!done) { setSkip(holder, skip); tick.more = true; return "pause" as const; }
     delete holder.skip;
     return full ? "next" as const : (page - 1) * PAGE + items.length < total ? "short" as const : "done" as const;
   }
@@ -369,23 +379,26 @@ export function createSweep(
       const { items, cursor: rest } = await attempts.query({
         where: { dueAt: { lte: iso(pass.at + OVERDUE_MS) } }, orderBy: { dueAt: "asc" }, limit: 100, ...(pass.after ? { cursor: pass.after } : {}),
       });
+      const skip = keepSkip(pass, items, ({ id }) => id), pause = () => (setSkip(pass, skip), false);
       for (const { data: row } of items) {
-        if (row.status !== "open" || row.sessionId === null || settlesAt(row) > pass.at || Date.parse(row.createdAt) < cursor.since ||
+        const rc = Date.parse(row.createdAt), rs = settlesAt(row);
+        if (skip.has(row.id) || row.status !== "open" || row.sessionId === null || rs > pass.at || rc < cursor.since ||
           row.leaseUntil >= now() || !core.isOurs(row) || traces.has(row.invoiceRef)) continue;
         try {
           const m = await getBucket(refBucket(row.invoiceRef));
-          if (!m) return false;
-          if ((m[`r:${row.invoiceRef}`] ?? 0) > 0) continue;
-        } catch (error) { rethrowBudget(error); return false; }
-        const rc = Date.parse(row.createdAt), rs = settlesAt(row);
+          if (!m) return pause();
+          if ((m[`r:${row.invoiceRef}`] ?? 0) > 0) { skip.add(row.id); continue; }
+        } catch (error) { pause(); rethrowBudget(error); return false; }
         const bu = unrefs.find(w => rc <= w[1] && rs >= w[0] && (!w[2] || row.amountMinor === w[2]));
         const bg = !bu && sp.g[4] > 0 && rc <= sp.gs[1] + CLOCK_MS;
         const rev = bu ? bu[4] : bg ? sp.gs[2] : -1;
         if (rev < 0 || (rev > 0 && now() > rs + DAY_MS)) {
-          if (!budget.room(1)) return false;
-          await tick.close(row, rev > 0);
+          if (!budget.room(1)) return pause();
+          if (await tick.close(row, rev > 0)) continue;
         }
+        skip.add(row.id);
       }
+      delete pass.skip;
       pass.after = rest;
     } while (pass.after);
     return true;

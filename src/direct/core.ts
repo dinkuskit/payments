@@ -42,12 +42,10 @@ export interface SignedEvent {
   proof: SignedFinancialProof;
 }
 
-export const signEvent = async (row: SettlementLedgerRecord, ring: HostProofKeyRing): Promise<SignedEvent> => ({
-  ledgerId: row.id,
-  acknowledged: row.ackedAt !== null,
-  evidence: financialEventEvidence(row),
-  proof: await signFinancialEvent(financialEventEvidence(row), ring),
-});
+export const signEvent = async (row: SettlementLedgerRecord, ring: HostProofKeyRing): Promise<SignedEvent> => {
+  const evidence = financialEventEvidence(row);
+  return { ledgerId: row.id, acknowledged: row.ackedAt !== null, evidence, proof: await signFinancialEvent(evidence, ring) };
+};
 
 export interface AttemptSession {
   sessionId: string;
@@ -306,6 +304,7 @@ export function createDirectCore(
   const withoutProofs = (checked: AttemptResult): AttemptResult =>
     checked.events.length > 0 ? { ...checked, events: [], more: true } : checked;
   const scanCont = (ot?: OrderTotals) => ot && !ot.complete ? { phase: "order_scan" as const, orderScan: ot.scan } : null;
+  const isClosed = (s: DirectAttemptStatus) => s === "expired" || s === "not_created";
   async function beginCancel<R extends AttemptResult & { cancelOutcome: "expired-unpaid" | "not-created" | "in_flight" | "held" | "paid-observed" }>(
     attemptId: unknown,
     onPaid: (held: DirectAttemptRecord) => Promise<AttemptResult>,
@@ -316,16 +315,18 @@ export function createDirectCore(
     assertBinding(row);
     const held = await claim(attempts, row.id);
     if (!held) return { ...unk(row), cancelOutcome: "in_flight" } as R;
+    const cr = { cancelRequested: true };
     return holding(attempts, held, async () => {
       if (held.status === "paid") return { ...(await onPaid(held)), cancelOutcome: "paid-observed" } as R;
-      if (held.status === "expired" || held.status === "not_created") {
-        await finish(held, null, { cancelRequested: true });
-        return { ...result({ ...held, cancelRequested: true }), more: false, cancelOutcome: held.status === "not_created" || !held.sessionUrl ? "not-created" : "expired-unpaid" } as R;
+      if (isClosed(held.status)) {
+        await finish(held, null, cr);
+        const end = result({ ...held, ...cr });
+        return { ...end, more: false, cancelOutcome: end.outcome } as R;
       }
-      if (!await saveProgress(attempts, held, { cancelRequested: true }, { now: now(), leaseMs: LEASE_MS })) {
+      if (!await saveProgress(attempts, held, cr, { now: now(), leaseMs: LEASE_MS })) {
         return { ...(await onBusy(held)), cancelOutcome: "in_flight" } as R;
       }
-      return work({ ...held, cancelRequested: true });
+      return work({ ...held, ...cr });
     });
   }
 
@@ -357,21 +358,20 @@ export function createDirectCore(
     commandId: op.id, attemptId, reason: op.reason, events: [], outcome: isTerm(op.status) ? op.status : "pending", ...extra,
   });
 
+  const busy = (op: ReversalOperationRecord, id: string) => reversalResult(op, id, { outcome: "pending", reason: "busy" });
   const settleReversal = async (
     held: ReversalOperationRecord, attemptId: string, dueAt: number | null, progress: Progress<ReversalOperationRecord>,
     extra?: Partial<ReversalResult>,
   ) => await rescheduleDue(operations, held, dueAt, now(), progress)
     ? reversalResult({ ...held, ...progress }, attemptId, extra)
-    : reversalResult(held, attemptId, { outcome: "pending", reason: "busy" });
+    : busy(held, attemptId);
 
   const deliverWake = async (id: string) => {
     const t = now(), due = iso(t);
     return budget.room(2) && ((await attempts.updateIf(id, { where: { leaseUntil: { lt: t } }, set: { dueAt: due } })).applied ||
-      (budget.room(2) && await attempts.get(id).then(r => !r || (r.leaseUntil < t && (r.status === "expired" || r.status === "not_created" || (r.dueAt !== null && r.dueAt <= due))))))
+      (budget.room(2) && await attempts.get(id).then(r => !r || (r.leaseUntil < t && (isClosed(r.status) || (r.dueAt !== null && r.dueAt <= due))))))
       ? "done" as const : "pending" as const;
   };
-
-  const busy = (op: ReversalOperationRecord, id: string) => reversalResult(op, id, { outcome: "pending", reason: "busy" });
 
   async function finalizeReversal(op: ReversalOperationRecord, held: ReversalOperationRecord | null, attemptId: string): Promise<ReversalResult> {
     const providerOpId = op.providerOpId!, { paymentId, amountMinor, currency } = op;
@@ -434,7 +434,7 @@ export function createDirectCore(
     if (row.status === "done") return finalizeReversal(row, null, attemptId);
     if (isTerm(row.status)) return reversalResult(row, attemptId);
     const held = await claim(operations, commandId);
-    return held ? advance(held, attempt, work) : reversalResult(row, attemptId, { reason: "busy" });
+    return held ? advance(held, attempt, work) : busy(row, attemptId);
   }
 
   async function completeReversal(held: ReversalOperationRecord, attemptId: string, providerOpId: string): Promise<ReversalResult> {
