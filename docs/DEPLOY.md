@@ -16,13 +16,13 @@ A store built another way needs the same parts:
 
 | Part | Where it comes from |
 | --- | --- |
-| EmDash with its Cloudflare plugin sandbox | The store. See [the versions Payments is tested on](../README.md#emdash-compatibility) |
+| EmDash with its Cloudflare plugin sandbox | The store. See [the versions Payments is tested on](guide.md#emdash-compatibility) |
 | DinkusKit Commerce newer than v0.9.0 | The store. Up to v0.9.0, Commerce starts checkout through the hosted service |
 | Stripe or Authorize.net keys | The owner pastes them on **Store > Payment settings**, where they are encrypted. They are never Wrangler secrets |
 | The provider's webhook | Payments makes it when the keys are saved on a public HTTPS store ([Stripe](direct-stripe.md#saving-a-key), [Authorize.net](direct-authorize-net.md#saving-the-keys)). The store answers it at `/webhooks/payments/stripe` or `/webhooks/payments/authorize-net`, which must be reachable without a sign-in |
 | `EMDASH_ENCRYPTION_KEY` | A secret of the store's Worker. Back it up: without it the saved keys can't be read |
 | A cron trigger every minute | The store's Worker, for [the schedule](direct-stripe.md#the-schedule-settlementreconcile) |
-| Code that sets the store proof key and calls the [`settlement/*` routes](direct-stripe.md#routes-for-the-stores-own-code) | The store. The template uses [`@dinkuskit/host`](https://github.com/dinkuskit/template-store/blob/main/docs/implementation/host-checkout.md) for checkout, webhooks and the schedule |
+| Code that sets the store proof key and calls the [`settlement/*` routes](direct-stripe.md#routes-for-the-stores-own-code) | The store. The template uses [`@dinkuskit/host`](https://github.com/dinkuskit/host) for checkout, webhooks and the schedule |
 
 ### Check a test order
 
@@ -51,8 +51,8 @@ reversals, not calls to `settlement/reverse` or tests of live payments.
 
 > **Plugins up to v0.6.1 only.** Everything below is DinkusKit's own hosted
 > service, for stores on those plugins and the [playground](playground-tenant.md).
-> Later plugins never contact it, and no owner deploys it. The README
-> [compares the two setups](../README.md#own-keys-or-a-connected-account).
+> Later plugins never contact it, and no owner deploys it. The integration guide
+> [compares the two setups](guide.md#own-keys-or-a-connected-account).
 
 The production Worker is `dinkus-payments` in Cloudflare account
 `cddb32366789cab1bdf4c25584dc1920`. Its custom domain is
