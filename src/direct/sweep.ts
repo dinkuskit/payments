@@ -158,24 +158,24 @@ export function createSweep(
   }
 
   async function stepRing<T extends { at: number }>(
-    ring: RingMeta, pfx: string, minCalls: number, onItems: (items: T[]) => Promise<{ next: T[]; changed: boolean; drop?: number }>, onDone?: (next: T[]) => void,
+    ring: RingMeta, pfx: string, minCalls: number, onItems: (items: T[]) => Promise<{ next: T[]; changed: boolean; drop?: number }>, onDone?: (next: T[], empty: boolean) => void,
   ) {
     if (!ring[4] || ring[5] > now() || !budget.room(minCalls + 2)) return;
     const key = shardKey(pfx, ring[3]), [cur, rev] = await readCur<{ i?: T[] }>(key), items = cur?.i ?? [];
-    let next = items, ok = true;
+    let next = items;
     if (items.length) {
       const r = await onItems(items); next = r.next;
       if (r.changed && !(await saveCursor(cursors, key, rev, { i: next }, now())).applied) return;
       if (r.drop) ring[4] = Math.max(0, ring[4] - r.drop);
-      ok = false;
     }
-    if (!next.length) {
-      if (ring[3] === ring[0] && ring[0] < ring[1]) ring[0] += 1;
-      else if (ring[3] === ring[1] && ring[1] > ring[0]) { ring[1] -= 1; ring[2] = SHARD_CAP; }
+    if (ring[0] === ring[1]) ring[2] = ring[4] = next.length;
+    else if (!next.length) {
+      if (ring[3] === ring[0]) ring[0] += 1;
+      else if (ring[3] === ring[1]) { ring[1] -= 1; ring[2] = SHARD_CAP; }
     }
-    if (!ok) onDone?.(next);
+    onDone?.(next, !items.length);
     ring[3] = ring[3] >= ring[1] ? ring[0] : ring[3] + 1;
-    const minAt = next.length ? Math.min(...next.map(i => i.at)) : now() + RETRY_MS;
+    const minAt = next.length ? Math.min(...next.map(i => i.at)) : now();
     if (ring[4] && minAt <= now()) tick.more = true;
     ring[5] = !ring[4] ? 0 : minAt <= now() ? now() : Math.min(minAt, ring[0] === ring[1] ? 9e15 : now() + RETRY_MS);
   }
@@ -442,7 +442,7 @@ export function createSweep(
           const r = await followOne(item);
           if (r === 1) { drop += 1; if (item.ref) ch.push([`r:${item.ref}`, -1, true]); ch.push([`q:${idKey(item)}`, 0, false]); continue; }
           const ta = item.ta ?? now();
-          if (!item.ref && (item.tries >= MAX_UNREF_TRIES || now() - ta >= MAX_UNREF_AGE_MS)) {
+          if (r === 2 && !item.ref && (item.tries >= MAX_UNREF_TRIES || now() - ta >= MAX_UNREF_AGE_MS)) {
             unrefDone.push([item.ta ?? item.at, item.a ?? 0, ta]); drop += 1; ch.push([`q:${idKey(item)}`, 2, false]); continue;
           }
           next.push(item);

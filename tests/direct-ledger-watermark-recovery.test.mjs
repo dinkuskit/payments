@@ -1046,3 +1046,352 @@ test("regression: BudgetError propagates through provider clients, spillItems do
   const swScan = JSON.parse((await f2.storage.cursors.getVersioned(cursorId)).value.value).sweep;
   assert.deepEqual(swScan.scan.queue, ["stuck-batch-99"], "failed recordGap must not drop batch from scan.queue");
 });
+
+test("regression: stepRing replays empty shard after crash before parent cursor save and advances settledTo", async () => {
+  const f = await reconcileStore("authorize_net");
+  const meter = meteredReconcile(f);
+  const cursorId = `authorize_net:${MERCHANT}:test`;
+  const t1 = f.at.now - 2 * DAY;
+  const t2 = f.at.now - HOUR;
+
+  // Seed an open expired attempt whose dueAt is in the future (so only sweep close() closes it) and createdAt <= t1
+  await f.service().start(anetInput({ orderId: "order:gap-replay" }, { attemptId: "attempt-gap-replay" }));
+  const att = f.saved("attempts")[0];
+  await f.rows.attempts.rows.updateIf(att.id, {
+    where: { id: att.id },
+    set: {
+      createdAt: new Date(t1 - HOUR).toISOString(),
+      requestExpiresAt: Math.floor((t1 - 30 * MINUTE) / 1000),
+      sessionExpiresAt: Math.floor((t1 - 30 * MINUTE) / 1000),
+      dueAt: new Date(f.at.now + HOUR).toISOString(),
+    },
+  });
+
+  // Single-shard gap: shard 0 has batch-001, settledTo pinned at t1 < discoverTo (t2)
+  await f.storage.cursors.compareAndSet(cursorId, null, {
+    value: JSON.stringify({
+      v: 2, turn: 0, events: null,
+      sweep: {
+        v: 2, since: t1 - DAY, settledTo: t1, discoverTo: t2, cuts: 0, seen: [], returnedRescanned: true, waiting: [],
+        spill: { m: [0, 0, 0, 0, 0, 0], g: [0, 0, 1, 0, 1, f.at.now], gs: [t1, t1, 0], bm: 0, u: [] },
+        pass: null,
+        scan: { at: f.at.now, from: null, queue: [], page: 1 },
+        health: { status: "active", at: f.at.now, next: f.at.now + DAY },
+      },
+    }),
+    updatedAt: new Date(f.at.now).toISOString(),
+  });
+  await f.storage.cursors.compareAndSet(`${cursorId}:gs:0`, null, {
+    value: JSON.stringify({ i: [{ id: "batch-001", sa: t1, wf: t1, p: 1, tr: 1, at: f.at.now }] }),
+    updatedAt: new Date(f.at.now).toISOString(),
+  });
+
+  // Tick 1: allow shard :gs:0 write to empty it, then fail parent cursor save to simulate interruption
+  const origCas = f.rows.cursors.rows.compareAndSet;
+  let blockParentOnce = true;
+  f.rows.cursors.rows.compareAndSet = async (id, rev, data) => {
+    if (blockParentOnce && id === cursorId) {
+      blockParentOnce = false;
+      return { applied: false };
+    }
+    return origCas(id, rev, data);
+  };
+  await meter.tick();
+  f.rows.cursors.rows.compareAndSet = origCas;
+
+  const shardAfterCrash = JSON.parse((await f.storage.cursors.getVersioned(`${cursorId}:gs:0`)).value.value);
+  const parentAfterCrash = JSON.parse((await f.storage.cursors.getVersioned(cursorId)).value.value).sweep;
+  assert.deepEqual(shardAfterCrash.i, [], "shard 0 was emptied before crash");
+  assert.equal(parentAfterCrash.spill.g[4], 1, "parent cursor still thinks 1 gap remains");
+  assert.equal(parentAfterCrash.settledTo, t1, "settledTo still pinned after crash");
+
+  // Tick 2: replays empty shard 0, clears sp.g[4] -> 0 and sp.gs -> [0,0,0], advances settledTo >= discoverTo
+  f.at.now += MINUTE;
+  await meter.tick();
+  const parentAfterReplay = JSON.parse((await f.storage.cursors.getVersioned(cursorId)).value.value).sweep;
+  assert.equal(parentAfterReplay.spill.g[4], 0, "replayed empty shard must clear ring[4]");
+  assert.deepEqual(parentAfterReplay.spill.gs, [0, 0, 0], "replayed empty shard must clear sp.gs");
+  assert.ok(parentAfterReplay.settledTo >= parentAfterReplay.discoverTo && parentAfterReplay.settledTo >= t2, "settledTo must advance after replay");
+
+  // Multi-shard empty replay: both shards 0 and 1 already empty while ring[4] = 2 -> advances ring[0], clears gap, and unblocks close()
+  const cur2 = await f.storage.cursors.getVersioned(cursorId);
+  await f.storage.cursors.compareAndSet(cursorId, cur2.revision, {
+    value: JSON.stringify({
+      v: 2, turn: 0, events: null,
+      sweep: {
+        v: 2, since: t1 - DAY, settledTo: t1, discoverTo: t2, cuts: 0, seen: [], returnedRescanned: true, waiting: [],
+        spill: { m: [0, 0, 0, 0, 0, 0], g: [0, 1, 1, 0, 2, f.at.now], gs: [t1, t2, 0], bm: 0, u: [] },
+        pass: null,
+        scan: { at: f.at.now, from: null, queue: [], page: 1 },
+        health: { status: "active", at: f.at.now, next: f.at.now + DAY },
+      },
+    }),
+    updatedAt: new Date(f.at.now).toISOString(),
+  });
+  await f.storage.cursors.compareAndSet(`${cursorId}:gs:1`, null, {
+    value: JSON.stringify({ i: [] }),
+    updatedAt: new Date(f.at.now).toISOString(),
+  });
+  for (let i = 0; i < 6; i += 1) {
+    f.at.now += MINUTE;
+    await meter.tick();
+    const sw = JSON.parse((await f.storage.cursors.getVersioned(cursorId)).value.value).sweep;
+    if (sw.spill.g[4] === 0 && f.saved("attempts")[0].status === "expired") break;
+  }
+  const finalSw = JSON.parse((await f.storage.cursors.getVersioned(cursorId)).value.value).sweep;
+  assert.equal(finalSw.spill.g[4], 0);
+  assert.deepEqual(finalSw.spill.gs, [0, 0, 0]);
+  assert.ok(finalSw.settledTo >= finalSw.discoverTo);
+  assert.equal(f.saved("attempts")[0].status, "expired", "close() must not remain blocked once empty shards replay");
+});
+
+test("regression: retrySpill never retires unreferenced refund > 24h on later or transient error and succeeds once lease clears", async () => {
+  const f = await reconcileStore("authorize_net");
+  const meter = meteredReconcile(f);
+  const cursorId = `authorize_net:${MERCHANT}:test`;
+
+  await f.service().start(anetInput({ orderId: "order:unref-later" }, { attemptId: "attempt-unref-later" }));
+  const cap = f.fake.pay();
+  assert.equal((await f.service().verify("attempt-unref-later")).outcome, "paid");
+  f.fake.settle();
+
+  // Add an unreferenced settled refund aged > 24h (30h old)
+  const refTime = f.at.now - 30 * HOUR;
+  const ref = f.fake.add({
+    type: "refundTransaction",
+    status: "refundSettledSuccessfully",
+    refTransId: cap.transId,
+    amount: 500,
+    invoice: "",
+    submittedAt: refTime,
+    settledAt: refTime,
+    batchId: "batch-ref-old",
+  });
+  const refKey = `${ref.transId}:refundSettledSuccessfully`;
+  const bucket = [...refKey].reduce((h, c) => Math.imul(h ^ c.charCodeAt(0), 16777619), 2166136261) & 31;
+
+  // Lease the parent attempt for 3 hours so follow(ref.transId) returns "later"
+  const leaseEnd = f.at.now + 3 * HOUR;
+  await f.rows.attempts.rows.updateIf("attempt-unref-later", {
+    where: { id: "attempt-unref-later" },
+    set: { leaseUntil: leaseEnd, leaseOwner: "other-worker" },
+  });
+
+  // Seed spill shard with aged (>24h, tries>=60) unreferenced refund + active q: marker (= 1)
+  await f.storage.cursors.compareAndSet(cursorId, null, {
+    value: JSON.stringify({
+      v: 2, turn: 0, events: null,
+      sweep: {
+        v: 2, since: refTime - DAY, settledTo: f.at.now, discoverTo: f.at.now, cuts: 0, seen: [], returnedRescanned: true, waiting: [],
+        spill: { m: [0, 0, 1, 0, 1, f.at.now], g: [0, 0, 0, 0, 0, 0], gs: [0, 0, 0], bm: 1 << bucket, u: [] },
+        pass: null,
+        scan: { at: f.at.now, from: null, queue: [], page: 1 },
+        health: { status: "active", at: f.at.now, next: f.at.now + DAY },
+      },
+    }),
+    updatedAt: new Date(f.at.now).toISOString(),
+  });
+  await f.storage.cursors.compareAndSet(`${cursorId}:ms:0`, null, {
+    value: JSON.stringify({ i: [{ id: ref.transId, status: "refundSettledSuccessfully", ref: "", tries: 60, at: f.at.now, ta: refTime, a: 500 }] }),
+    updatedAt: new Date(f.at.now).toISOString(),
+  });
+  await f.storage.cursors.compareAndSet(`${cursorId}:r:${bucket}`, null, {
+    value: JSON.stringify({ m: { [`q:${refKey}`]: 1 } }),
+    updatedAt: new Date(f.at.now).toISOString(),
+  });
+
+  // 1. Transient provider error must NOT retire the spill entry
+  f.fake.before = req => req.name === "getTransactionDetailsRequest" && String(req.body.transId) === ref.transId
+    ? f.fake.error("E00001") : undefined;
+  await meter.tick();
+  f.fake.before = undefined;
+  const swAfterErr = JSON.parse((await f.storage.cursors.getVersioned(cursorId)).value.value).sweep;
+  const bAfterErr = JSON.parse((await f.storage.cursors.getVersioned(`${cursorId}:r:${bucket}`)).value.value).m;
+  const msAfterErr = JSON.parse((await f.storage.cursors.getVersioned(`${cursorId}:ms:0`)).value.value).i;
+  assert.equal(swAfterErr.spill.m[4], 1, "transient error must keep spill entry");
+  assert.equal(msAfterErr.length, 1);
+  assert.equal(bAfterErr[`q:${refKey}`], 1, "transient error must not retire q: to 2");
+  assert.equal(swAfterErr.spill.u.some(w => w[4] === 1), false, "transient error must not escalate unref review");
+
+  // 2. Active attempt lease causes follow() -> "later": must NOT retire even though aged > 24h and tries >= 60
+  f.at.now = swAfterErr.spill.m[5] + MINUTE;
+  assert.ok(f.at.now < leaseEnd, "attempt lease still active during retry");
+  await meter.tick();
+  const swAfterLater = JSON.parse((await f.storage.cursors.getVersioned(cursorId)).value.value).sweep;
+  const bAfterLater = JSON.parse((await f.storage.cursors.getVersioned(`${cursorId}:r:${bucket}`)).value.value).m;
+  const msAfterLater = JSON.parse((await f.storage.cursors.getVersioned(`${cursorId}:ms:0`)).value.value).i;
+  assert.equal(swAfterLater.spill.m[4], 1, "'later' must keep unref refund in spill ring");
+  assert.equal(msAfterLater.length, 1);
+  assert.equal(bAfterLater[`q:${refKey}`], 1, "'later' must never set q:<id>:<status> = 2");
+  assert.equal(swAfterLater.spill.u.some(w => w[4] === 1), false, "'later' must not escalate unref review");
+
+  // 3. Once lease clears, spill retry succeeds, removes q: marker, empties spill, and records the refund ledger row
+  f.at.now = Math.max(leaseEnd, swAfterLater.spill.m[5]) + MINUTE;
+  for (let i = 0; i < 6; i += 1) {
+    await meter.tick();
+    const sw = JSON.parse((await f.storage.cursors.getVersioned(cursorId)).value.value).sweep;
+    if (sw.spill.m[4] === 0 && f.saved("ledger").some(r => r.providerOpId === ref.transId)) break;
+    f.at.now += MINUTE;
+  }
+  const swDone = JSON.parse((await f.storage.cursors.getVersioned(cursorId)).value.value).sweep;
+  const bDone = JSON.parse((await f.storage.cursors.getVersioned(`${cursorId}:r:${bucket}`)).value.value).m;
+  assert.equal(swDone.spill.m[4], 0, "spill ring drains after lease clears");
+  assert.equal(bDone[`q:${refKey}`], undefined, "q: marker removed on completion");
+  assert.ok(f.saved("ledger").some(r => r.providerOpId === ref.transId && r.operationType === "partial_refund" && r.amountMinor === 500));
+});
+
+test("compatibility: pre-upgrade v1 cursor, attempt, ledger, and operation rows load, migrate, and converge cleanly without data loss", async () => {
+  // --- Authorize.net pre-upgrade v1 state ---
+  const fa = await reconcileStore("authorize_net");
+  const meterA = meteredReconcile(fa);
+  const anetCursorId = `authorize_net:${MERCHANT}:test`;
+  const tPast = fa.at.now - 2 * HOUR;
+  const isoPast = new Date(tPast).toISOString();
+
+  // 1. Legacy v1 open Accept Hosted attempt (no flow, continuation, cancelRequested, inFlightSubmission, scannedTo)
+  const openRef = "abcd1234.legOpen0001";
+  const legacyOpenAttempt = {
+    id: "attempt-legacy-open", provider: "authorize_net", merchantAccountId: MERCHANT, mode: "test",
+    storeId: "store_demo_001", orderId: "order:legacy-open", lockVersion: 1, amountMinor: 2500, currency: "USD",
+    invoiceRef: openRef, fingerprint: "fp-legacy-open", request: JSON.stringify({ attemptId: "attempt-legacy-open" }),
+    requestExpiresAt: Math.floor((fa.at.now + HOUR) / 1000), sentAt: isoPast,
+    sessionId: "tok_legacy_hosted", sessionUrl: "https://test.authorize.net/payment/payment",
+    sessionCreatedAt: Math.floor(tPast / 1000), sessionExpiresAt: Math.floor((fa.at.now + HOUR) / 1000),
+    paymentId: null, status: "open", reason: null,
+    dueAt: new Date(fa.at.now + 6 * HOUR).toISOString(), leaseUntil: 0, leaseOwner: null, attempts: 1,
+    createdAt: isoPast, updatedAt: isoPast,
+  };
+  await fa.storage.attempts.compareAndSet(legacyOpenAttempt.id, null, legacyOpenAttempt);
+  const openTx = fa.fake.add({
+    invoice: openRef, status: "settledSuccessfully", code: 1, amount: 2500,
+    submittedAt: tPast + MINUTE, settledAt: tPast + 10 * MINUTE, batchId: "batch-legacy-1",
+  });
+
+  // 2. Legacy v1 paid attempt + legacy v1 unacked capture ledger row + legacy v1 reversal operation (no uncapturedHold/externalSettled/paidTwiceWake)
+  const paidRef = "abcd1234.legPaid0002";
+  const paidTx = fa.fake.add({
+    invoice: paidRef, status: "capturedPendingSettlement", code: 1, amount: 3000,
+    submittedAt: tPast + 2 * MINUTE,
+  });
+  const legacyPaidAttempt = {
+    id: "attempt-legacy-paid", provider: "authorize_net", merchantAccountId: MERCHANT, mode: "test",
+    storeId: "store_demo_001", orderId: "order:legacy-paid", lockVersion: 1, amountMinor: 3000, currency: "USD",
+    invoiceRef: paidRef, fingerprint: "fp-legacy-paid", request: JSON.stringify({ attemptId: "attempt-legacy-paid" }),
+    requestExpiresAt: Math.floor((fa.at.now + HOUR) / 1000), sentAt: isoPast,
+    sessionId: "tok_legacy_paid", sessionUrl: "https://test.authorize.net/payment/payment",
+    sessionCreatedAt: Math.floor(tPast / 1000), sessionExpiresAt: Math.floor((fa.at.now + HOUR) / 1000),
+    paymentId: paidTx.transId, status: "paid", reason: null,
+    dueAt: null, leaseUntil: 0, leaseOwner: null, attempts: 2,
+    createdAt: isoPast, updatedAt: isoPast,
+  };
+  await fa.storage.attempts.compareAndSet(legacyPaidAttempt.id, null, legacyPaidAttempt);
+  const legacyCaptureRow = makeLedgerRow({
+    orderId: "order:legacy-paid", providerOpId: paidTx.transId, amountMinor: 3000, observedAt: tPast + 3 * MINUTE,
+  });
+  await fa.storage.ledger.compareAndSet(legacyCaptureRow.id, null, legacyCaptureRow);
+  const legacyOp = {
+    id: "op-legacy-void", provider: "authorize_net", merchantAccountId: MERCHANT, mode: "test",
+    storeId: "store_demo_001", orderId: "order:legacy-paid", lockVersion: 1, amountMinor: 3000, currency: "USD",
+    attemptId: legacyPaidAttempt.id, operationType: "full_refund", paymentId: paidTx.transId,
+    refundRef: "abcd1234.legRef00002", status: "intent", providerOpId: null, sentAt: null, reason: null,
+    dueAt: new Date(fa.at.now - MINUTE).toISOString(), leaseUntil: 0, leaseOwner: null, attempts: 0,
+    createdAt: isoPast, updatedAt: isoPast,
+  };
+  await fa.storage.operations.compareAndSet(legacyOp.id, null, legacyOp);
+
+  // 3. Legacy v1 sweep cursor (no top-level v, no sweep.v, no discoverTo, no spill, returnedRescanned absent, legacy waiting entry without m/ta/a)
+  await fa.storage.cursors.compareAndSet(anetCursorId, null, {
+    value: JSON.stringify({
+      turn: 0, events: null,
+      sweep: {
+        since: tPast - DAY, settledTo: tPast, cuts: 1,
+        seen: ["60000000001:settledSuccessfully", "60000000002:returnedItem"],
+        waiting: [{ id: openTx.transId, status: "settledSuccessfully", ref: openRef, tries: 1, at: fa.at.now - MINUTE }],
+        pass: null,
+        scan: { at: fa.at.now, from: null, queue: [], page: 1 },
+        health: { status: "active", at: fa.at.now, next: fa.at.now + DAY },
+      },
+    }),
+    updatedAt: isoPast,
+  });
+
+  const ackedA = new Set();
+  for (let i = 0; i < 15; i += 1) {
+    const res = await meterA.tick();
+    assert.notEqual(res.summary.problem, "cursor_version_unsupported");
+    if (res.proofs.length) {
+      await acknowledge(fa.storage, { ledgerIds: res.proofs.map(p => p.ledgerId) }, fa.at.now);
+      for (const p of res.proofs) ackedA.add(p.ledgerId);
+    }
+    const openDone = (await fa.storage.attempts.get(legacyOpenAttempt.id)).status === "paid";
+    const opDone = (await fa.storage.operations.get(legacyOp.id)).status === "done";
+    if (!res.more && openDone && opDone && ackedA.size >= 3) break;
+    fa.at.now += MINUTE;
+  }
+
+  const migratedA = JSON.parse((await fa.storage.cursors.getVersioned(anetCursorId)).value.value);
+  assert.equal(migratedA.v, 2, "top-level cursor migrated to v2");
+  assert.equal(migratedA.sweep.v, 2, "sweep cursor migrated to v2");
+  assert.equal(migratedA.sweep.returnedRescanned, true, "legacy returnedRescanned migrated");
+  assert.ok(migratedA.sweep.seen.includes("60000000001:settledSuccessfully"), "existing seen entry preserved");
+  assert.equal(migratedA.sweep.seen.includes("60000000002:returnedItem"), false, "legacy returnedItem entry rescanned");
+  assert.ok(migratedA.sweep.spill && migratedA.sweep.discoverTo >= migratedA.sweep.settledTo);
+
+  const openAfter = await fa.storage.attempts.get(legacyOpenAttempt.id);
+  assert.deepEqual([openAfter.status, openAfter.paymentId], ["paid", openTx.transId]);
+  const opAfter = await fa.storage.operations.get(legacyOp.id);
+  assert.deepEqual([opAfter.status, opAfter.externalSettled, opAfter.paidTwiceWake, opAfter.dueAt], ["done", true, "done", null]);
+  assert.ok(ackedA.has(legacyCaptureRow.id), "legacy capture ledger row preserved and delivered");
+  assert.ok(ackedA.has(`authorize_net:${MERCHANT}:test:capture:${openTx.transId}`), "legacy waiting capture recorded");
+  assert.ok(ackedA.has(`authorize_net:${MERCHANT}:test:void:${paidTx.transId}`), "legacy operation void recorded");
+
+  // --- Stripe pre-upgrade v1 state ---
+  const fs = await reconcileStore("stripe");
+  const meterS = meteredReconcile(fs);
+  const stripeCursorId = `stripe:${ACCOUNT}:test`;
+  await fs.service().start(startInput({ orderId: "order:stripe-legacy" }, { attemptId: "attempt-stripe-legacy" }));
+  const spi = fs.fake.pay();
+  assert.equal((await fs.service().verify("attempt-stripe-legacy")).outcome, "paid");
+  // Strip v2 optional fields to match pre-upgrade v1 shapes
+  const sAtt = await fs.storage.attempts.get("attempt-stripe-legacy");
+  delete sAtt.continuation;
+  delete sAtt.cancelRequested;
+  const sCapId = `stripe:${ACCOUNT}:test:capture:${spi}`;
+  const sOp = {
+    id: "op-stripe-legacy-refund", provider: "stripe", merchantAccountId: ACCOUNT, mode: "test",
+    storeId: "store_demo_001", orderId: "order:stripe-legacy", lockVersion: 1, amountMinor: 2500, currency: "USD",
+    attemptId: "attempt-stripe-legacy", operationType: "full_refund", paymentId: spi,
+    refundRef: "op-stripe-legacy-refund", status: "intent", providerOpId: null, sentAt: null, reason: null,
+    dueAt: new Date(fs.at.now - MINUTE).toISOString(), leaseUntil: 0, leaseOwner: null, attempts: 0,
+    createdAt: isoPast, updatedAt: isoPast,
+  };
+  await fs.storage.operations.compareAndSet(sOp.id, null, sOp);
+  await fs.storage.cursors.compareAndSet(stripeCursorId, null, {
+    value: JSON.stringify({
+      turn: 0,
+      events: { from: Math.floor(tPast / 1000), to: null, after: null, seen: {}, again: [] },
+      sweep: null,
+    }),
+    updatedAt: isoPast,
+  });
+
+  const ackedS = new Set();
+  for (let i = 0; i < 10; i += 1) {
+    const res = await meterS.tick();
+    assert.notEqual(res.summary.problem, "cursor_version_unsupported");
+    if (res.proofs.length) {
+      await acknowledge(fs.storage, { ledgerIds: res.proofs.map(p => p.ledgerId) }, fs.at.now);
+      for (const p of res.proofs) ackedS.add(p.ledgerId);
+    }
+    const opDone = (await fs.storage.operations.get(sOp.id)).status === "done";
+    if (!res.more && opDone && ackedS.size >= 2) break;
+    fs.at.now += MINUTE;
+  }
+
+  const migratedS = JSON.parse((await fs.storage.cursors.getVersioned(stripeCursorId)).value.value);
+  assert.equal(migratedS.v, 2, "Stripe legacy cursor migrated to v2");
+  const sOpAfter = await fs.storage.operations.get(sOp.id);
+  assert.deepEqual([sOpAfter.status, sOpAfter.externalSettled, sOpAfter.paidTwiceWake, sOpAfter.dueAt], ["done", true, "done", null]);
+  assert.ok(ackedS.has(sCapId), "legacy Stripe capture ledger row preserved and delivered");
+  assert.ok([...ackedS].some(id => id.startsWith(`stripe:${ACCOUNT}:test:full_refund:`)), "legacy Stripe refund recorded and delivered");
+});
