@@ -6,7 +6,7 @@ import { acknowledge, createDirectService } from "../src/direct/service.ts";
 import {
   createStripeClient, encodeForm, isWebhookSecret, publicWebhookUrl, readCheckout, readStripeAccount, stripeKeyMode, verifyStripeEvent,
 } from "../src/direct/stripe.ts";
-import { bridgeMeter, meterService } from "./helpers/bridge-meter.mjs";
+import { meterService, withBridgeBudget } from "./helpers/bridge-meter.mjs";
 import { fakeRows } from "./helpers/fake-rows.mjs";
 import {
   ACCOUNT, fakeStripe, finishedAccount, joined, LIVE_KEY, OTHER_ACCOUNT, OTHER_TEST_KEY, PASTED_SECRET, RESTRICTED_KEY, startInput,
@@ -33,7 +33,7 @@ async function store({ key = TEST_KEY, accountId = ACCOUNT, ready = true } = {})
       storage: meteredStorage, ring, now: () => at.now, newId: () => `worker-${++owners}`, stripe: createStripeClient(meteredFetch, key),
       keys: { provider: "stripe", key, mode, accountId, ready, webhook: null, binding },
     }),
-    { storage, fetch: stripe.fetch, initialCalls: 2 },
+    { storage, fetch: stripe.fetch },
   );
   return { at, stripe, service, storage, saved: name => [...rows[name].saved.values()], rows };
 }
@@ -602,7 +602,7 @@ function page(stripe, siteUrl = "https://shop.example") {
     },
   };
   const ctx = { settings, storage: { attempts: fakeRows().rows }, site: { url: siteUrl }, http: { fetch: (...args) => stripe.fetch(...args) } };
-  const meteredScreen = input => directScreen(bridgeMeter(ctx).ctx, input);
+  const meteredScreen = input => withBridgeBudget(ctx, mCtx => directScreen(mCtx, input));
   const save = (stripeKey, webhookSecret = "") =>
     meteredScreen({ type: "form_submit", action_id: "save_stripe_key", values: { stripeKey, webhookSecret } });
   const check = async () => JSON.stringify(await meteredScreen({ type: "block_action", action_id: "check_stripe" }));

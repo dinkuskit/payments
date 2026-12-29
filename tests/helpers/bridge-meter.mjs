@@ -1,18 +1,44 @@
 export const BRIDGE_LIMIT = 30;
 
 /**
+ * Route-level preliminary bridge calls before invoking a direct service method:
+ * - `start` / `webhook`: provider keys read + host proof key read (2 calls)
+ * - `verify` / `cancel` / `submit` / `reverse`: provider keys read + `attempts.get` + host proof key read (3 calls)
+ */
+export const DEFAULT_SERVICE_INITIAL_CALLS = {
+  start: 2,
+  webhook: 2,
+  verify: 3,
+  cancel: 3,
+  submit: 3,
+  reverse: 3,
+};
+
+function resolveInitialCalls(initialCalls, method) {
+  if (typeof initialCalls === "function") return initialCalls(method);
+  if (typeof initialCalls === "number") return initialCalls;
+  if (initialCalls && typeof initialCalls === "object") {
+    return initialCalls[method] ?? DEFAULT_SERVICE_INITIAL_CALLS[method] ?? 2;
+  }
+  return DEFAULT_SERVICE_INITIAL_CALLS[method] ?? 2;
+}
+
+/**
  * Models EmDash's default 30-call sandbox bridge cap per route/hook/cron invocation.
  * Wraps mock `settings`, `kv`, `storage`, `http.fetch`, `email`, `cron`, `log`, `media`,
  * and `users`, throwing on the 31st call unless a custom limit is passed.
  */
 export function createBridgeMeter(limit = BRIDGE_LIMIT, initialCalls = 0) {
   const calls = [];
+  let overflowError = null;
   for (let i = 0; i < initialCalls; i += 1) calls.push("settings.pre");
 
   const take = label => {
     calls.push(label);
     if (calls.length > limit) {
-      throw new Error(`bridge call ${calls.length} exceeded ${limit}: ${label}`);
+      const error = new Error(`bridge call ${calls.length} exceeded ${limit}: ${label}`);
+      if (!overflowError) overflowError = error;
+      throw error;
     }
   };
 
@@ -59,16 +85,27 @@ export function createBridgeMeter(limit = BRIDGE_LIMIT, initialCalls = 0) {
     storage: wrapStorage(ctx.storage),
   });
 
+  const assertWithinBudget = () => {
+    if (overflowError) throw overflowError;
+    if (calls.length > limit) {
+      throw new Error(`bridge calls ${calls.length} exceeded ${limit}`);
+    }
+  };
+
   return {
     calls,
     get total() { return calls.length; },
+    get exceeded() { return overflowError !== null || calls.length > limit; },
+    get overflowError() { return overflowError; },
     take,
     wrapTarget,
     wrapFn,
     wrapStorage,
     wrapCtx,
+    assertWithinBudget,
     reset(nextInitial = 0) {
       calls.length = 0;
+      overflowError = null;
       for (let i = 0; i < nextInitial; i += 1) calls.push("settings.pre");
     },
   };
@@ -76,12 +113,21 @@ export function createBridgeMeter(limit = BRIDGE_LIMIT, initialCalls = 0) {
 
 export function bridgeMeter(ctx, limit = BRIDGE_LIMIT, initialCalls = 0) {
   const meter = createBridgeMeter(limit, initialCalls);
-  return { ...meter, ctx: meter.wrapCtx(ctx) };
+  return Object.assign(meter, { ctx: meter.wrapCtx(ctx) });
+}
+
+export async function withBridgeBudget(ctx, fn, { limit = BRIDGE_LIMIT, initialCalls = 0 } = {}) {
+  const meter = bridgeMeter(ctx, limit, initialCalls);
+  try {
+    return await fn(meter.ctx, meter);
+  } finally {
+    meter.assertWithinBudget();
+  }
 }
 
 /** Wraps every route and hook handler on a plugin so each invocation resets to a 30-call budget. */
 export function meterPlugin(rawPlugin, limit = BRIDGE_LIMIT) {
-  const invoke = (fn, ctx, ...args) => fn(bridgeMeter(ctx, limit).ctx, ...args);
+  const invoke = (fn, ctx, ...args) => withBridgeBudget(ctx, mCtx => fn(mCtx, ...args), { limit });
   return {
     ...rawPlugin,
     routes: Object.fromEntries(Object.entries(rawPlugin.routes ?? {}).map(([name, route]) => [
@@ -99,20 +145,25 @@ export function meterPlugin(rawPlugin, limit = BRIDGE_LIMIT) {
 
 /**
  * Wraps a direct service builder so each method invocation (start/verify/cancel/submit/webhook/reverse)
- * gets a fresh 30-call bridge meter (defaulting to 2 pre-counted calls for route settings reads).
+ * gets a fresh 30-call bridge meter with accurate per-method route preliminary overhead and post-invocation
+ * overflow assertion.
  */
-export function meterService(buildService, { storage, fetch, initialCalls = 2, limit = BRIDGE_LIMIT }) {
+export function meterService(buildService, { storage, fetch, initialCalls, limit = BRIDGE_LIMIT }) {
   // Snapshot collection references at construction time so test-local overrides on `storage.<col>` after `make()`
   // only affect subsequent `make()` instances, matching `directStorage(storage)`.
   const storageSnapshot = storage && typeof storage === "object" ? { ...storage } : storage;
   const probe = buildService({ storage: storageSnapshot, fetch });
-  const runMethod = (method, args) => {
-    const meter = createBridgeMeter(limit, initialCalls);
+  const runMethod = async (method, args) => {
+    const meter = createBridgeMeter(limit, resolveInitialCalls(initialCalls, method));
     const service = buildService({
       storage: meter.wrapStorage(storageSnapshot),
       fetch: fetch ? meter.wrapFn(fetch, "http.fetch") : fetch,
     });
-    return service[method](...args);
+    try {
+      return await service[method](...args);
+    } finally {
+      meter.assertWithinBudget();
+    }
   };
   return Object.fromEntries(Object.entries(probe).map(([key, value]) => [
     key,

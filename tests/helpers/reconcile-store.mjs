@@ -41,7 +41,7 @@ export async function reconcileStore(provider, { siteUrl = "https://shop.example
           ? createDirectService({ ...options, stripe: createStripeClient(meteredFetch, TEST_KEY) })
           : createAnetService({ ...options, anet: createAnetClient(meteredFetch, settings.keys) });
       },
-      { storage: from, fetch, initialCalls: 2, limit: BRIDGE_LIMIT },
+      { storage: from, fetch, limit: BRIDGE_LIMIT },
     );
   };
   async function tick(wrap) {
@@ -50,17 +50,21 @@ export async function reconcileStore(provider, { siteUrl = "https://shop.example
     const budget = createBudget();
     // The route reads the keys and the proof key first.
     await budget.counted(async () => {})(); await budget.counted(async () => {})();
-    return reconcile({
-      budget,
-      storage: budget.storage(outer.wrapStorage(from)),
-      fetch: budget.fetch(outer.wrapFn(fetch, "http.fetch")),
-      ring,
-      keys: settings.keys,
-      siteUrl,
-      now,
-      newId,
-      saveWebhook: budget.counted(outer.wrapFn(async webhook => { settings.keys = { ...settings.keys, webhook }; return true; }, "settings.compareAndSet")),
-    });
+    try {
+      return await reconcile({
+        budget,
+        storage: budget.storage(outer.wrapStorage(from)),
+        fetch: budget.fetch(outer.wrapFn(fetch, "http.fetch")),
+        ring,
+        keys: settings.keys,
+        siteUrl,
+        now,
+        newId,
+        saveWebhook: budget.counted(outer.wrapFn(async webhook => { settings.keys = { ...settings.keys, webhook }; return true; }, "settings.compareAndSet")),
+      });
+    } finally {
+      outer.assertWithinBudget();
+    }
   }
   /** As the store's schedule does: a tick each minute, everything handed out given to Commerce and acknowledged. */
   const told = [];

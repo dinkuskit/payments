@@ -31,7 +31,7 @@ async function store({ mode = "test", ready = true, overrides = {} } = {}) {
         storage: meteredStorage, ring, now: () => at.now, newId: () => `worker-${++owners}`, anet: createAnetClient(meteredFetch, facts),
         keys: { ...facts, ready, webhook: null, binding: "" },
       }),
-      { storage, fetch: anet.fetch, initialCalls: 2 },
+      { storage, fetch: anet.fetch },
     );
     const origStart = svc.start;
     svc.start = async input => {
