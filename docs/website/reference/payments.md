@@ -59,7 +59,7 @@ The key and signing secret are encrypted, and the page never shows them again. P
 
 When switching accounts, changing test/live mode, or switching between Stripe and Authorize.net while payments, refunds, or records are still open, Payments retains up to four outgoing keys in a draining list so webhooks, cancels, refunds, voids, and reconciliation finish safely while new checkouts use only the active account. Draining keys are removed automatically once open work reaches zero, or immediately with the **Remove draining key** button (danger confirmation).
 
-Developers: the [Direct Stripe contract](https://github.com/dinkuskit/payments/blob/v{{version}}/docs/direct-stripe.md) describes the private routes a store calls, including `settlement/cancel`.
+Developers: the [Direct Stripe contract](https://github.com/dinkuskit/payments/blob/v{{version}}/docs/direct-stripe.md) describes the private routes a store calls, including `settlement/capabilities` and `settlement/cancel` (with pre-creation `not-created` cancellation tombstones).
 
 ## Use your own Authorize.net keys
 

@@ -1,4 +1,5 @@
 import { rethrowBudget } from "./budget.js";
+import { fromHex } from "./evidence.js";
 import type { DirectMode, FinancialOperationType } from "./types.js";
 
 /*
@@ -21,7 +22,7 @@ export type StripeFetch = (url: string, init?: RequestInit) => Promise<Response>
 
 export const isRecord = (value: unknown): value is JsonRecord =>
   typeof value === "object" && value !== null && !Array.isArray(value);
-const recordOf = (value: unknown): JsonRecord => (isRecord(value) ? value : {});
+export const recordOf = (value: unknown): JsonRecord => (isRecord(value) ? value : {});
 
 /** The message is a short code. It never contains the key, Stripe's text or order data. */
 export class StripeError extends Error {
@@ -103,10 +104,11 @@ export function readStripeAccount(value: unknown): StripeAccount {
 }
 
 /** Everything Payments reads to see what became of a payment. Refunds have no permission of their own: they are read with Charges. */
+const S_CS = "/v1/checkout/sessions", S_PI = "/v1/payment_intents", S_RF = "/v1/refunds", S_WH = "/v1/webhook_endpoints";
 const NEEDED_READS = [
-  ["Checkout Sessions (checkout_session_read)", "/v1/checkout/sessions"],
-  ["PaymentIntents (payment_intent_read)", "/v1/payment_intents"],
-  ["Charges and Refunds (charge_read)", "/v1/refunds"],
+  ["Checkout Sessions (checkout_session_read)", S_CS],
+  ["PaymentIntents (payment_intent_read)", S_PI],
+  ["Charges and Refunds (charge_read)", S_RF],
   ["Disputes (dispute_read)", "/v1/disputes"],
   ["Events (event_read)", "/v1/events"],
 ] as const;
@@ -161,6 +163,9 @@ export function createStripeClient(fetch: StripeFetch, key: string) {
   }
 
   const byId = (path: string, id: string) => `${path}/${encodeURIComponent(id)}`;
+  const listOf = (path: string) => (params: JsonRecord) => list(path, params);
+  const getBy = (path: string) => (id: string) => call("GET", byId(path, id));
+  const postTo = (path: string) => (form: string, idempotencyKey: string) => call("POST", path, form, idempotencyKey);
   return {
     mode,
     account: async () => readStripeAccount(await call("GET", "/v1/account")),
@@ -172,20 +177,20 @@ export function createStripeClient(fetch: StripeFetch, key: string) {
       }
       return [];
     }))).flat(),
-    createSession: (form: string, idempotencyKey: string) => call("POST", "/v1/checkout/sessions", form, idempotencyKey),
-    expireSession: (id: string, idempotencyKey?: string) => call("POST", `${byId("/v1/checkout/sessions", id)}/expire`, "", idempotencyKey),
+    createSession: postTo(S_CS),
+    expireSession: (id: string, idempotencyKey?: string) => call("POST", `${byId(S_CS, id)}/expire`, "", idempotencyKey),
     session: (id: string) =>
-      call("GET", byId("/v1/checkout/sessions", id), encodeForm({ expand: ["payment_intent.latest_charge"] })),
-    sessions: (params: JsonRecord) => list("/v1/checkout/sessions", params),
-    paymentIntent: (id: string) => call("GET", byId("/v1/payment_intents", id)),
-    createRefund: (form: string, idempotencyKey: string) => call("POST", "/v1/refunds", form, idempotencyKey),
-    refund: (id: string) => call("GET", byId("/v1/refunds", id)),
-    refunds: (params: JsonRecord) => list("/v1/refunds", params),
-    disputes: (params: JsonRecord) => list("/v1/disputes", params),
-    events: (params: JsonRecord) => list("/v1/events", params),
-    webhooks: () => list("/v1/webhook_endpoints", {}),
-    createWebhook: (form: string, idempotencyKey: string) => call("POST", "/v1/webhook_endpoints", form, idempotencyKey),
-    deleteWebhook: (id: string) => call("DELETE", byId("/v1/webhook_endpoints", id)),
+      call("GET", byId(S_CS, id), encodeForm({ expand: ["payment_intent.latest_charge"] })),
+    sessions: listOf(S_CS),
+    paymentIntent: getBy(S_PI),
+    createRefund: postTo(S_RF),
+    refund: getBy(S_RF),
+    refunds: listOf(S_RF),
+    disputes: listOf("/v1/disputes"),
+    events: listOf("/v1/events"),
+    webhooks: () => list(S_WH, {}),
+    createWebhook: postTo(S_WH),
+    deleteWebhook: (id: string) => call("DELETE", byId(S_WH, id)),
   };
 }
 export type StripeClient = ReturnType<typeof createStripeClient>;
@@ -366,8 +371,8 @@ export async function verifyStripeEvent(
   const key = await crypto.subtle.importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
   let valid = false;
   for (const [, hex] of signatures) {
-    const signature = Uint8Array.from({ length: 32 }, (_, index) => Number.parseInt(hex.slice(index * 2, index * 2 + 2), 16));
-    if (await crypto.subtle.verify("HMAC", key, signature, signed)) valid = true;
+    const signature = fromHex(hex);
+    if (signature && await crypto.subtle.verify("HMAC", key, signature, signed)) valid = true;
   }
   if (!valid) throw new StripeError("bad_signature");
   let event: unknown;

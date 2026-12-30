@@ -71,16 +71,17 @@ account's key later picks the work up again.
 
 ## Routes for the store's own code
 
-All six are private (`public: false`, `plugins:manage`) and take POST only.
+All nine are private (`public: false`, `plugins:manage`) and take POST only.
 Each refuses a call that carries a signed-in person, an Administrator or an API
 token included, before it reads a setting. Over HTTP EmDash lets only a signed-in
 person reach a private route, so a call with nobody is the store's own code.
 
 | Route | Input | Does |
 | --- | --- | --- |
-| `settlement/start` | `{ lock, successUrl, cancelUrl }` | Saves the attempt, then opens one Stripe page for it |
-| `settlement/verify` | `{ attemptId }` | Reads the payment, its refunds and its disputes from Stripe, and records them |
-| `settlement/cancel` | `{ attemptId }` | CAS-sets `cancelRequested = true`, reads session, expires only when `open` and not `processing`/`requires_action`, and re-reads terminal `expired-unpaid` in `0s` |
+| `settlement/capabilities` | `{ protocolVersion? }` (optional) | Returns versioned protocol/capability preflight ack (`ok: true`, tombstone and submit verification support); rejects version skew |
+| `settlement/start` | `{ lock, successUrl, cancelUrl }` | Saves the attempt (or returns `not-created` if fenced by a pre-creation cancel tombstone), then opens one Stripe page for it |
+| `settlement/verify` | `{ attemptId }` | Reads the payment, its refunds and its disputes from Stripe, and records them (returns `not-created` for a cancel tombstone; `UNKNOWN_ATTEMPT` when absent) |
+| `settlement/cancel` | `{ attemptId }` | CAS-sets `cancelRequested = true` (or persists an idempotent pre-creation `not-created` tombstone if called before `start`), expires only when `open` and not `processing`/`requires_action`, and re-reads terminal `expired-unpaid` in `0s` |
 | `settlement/submit` | Authorize.net `AcceptUI.js` only | Refused with `BAD_REQUEST` for Stripe attempts |
 | `settlement/webhook` | The raw request body as bytes, with the `stripe-signature` header | Checks the signature, then does what `verify` does |
 | `settlement/reverse` | `{ commandId, attemptId, amountMinor }` | Refunds once per `commandId` |

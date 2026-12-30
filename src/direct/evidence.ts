@@ -1,3 +1,4 @@
+import { isRecord } from "./stripe.js";
 import {
   DIRECT_MODES,
   DIRECT_PROVIDERS,
@@ -24,11 +25,9 @@ export class HostProofError extends Error {
   }
 }
 
-const isObject = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
 const isText = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
 const hasExactly = (value: unknown, fields: readonly string[]) => {
-  const keys = isObject(value) ? Object.keys(value) : [];
+  const keys = isRecord(value) ? Object.keys(value) : [];
   return keys.length === fields.length && fields.every(field => keys.includes(field));
 };
 const isIntegerFrom = (minimum: number) => (value: unknown) =>
@@ -54,7 +53,7 @@ const EVIDENCE_CHECKS: ReadonlyArray<readonly [keyof FinancialEventEvidence, (va
 ];
 
 function pickChecked<T extends FinancialEventEvidence | SettlementIdentity>(source: T, checks: typeof EVIDENCE_CHECKS): T {
-  if (!isObject(source)) throw new HostProofError("invalid_evidence");
+  if (!isRecord(source)) throw new HostProofError("invalid_evidence");
   const picked: Record<string, unknown> = {};
   for (const [field, valid] of checks) {
     const value = source[field];
@@ -92,17 +91,17 @@ export function parseHostProofKeyRing(setting: string): HostProofKeyRing {
     throw new HostProofError("invalid_key_ring");
   }
   if (
-    !isObject(ring) || !isText(ring.activeKid) || !isObject(ring.keys) ||
+    !isRecord(ring) || !isText(ring.activeKid) || !isRecord(ring.keys) ||
     !Object.hasOwn(ring.keys, ring.activeKid) ||
     !Object.entries(ring.keys).every(([kid, key]) => isText(kid) && typeof key === "string" && HEX_32_BYTES.test(key))
   ) throw new HostProofError("invalid_key_ring");
   return { activeKid: ring.activeKid, keys: ring.keys as Record<string, string> };
 }
 
-const toHex = (bytes: Uint8Array) => Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+export const toHex = (bytes: Uint8Array) => Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
 
 /** Null for anything but 32 bytes of lowercase hex. */
-function fromHex(hex: unknown): Uint8Array<ArrayBuffer> | null {
+export function fromHex(hex: unknown): Uint8Array<ArrayBuffer> | null {
   if (typeof hex !== "string" || !HEX_32_BYTES.test(hex)) return null;
   const bytes = new Uint8Array(32);
   for (let i = 0; i < 32; i += 1) bytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
@@ -110,7 +109,7 @@ function fromHex(hex: unknown): Uint8Array<ArrayBuffer> | null {
 }
 
 const ringKey = (ring: HostProofKeyRing, kid: unknown) =>
-  isObject(ring) && isObject(ring.keys) && isText(kid) && Object.hasOwn(ring.keys, kid) ? fromHex(ring.keys[kid]) : null;
+  isRecord(ring) && isRecord(ring.keys) && isText(kid) && Object.hasOwn(ring.keys, kid) ? fromHex(ring.keys[kid]) : null;
 
 async function financialEventMac(key: Uint8Array<ArrayBuffer>, canonicalJson: string): Promise<Uint8Array> {
   const hmacKey = await crypto.subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);

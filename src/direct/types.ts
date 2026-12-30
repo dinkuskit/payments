@@ -83,6 +83,7 @@ export type DirectAttemptFlow = (typeof DIRECT_ATTEMPT_FLOWS)[number];
 export interface InFlightSubmission {
   id: string;
   sentAt: string;
+  idempotencyKey?: string;
 }
 
 export interface OrderScanState {
@@ -146,6 +147,10 @@ export interface DirectAttemptRecord extends SettlementIdentity, LeasedRecord {
   scannedTo?: number;
   /** True once a cancellation was requested on this attempt, fencing any new mint or charge submission. */
   cancelRequested?: boolean;
+  /** True when `settlement/cancel` fenced this attemptId before `settlement/start` created a row. */
+  cancelTombstone?: boolean;
+  /** Bitmask of explicitly bound tombstone fields (1 = orderId, 2 = lockVersion). */
+  tombstoneBound?: number;
   /** Distinguishes Authorize.net AcceptUI.js lightbox attempts from pre-upgrade Accept Hosted records. */
   flow?: DirectAttemptFlow;
   /** Durable lease saved before calling Authorize.net `createTransactionRequest` for AcceptUI.js `opaqueData`. */
