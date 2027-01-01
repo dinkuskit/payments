@@ -26,6 +26,42 @@ export function sha256Hex(bytes) {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
+// Sandboxed Registry plugins are Block Kit JSON only. React and Kumo belong to trusted native admin entries.
+const FORBIDDEN_PACKAGE = String.raw`(?:react|react-dom|@cloudflare\/kumo)(?:\/[^"'\`]*)?`;
+const FORBIDDEN_SPECIFIER = new RegExp(`^${FORBIDDEN_PACKAGE}$`);
+const FORBIDDEN_REGISTRY_CODE = [
+  // import/export from, side-effect import, import() and require(), minified or not.
+  new RegExp(String.raw`(?:\bfrom|\bimport|\brequire)\s*\(?\s*(["'\`])${FORBIDDEN_PACKAGE}\1`, "g"),
+  // A copy of React or Kumo inlined into the bundle.
+  /(["'`])react\.(?:transitional\.)?element\1/g,
+  /__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED|__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE/g,
+  /node_modules\/(?:react|react-dom|@cloudflare\/kumo)\//g,
+];
+
+/** Returns each React or Kumo reference found in Registry backend code. */
+export function findForbiddenRegistryCode(code) {
+  return [...new Set(FORBIDDEN_REGISTRY_CODE.flatMap((pattern) => [...code.matchAll(pattern)].map(([match]) => match)))];
+}
+
+function assertBlockKitOnly(bytes, measuredPath) {
+  const found = findForbiddenRegistryCode(bytes.toString("utf8"));
+  if (found.length) throw new Error(`${measuredPath} must not contain React or Kumo (Block Kit only): ${found.join(", ")}`);
+}
+
+/** Walks the sandbox entry's local source graph; packages stay external, so each bare import is checked by name. */
+export async function findForbiddenSandboxImports(entry, root = process.cwd()) {
+  // Lazy: changeset parsing imports this module before npm ci.
+  const { build } = await import("esbuild");
+  const { metafile } = await build({
+    entryPoints: [entry], absWorkingDir: root, bundle: true, write: false, metafile: true,
+    packages: "external", format: "esm", platform: "neutral", logLevel: "silent",
+  });
+  return Object.entries(metafile.inputs).flatMap(([file, { imports }]) => [
+    ...(/\.[jt]sx$/.test(file) ? [`${file} is JSX in the sandbox source graph`] : []),
+    ...imports.filter(({ path, external }) => external && FORBIDDEN_SPECIFIER.test(path)).map(({ path }) => `${file} imports ${path}`),
+  ]);
+}
+
 function byteCount(value, field) {
   if (!Number.isSafeInteger(value) || value < 0) {
     throw new Error(`Invalid ${field}: expected a non-negative integer.`);
@@ -223,6 +259,7 @@ export function evaluatePluginArtifactBudget({
 
 export async function inspectPluginBytes(path, options = {}) {
   const built = await readFile(path);
+  assertBlockKitOnly(built, options.measuredPath ?? path);
   return evaluatePluginArtifactBudget({
     ...options,
     measuredPath: options.measuredPath ?? path,
@@ -260,6 +297,7 @@ export async function verifyPackagedRegistryBundle({
     throw new Error(`Upstream EmDash Registry bundle validation failed for ${displayTarballPath}: ${result.error.code} (${result.error.message})`);
   }
   const { backend, manifest } = result.value;
+  assertBlockKitOnly(Buffer.from(backend), `${displayTarballPath} ${DEFAULT_REGISTRY_ARTIFACT}`);
   const built = await readFile(builtPluginPath);
   const builtPlugin = { path: displayBuiltPluginPath, bytes: built.byteLength, sha256: sha256Hex(built) };
   const packagedBackend = { artifact: DEFAULT_REGISTRY_ARTIFACT, bytes: backend.byteLength, sha256: sha256Hex(backend) };
