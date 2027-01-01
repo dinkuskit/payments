@@ -3,11 +3,11 @@ import { createBudget } from "./budget.js";
 import { isPlainRecord, isPositive, requireInput } from "./core.js";
 import { financialEventEvidence, settlementIdentity } from "./evidence.js";
 import { directStorage, ledgerEventId, QUERY_VALUES, type DirectStorage } from "./ledger.js";
-import type { JsonRecord } from "./stripe.js";
 import { DIRECT_ATTEMPT_STATUSES } from "./types.js";
+import { isString, type JsonRecord } from "./validation.js";
 
 export const LOOKUP_ID = /^[A-Za-z0-9_.:-]{1,500}$/;
-const validId = (value: unknown): value is string => typeof value === "string" && LOOKUP_ID.test(value);
+const validId = (value: unknown): value is string => isString(value) && LOOKUP_ID.test(value);
 
 type Reads = { [K in "attempts" | "ledger"]: Pick<DirectStorage[K], "query"> };
 

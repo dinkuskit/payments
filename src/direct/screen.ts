@@ -14,6 +14,7 @@ import {
   type SavedWebhook, type StripeAccount,
 } from "./stripe.js";
 import type { DirectAttemptRecord, DirectProvider } from "./types.js";
+import { isString } from "./validation.js";
 
 type Context = Pick<PluginContext, "settings" | "storage" | "http" | "site">;
 type Block = { type: string; [field: string]: unknown };
@@ -444,12 +445,12 @@ async function removeDrainingKey(ctx: Context, saved: SavedKeys, bindingPrefix: 
   return note(V_DEF, "Draining key removed", `Removed ${keyLabel(target)} from draining keys.`);
 }
 
-const text = (value: unknown) => (typeof value === "string" ? value.trim() : "");
+const text = (value: unknown) => (isString(value) ? value.trim() : "");
 
 /** Handle one request to the settings page and draw it. */
 export async function directScreen(ctx: Context, input: Record<string, unknown>): Promise<Screen> {
   const saved = await readProviderKeys(ctx.settings);
-  const action = (input.type === "form_submit" || input.type === "block_action") && typeof input.action_id === "string" ? input.action_id : "";
+  const action = (input.type === "form_submit" || input.type === "block_action") && isString(input.action_id) ? input.action_id : "";
   const values = typeof input.values === "object" && input.values !== null ? input.values as Record<string, unknown> : {};
   let notice: Notice | undefined;
   let unfinished = false;

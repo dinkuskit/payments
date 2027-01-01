@@ -8,11 +8,12 @@ import {
 import { sha256Hex, type StripeKeys } from "./keys.js";
 import { createAttempt, releaseLease, saveProgress } from "./ledger.js";
 import {
-  disputeKinds, encodeForm, hasInFlightIntent, isRecord, readAll, readCheckout, StripeError, type JsonRecord, type StripeClient,
+  disputeKinds, encodeForm, hasInFlightIntent, readAll, readCheckout, StripeError, type StripeClient,
 } from "./stripe.js";
 import type {
   DirectAttemptRecord, FinancialOperationType, ReversalOperationRecord, SettlementLedgerRecord, StripeRecoveryState,
 } from "./types.js";
+import { isRecord, isString, type JsonRecord } from "./validation.js";
 
 export { acknowledge, MAX_ACKS, SettlementRefusal, type AttemptResult, type ReversalResult, type SignedEvent } from "./core.js";
 
@@ -56,14 +57,14 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
   /** Save the session Stripe answered with. Null when it is not this attempt's, or the lease was lost. */
   async function saveSession(held: DirectAttemptRecord, session: JsonRecord): Promise<DirectAttemptRecord | null> {
     const { id, url, created, expires_at: expiresAt } = session;
-    const sessionUrl = typeof url === "string" && isStoreUrl(url) ? url : null;
-    if (typeof id !== "string" || !/^cs_[A-Za-z0-9_]{1,200}$/.test(id) || !isPositive(created) || !isPositive(expiresAt) ||
+    const sessionUrl = isString(url) && isStoreUrl(url) ? url : null;
+    if (!isString(id) || !/^cs_[A-Za-z0-9_]{1,200}$/.test(id) || !isPositive(created) || !isPositive(expiresAt) ||
         !names(session, held) || !describes(session, held) || session.amount_total !== held.amountMinor || session.currency !== "usd" ||
         (session.status === "open" && !sessionUrl)) {
       await finish(held, null, { status: "review", reason: "session_mismatch", continuation: null });
       return null;
     }
-    const piId = typeof session.payment_intent === "string" ? session.payment_intent : isRecord(session.payment_intent) && typeof session.payment_intent.id === "string" ? session.payment_intent.id : undefined;
+    const piId = isString(session.payment_intent) ? session.payment_intent : isRecord(session.payment_intent) && isString(session.payment_intent.id) ? session.payment_intent.id : undefined;
     const progress = {
       // A page that is no longer open must not be offered to a shopper while its payment is still unread.
       status: session.status === "open" ? "open" : "held", sessionId: id, sessionUrl, sessionCreatedAt: created, sessionExpiresAt: expiresAt,
@@ -131,7 +132,7 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
   async function sync(row: BoundAttempt, held: boolean, read?: JsonRecord): Promise<AttemptResult> {
     const prior = row.continuation;
     const ps = prior?.stripe;
-    const canResume = !read && held && Boolean(ps?.pi && ps.pi === row.paymentId && typeof ps.amt === "number" && typeof ps.cur === "string");
+    const canResume = !read && held && Boolean(ps?.pi && ps.pi === row.paymentId && typeof ps.amt === "number" && isString(ps.cur));
     const rl = canResume && (row.reason === "budget_spent" || prior?.phase === "facts" || prior?.phase === "order_scan" || Boolean(ps?.ra || ps?.da));
     let paymentId: string, amountMinor: number, currency: string, charge: JsonRecord | null = null, chId = ps?.ch;
 
@@ -154,7 +155,7 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
           : result({ ...row, status, reason }, reading.state === "unclear" && matches ? { outcome: "unknown" } : {});
       }
       ({ paymentId, amountMinor, currency, charge } = reading);
-      if (typeof charge?.id === "string") chId = charge.id;
+      if (isString(charge?.id)) chId = charge.id;
     }
 
     const known = new Map<string, SettlementLedgerRecord>();
@@ -172,7 +173,7 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
           const page = await list({ payment_intent: paymentId, ...(after ? { starting_after: after } : {}) });
           if (!await onPage(page.items)) { unread ??= "budget_spent"; break; }
           const lastId = page.items.at(-1)?.id;
-          if (!page.more || !page.items.length || typeof lastId !== "string" || lastId === after) done = true; else after = lastId;
+          if (!page.more || !page.items.length || !isString(lastId) || lastId === after) done = true; else after = lastId;
         }
       } catch (error) { unread = failure(error); }
       return { done, after };
@@ -181,7 +182,7 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
     const needRefunds = charge?.amount_refunded !== 0 || !charge || row.status === "paid" || row.status === "review" || row.reason === "refund_failed";
     if (!needRefunds) rd = true;
     else ({ done: rd, after: ra } = await paginate(rd, ra, stripe.refunds, async items => {
-      const failedIds = items.flatMap(r => (r.status === "failed" || r.status === "canceled") && typeof r.id === "string" ? [r.id] : []);
+      const failedIds = items.flatMap(r => (r.status === "failed" || r.status === "canceled") && isString(r.id) ? [r.id] : []);
       if (failedIds.length) {
         const res = await resolveKeys(row, failedIds.flatMap(id => [{ operationType: "full_refund" as const, providerOpId: id }, { operationType: "partial_refund" as const, providerOpId: id }]), known, 1);
         for (const v of res.values()) { if (v === "conflict") conflict = true; else if (v === "unresolved") return false; else if (typeof v === "object") bounced = true; }
@@ -218,7 +219,7 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
 
   function readFact(item: JsonRecord, paymentId: string, operationType: FinancialOperationType): Fact {
     const { id, amount, currency } = item;
-    if (item.payment_intent !== paymentId || typeof id !== "string" || !isPositive(amount) || typeof currency !== "string") {
+    if (item.payment_intent !== paymentId || !isString(id) || !isPositive(amount) || !isString(currency)) {
       throw new StripeError("stripe_unreadable");
     }
     return { operationType, providerOpId: id, amountMinor: amount, currency: currency.toUpperCase() };
@@ -316,7 +317,7 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
     const object = isRecord(event.data) && isRecord(event.data.object) ? event.data.object : {};
     const answer = { eventId: String(event.id), type };
     const { id } = object;
-    const isSession = type.startsWith("checkout.session.") && typeof id === "string";
+    const isSession = type.startsWith("checkout.session.") && isString(id);
     const paymentId = type.startsWith("payment_intent.") ? id : /^(?:charge|refund)\./.test(type) ? object.payment_intent : null;
 
     // A payment already recorded is known by its own ID. One that isn't yet carries its attempt's.
@@ -376,7 +377,7 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
     }
 
     const { id, status } = refund;
-    if (typeof id !== "string" || !id || refund.payment_intent !== held.paymentId || refund.amount !== held.amountMinor || refund.currency !== "usd") {
+    if (!isString(id) || !id || refund.payment_intent !== held.paymentId || refund.amount !== held.amountMinor || refund.currency !== "usd") {
       return settle(null, { status: "review", reason: "refund_mismatch" });
     }
     if (status === "failed" || status === "canceled") return settle(null, { status: "refused", providerOpId: id, reason: `refund_${status}` });

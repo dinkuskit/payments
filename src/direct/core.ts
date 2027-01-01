@@ -8,12 +8,12 @@ import {
   releaseLease, rescheduleDue, sameSettlement, saveCursor, saveProgress, type CreateResult, type DirectStorage, type LedgerFacts, type Progress, type RowStore,
 } from "./ledger.js";
 export { isCount as isPositive, iso };
-import { isRecord } from "./stripe.js";
 import type {
   DirectAttemptRecord, DirectAttemptStatus, DirectMode, DirectProvider, FinancialEventEvidence, FinancialOperationType,
   HostProofKeyRing, LeasedRecord, OrderScanState, PendingFact, ReversalOperationRecord, SettlementIdentity,
   SettlementLedgerRecord, SignedFinancialProof,
 } from "./types.js";
+import { hasText, isRecord } from "./validation.js";
 
 export const LEASE_MS = 35_000;
 export const RETRY_MS = 60_000;
@@ -94,7 +94,7 @@ export interface OrderTotals {
 export const afterItsBeginning = ({ operationType }: Pick<Fact, "operationType">) => Number(operationType === "dispute_lost");
 export const MAX_ATTEMPT_ID = 500;
 export const isText = (value: unknown, max = MAX_ATTEMPT_ID): value is string =>
-  typeof value === "string" && value.trim().length > 0 && value.length <= max;
+  hasText(value) && value.length <= max;
 export const hasControlChars = (value: string): boolean => {
   for (let i = 0; i < value.length; i += 1) {
     const c = value.charCodeAt(i);
