@@ -1109,3 +1109,23 @@ test("an answer is read even where the runtime keeps its byte order mark", async
   const answer = { ok: true, status: 200, text: async () => `﻿${JSON.stringify({ gatewayId: MERCHANT, messages: { resultCode: "Ok", message: [] } })}` };
   assert.equal((await createAnetClient(async () => answer, { mode: "test", ...secrets }).merchant()).gatewayId, MERCHANT);
 });
+
+test("Authorize.net declines share numeric codes but unclear charges may report a prefixed diagnostic", async () => {
+  const input = { opaqueData: { dataDescriptor: "test", dataValue: "test" }, amountMinor: 100, invoiceRef: id };
+  for (const [errorCode, decline, unclear] of [
+    ["000054", "000054", "000054"],
+    ["E00040", "declined", "E00040"],
+    ["1234567", "declined", "transaction_unclear"],
+    [undefined, "declined", "transaction_unclear"],
+  ]) {
+    let responseCode = "2";
+    const client = createAnetClient(async () => Response.json({
+      transactionResponse: { responseCode, errors: [{ errorCode }] },
+    }), { mode: "test", ...secrets });
+    assert.deepEqual(await client.reverse({}), { refused: decline });
+    assert.deepEqual(await client.chargeAcceptUi(input), { outcome: "declined", code: decline });
+    responseCode = "3";
+    assert.deepEqual(await client.reverse({}), { refused: decline });
+    assert.deepEqual(await client.chargeAcceptUi(input), { outcome: "unclear", code: unclear });
+  }
+});

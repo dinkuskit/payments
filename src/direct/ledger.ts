@@ -17,6 +17,7 @@ import {
   type SettlementIdentity,
   type SettlementLedgerRecord,
 } from "./types.js";
+import { hasText, isString } from "./validation.js";
 
 /*
  * Plugin storage has no transaction across rows, so each write here is one
@@ -91,7 +92,6 @@ export const IDENTITY_FIELDS = [
   "provider", "merchantAccountId", "mode", "storeId", "orderId", "lockVersion", "amountMinor", "currency",
 ] as const satisfies ReadonlyArray<keyof SettlementIdentity>;
 
-const hasText = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
 const isId = (value: unknown): value is string => hasText(value) && value.length <= MAX_ID_LENGTH;
 export const isCount = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value > 0;
@@ -220,6 +220,9 @@ export async function createReversalOperation(
   return createOnce(operations, record, [...IDENTITY_FIELDS, "attemptId", "operationType", "paymentId"], "refundRef");
 }
 
+export const ledgerEventId = ({ provider, merchantAccountId, mode, operationType, providerOpId }: FinancialEventEvidence) =>
+  `${provider}:${merchantAccountId}:${mode}:${operationType}:${providerOpId}`;
+
 export type LedgerFacts = FinancialEventEvidence & {
   /** Epoch ms this plugin first saw the event. */
   observedAt: number;
@@ -233,8 +236,7 @@ export type LedgerFacts = FinancialEventEvidence & {
 export function buildLedgerRecord(facts: LedgerFacts): SettlementLedgerRecord {
   checkedIdentity(facts);
   const evidence = financialEventEvidence(facts);
-  const { provider, merchantAccountId, mode, operationType, providerOpId } = evidence;
-  const id = `${provider}:${merchantAccountId}:${mode}:${operationType}:${providerOpId}`;
+  const id = ledgerEventId(evidence);
   requireRecord(isId(id));
   return {
     ...evidence,
@@ -492,4 +494,4 @@ export async function acknowledgeLedgerEvent(
 }
 
 export const saveCursor = (cursors: CursorStore, key: string, rev: string | null, data: unknown, now: number) =>
-  cursors.compareAndSet(key, rev, { value: typeof data === "string" ? data : JSON.stringify(data), updatedAt: iso(now) });
+  cursors.compareAndSet(key, rev, { value: isString(data) ? data : JSON.stringify(data), updatedAt: iso(now) });

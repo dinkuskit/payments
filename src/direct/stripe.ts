@@ -1,6 +1,7 @@
 import { rethrowBudget } from "./budget.js";
 import { fromHex } from "./evidence.js";
 import type { DirectMode, FinancialOperationType } from "./types.js";
+import { isRecord, isString, recordOf, type JsonRecord } from "./validation.js";
 
 /*
  * Stripe over plain `fetch`, with the merchant's own key. The official SDK is
@@ -17,12 +18,8 @@ export const STRIPE_API_VERSION = "2026-08-26.dahlia";
 const TIMEOUT_MS = 12_000;
 const SIGNATURE_TOLERANCE_SECONDS = 300;
 
-export type JsonRecord = Record<string, unknown>;
+export { isRecord, recordOf, type JsonRecord } from "./validation.js";
 export type StripeFetch = (url: string, init?: RequestInit) => Promise<Response>;
-
-export const isRecord = (value: unknown): value is JsonRecord =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-export const recordOf = (value: unknown): JsonRecord => (isRecord(value) ? value : {});
 
 /** The message is a short code. It never contains the key, Stripe's text or order data. */
 export class StripeError extends Error {
@@ -44,12 +41,12 @@ export class StripeError extends Error {
 
 /** Test or live, from the key itself. Null for anything that is not a full or restricted secret key. */
 export function stripeKeyMode(key: unknown): DirectMode | null {
-  const match = typeof key === "string" ? /^(?:sk|rk)_(test|live)_[A-Za-z0-9_]{6,240}$/.exec(key) : null;
+  const match = isString(key) ? /^(?:sk|rk)_(test|live)_[A-Za-z0-9_]{6,240}$/.exec(key) : null;
   return match ? (match[1] as DirectMode) : null;
 }
 
 export function isWebhookSecret(value: unknown): value is string {
-  if (typeof value !== "string" || value.length > 255) return false;
+  if (!isString(value) || value.length > 255) return false;
   const [prefix, ...rest] = value.split("_");
   return prefix === "whsec" && /^[A-Za-z0-9+/=_-]{6,}$/.test(rest.join("_"));
 }
@@ -91,7 +88,7 @@ export interface StripeAccount {
  */
 export function readStripeAccount(value: unknown): StripeAccount {
   const account = recordOf(value);
-  if (account.object !== "account" || typeof account.id !== "string" || !/^acct_[A-Za-z0-9]{1,200}$/.test(account.id)) {
+  if (account.object !== "account" || !isString(account.id) || !/^acct_[A-Za-z0-9]{1,200}$/.test(account.id)) {
     throw new StripeError("account_unreadable");
   }
   const requirements = recordOf(account.requirements);
@@ -147,8 +144,8 @@ export function createStripeClient(fetch: StripeFetch, key: string) {
     if (!response.ok) {
       const error = recordOf(recordOf(body).error);
       const code = [error.type === "idempotency_error" ? error.type : error.code, error.type]
-        .find(value => typeof value === "string" && /^[a-z0-9_]{1,64}$/.test(value));
-      throw new StripeError(typeof code === "string" ? code : "stripe_error", response.status);
+        .find(value => isString(value) && /^[a-z0-9_]{1,64}$/.test(value));
+      throw new StripeError(isString(code) ? code : "stripe_error", response.status);
     }
     if (!isRecord(body)) throw new StripeError("stripe_unreadable");
     if (typeof body.livemode === "boolean" && body.livemode !== (mode === "live")) throw new StripeError("mode_mismatch");
@@ -230,8 +227,8 @@ export function readCheckout(session: JsonRecord): CheckoutReading {
   const charge = isRecord(intent) && isRecord(intent.latest_charge) ? intent.latest_charge : null;
   if (isRecord(intent) && intent.status === "succeeded") {
     const { id, amount_received: amount, currency } = intent;
-    return typeof id === "string" && id && typeof amount === "number" && Number.isSafeInteger(amount) &&
-      typeof currency === "string" && /^[a-z]{3}$/.test(currency)
+    return isString(id) && id && typeof amount === "number" && Number.isSafeInteger(amount) &&
+      isString(currency) && /^[a-z]{3}$/.test(currency)
       ? { state: "paid", paymentId: id, amountMinor: amount, currency: currency.toUpperCase(), charge }
       : { state: "unclear" };
   }
@@ -313,7 +310,7 @@ export async function ensureStripeWebhook(
   const { items, more } = await stripe.webhooks();
   if (saved && more && !items.some(item => item.id === saved.endpointId)) throw new StripeError("list_incomplete");
   // The saved one is known by its ID: an owner can edit our tag, or choose all events, and it still delivers.
-  const mine = items.filter(item => item.url === url && typeof item.id === "string" &&
+  const mine = items.filter(item => item.url === url && isString(item.id) &&
     (item.id === saved?.endpointId || recordOf(item.metadata).managed_by === OWNER_TAG));
   const delivering = mine.find(({ id, status, enabled_events: events }) =>
     saved !== null && saved.url === url && id === saved.endpointId && status === "enabled" &&
@@ -334,7 +331,7 @@ export async function ensureStripeWebhook(
       if (error instanceof StripeError && error.status === 0 && error.code !== "redirect_refused") return make();
       throw error;
     });
-    if (typeof made.id !== "string" || !isWebhookSecret(made.secret)) throw new StripeError("webhook_unreadable");
+    if (!isString(made.id) || !isWebhookSecret(made.secret)) throw new StripeError("webhook_unreadable");
     return { webhook: { secret: made.secret, endpointId: made.id, url }, created: true, stale: others(made.id) };
   } catch (error) {
     if (!(error instanceof StripeError) || !saved || delivering) throw error;
@@ -377,6 +374,6 @@ export async function verifyStripeEvent(
   if (!valid) throw new StripeError("bad_signature");
   let event: unknown;
   try { event = JSON.parse(new TextDecoder().decode(payload)); } catch { throw new StripeError("bad_event"); }
-  if (!isRecord(event) || typeof event.id !== "string" || typeof event.type !== "string") throw new StripeError("bad_event");
+  if (!isRecord(event) || !isString(event.id) || !isString(event.type)) throw new StripeError("bad_event");
   return event;
 }

@@ -1,4 +1,3 @@
-import { isRecord } from "./stripe.js";
 import {
   DIRECT_MODES,
   DIRECT_PROVIDERS,
@@ -8,6 +7,7 @@ import {
   type SettlementIdentity,
   type SignedFinancialProof,
 } from "./types.js";
+import { hasText, isRecord, isString } from "./validation.js";
 
 /** Name of the secret setting holding the key ring, the same in Payments and Commerce. */
 export const HOST_PROOF_KEY_SETTING = "host_proof_key";
@@ -25,7 +25,6 @@ export class HostProofError extends Error {
   }
 }
 
-const isText = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
 const hasExactly = (value: unknown, fields: readonly string[]) => {
   const keys = isRecord(value) ? Object.keys(value) : [];
   return keys.length === fields.length && fields.every(field => keys.includes(field));
@@ -33,7 +32,7 @@ const hasExactly = (value: unknown, fields: readonly string[]) => {
 const isIntegerFrom = (minimum: number) => (value: unknown) =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= minimum;
 const isOneOf = (allowed: readonly string[]) => (value: unknown) =>
-  typeof value === "string" && allowed.includes(value);
+  isString(value) && allowed.includes(value);
 
 /**
  * Every signed field and its check, in the sorted order the canonical JSON uses.
@@ -41,15 +40,15 @@ const isOneOf = (allowed: readonly string[]) => (value: unknown) =>
  */
 const EVIDENCE_CHECKS: ReadonlyArray<readonly [keyof FinancialEventEvidence, (value: unknown) => boolean]> = [
   ["amountMinor", isIntegerFrom(0)],
-  ["currency", value => typeof value === "string" && /^[A-Z]{3}$/.test(value)],
+  ["currency", value => isString(value) && /^[A-Z]{3}$/.test(value)],
   ["lockVersion", isIntegerFrom(1)],
-  ["merchantAccountId", isText],
+  ["merchantAccountId", hasText],
   ["mode", isOneOf(DIRECT_MODES)],
   ["operationType", isOneOf(FINANCIAL_OPERATION_TYPES)],
-  ["orderId", isText],
+  ["orderId", hasText],
   ["provider", isOneOf(DIRECT_PROVIDERS)],
-  ["providerOpId", isText],
-  ["storeId", isText],
+  ["providerOpId", hasText],
+  ["storeId", hasText],
 ];
 
 function pickChecked<T extends FinancialEventEvidence | SettlementIdentity>(source: T, checks: typeof EVIDENCE_CHECKS): T {
@@ -91,9 +90,9 @@ export function parseHostProofKeyRing(setting: string): HostProofKeyRing {
     throw new HostProofError("invalid_key_ring");
   }
   if (
-    !isRecord(ring) || !isText(ring.activeKid) || !isRecord(ring.keys) ||
+    !isRecord(ring) || !hasText(ring.activeKid) || !isRecord(ring.keys) ||
     !Object.hasOwn(ring.keys, ring.activeKid) ||
-    !Object.entries(ring.keys).every(([kid, key]) => isText(kid) && typeof key === "string" && HEX_32_BYTES.test(key))
+    !Object.entries(ring.keys).every(([kid, key]) => hasText(kid) && isString(key) && HEX_32_BYTES.test(key))
   ) throw new HostProofError("invalid_key_ring");
   return { activeKid: ring.activeKid, keys: ring.keys as Record<string, string> };
 }
@@ -102,14 +101,14 @@ export const toHex = (bytes: Uint8Array) => Array.from(bytes, byte => byte.toStr
 
 /** Null for anything but 32 bytes of lowercase hex. */
 export function fromHex(hex: unknown): Uint8Array<ArrayBuffer> | null {
-  if (typeof hex !== "string" || !HEX_32_BYTES.test(hex)) return null;
+  if (!isString(hex) || !HEX_32_BYTES.test(hex)) return null;
   const bytes = new Uint8Array(32);
   for (let i = 0; i < 32; i += 1) bytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
   return bytes;
 }
 
 const ringKey = (ring: HostProofKeyRing, kid: unknown) =>
-  isRecord(ring) && isRecord(ring.keys) && isText(kid) && Object.hasOwn(ring.keys, kid) ? fromHex(ring.keys[kid]) : null;
+  isRecord(ring) && isRecord(ring.keys) && hasText(kid) && Object.hasOwn(ring.keys, kid) ? fromHex(ring.keys[kid]) : null;
 
 async function financialEventMac(key: Uint8Array<ArrayBuffer>, canonicalJson: string): Promise<Uint8Array> {
   const hmacKey = await crypto.subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
@@ -161,7 +160,7 @@ export async function verifyFinancialEvent(
 /** Derive one key ring entry from the host's root secret. */
 export async function deriveHostProofKeyHex(rootBytes: Uint8Array<ArrayBuffer>, kid: string): Promise<string> {
   if (!(rootBytes instanceof Uint8Array) || rootBytes.length < 32) throw new HostProofError("invalid_root_key");
-  if (!isText(kid)) throw new HostProofError("invalid_key_ring");
+  if (!hasText(kid)) throw new HostProofError("invalid_key_ring");
   const root = await crypto.subtle.importKey("raw", rootBytes, "HKDF", false, ["deriveBits"]);
   const bits = await crypto.subtle.deriveBits(
     { name: "HKDF", hash: "SHA-256", salt: encoder.encode(HKDF_SALT), info: encoder.encode(kid) },

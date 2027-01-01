@@ -1,8 +1,9 @@
 import type { PluginContext } from "emdash/plugin";
 import { checkAuthorizeNetAccount } from "../authorize-net/config.js";
 import { toHex } from "./evidence.js";
-import { isRecord, isWebhookSecret, stripeKeyMode, type JsonRecord, type SavedWebhook } from "./stripe.js";
+import { isWebhookSecret, stripeKeyMode, type SavedWebhook } from "./stripe.js";
 import type { DirectMode, DirectProvider } from "./types.js";
+import { hasText, isRecord, isString, type JsonRecord } from "./validation.js";
 
 /** Secret setting holding the store's own provider key. EmDash encrypts it at rest. */
 export const PROVIDER_KEYS_SETTING = "provider_keys";
@@ -108,7 +109,7 @@ export const anetBinding = ({ mode, merchantId, apiLoginId, transactionKey, sign
 export function parseClientKey(value: unknown): string | null | undefined {
   if (value === undefined) return undefined;
   if (value === null) return null;
-  if (typeof value === "string" && value.trim().length > 0 && value.length <= 256) return value.trim();
+  if (hasText(value) && value.length <= 256) return value.trim();
   return null;
 }
 
@@ -124,17 +125,17 @@ async function parseAnetKeys(saved: JsonRecord): Promise<AnetKeys | null> {
   if (binding !== await anetBinding(keys) || typeof ready !== "boolean") return null;
   const withClient = clientKey !== undefined ? { ...keys, clientKey } : keys;
   if (webhook === null) return { ...withClient, binding, ready, webhook };
-  if (!isRecord(webhook) || typeof webhook.webhookId !== "string" || typeof webhook.url !== "string") return null;
+  if (!isRecord(webhook) || !isString(webhook.webhookId) || !isString(webhook.url)) return null;
   return { ...withClient, binding, ready, webhook: { webhookId: webhook.webhookId, url: webhook.url } };
 }
 
 function isSavedWebhook(value: unknown): value is SavedWebhook {
-  const textOrNull = (field: unknown) => field === null || (typeof field === "string" && field.length > 0);
+  const textOrNull = (field: unknown) => field === null || (isString(field) && field.length > 0);
   return isRecord(value) && isWebhookSecret(value.secret) && textOrNull(value.endpointId) && textOrNull(value.url);
 }
 
 async function parseStripeKeys(saved: JsonRecord): Promise<StripeKeys | null> {
-  if (saved.provider !== "stripe" || typeof saved.key !== "string" || typeof saved.accountId !== "string") return null;
+  if (saved.provider !== "stripe" || !isString(saved.key) || !isString(saved.accountId)) return null;
   const { key, accountId, ready, webhook } = saved;
   const mode = stripeKeyMode(key);
   if (!mode || saved.mode !== mode || saved.binding !== await keyBinding(key, accountId)) return null;

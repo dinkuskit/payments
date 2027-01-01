@@ -34,7 +34,8 @@ const CONNECTED = {
 };
 
 test("a v0.6.1 store that used Connect upgrades without an error, takes its own keys, and never calls DinkusKit.com", async () => {
-  const old = await boot({ manifest: { ...released, id: INSTALLED_ID } });
+  // boot overlays the built manifest. Replacing the routes must also remove their MCP declarations.
+  const old = await boot({ manifest: { ...released, id: INSTALLED_ID, mcp: undefined } });
   const hosts: Array<{ dispose(): Promise<void> }> = [old];
   try {
     assert.deepEqual([old.manifest.version, old.manifest.storage, Object.keys(old.manifest.admin.settingsSchema!)], ["0.6.1", {}, [SETTING]]);
@@ -69,8 +70,8 @@ test("a v0.6.1 store that used Connect upgrades without an error, takes its own 
 
     // EmDash makes the storage indexes when it first runs the new version.
     assert.deepEqual(await indexes(), [
-      "attempts.dueAt", "attempts.invoiceRef", "attempts.invoiceRef unique", "attempts.paymentId", "attempts.reason", "attempts.updatedAt",
-      "ledger.dueAt", "ledger.orderId",
+      "attempts.dueAt", "attempts.invoiceRef", "attempts.invoiceRef unique", "attempts.orderId", "attempts.paymentId", "attempts.reason", "attempts.updatedAt",
+      "ledger.dueAt", "ledger.operationType", "ledger.orderId",
       "operations.dueAt", "operations.orderId", "operations.refundRef", "operations.refundRef unique",
     ]);
 
@@ -101,7 +102,7 @@ test("a v0.6.1 store that used Connect upgrades without an error, takes its own 
     // Every index the storage needs is reached as well: the ledger fixture's code takes
     // the plugin's place, with the same installed ID, storage and settings.
     const ledger = await boot({
-      code: ledgerFixtureCode, manifest: { id: INSTALLED_ID, hooks: [], routes: [{ name: "ledger", public: true, methods: ["POST"] }] },
+      code: ledgerFixtureCode, manifest: { id: INSTALLED_ID, mcp: undefined, hooks: [], routes: [{ name: "ledger", public: true, methods: ["POST"] }] },
     }); hosts.push(ledger);
     await ledger.restart(); // EmDash shares one sandbox runner per process; this drops the old host's.
     const send = async (call: LedgerCall) => {
@@ -134,7 +135,8 @@ test("a v0.6.1 store that used Connect upgrades without an error, takes its own 
     const due = new Date(NOW).toISOString();
     for (const [rows, where, id] of [
       ["attempts", { invoiceRef: "invoice-1" }, "attempt-1"], ["attempts", { dueAt: due }, "attempt-1"],
-      ["attempts", { paymentId: "pi_demo_001" }, "attempt-paid"],
+      ["attempts", { paymentId: "pi_demo_001" }, "attempt-paid"], ["attempts", { orderId: facts.orderId }, "attempt-1"],
+      ["ledger", { operationType: "capture", orderId: facts.orderId }, eventId],
       ["ledger", { orderId: facts.orderId }, eventId], ["ledger", { dueAt: due }, eventId],
       ["operations", { orderId: facts.orderId }, "command-1"], ["operations", { refundRef: "refund-1" }, "command-1"],
       ["operations", { dueAt: due }, "command-1"],
