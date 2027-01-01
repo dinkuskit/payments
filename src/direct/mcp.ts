@@ -12,26 +12,30 @@ const validId = (value: unknown): value is string => typeof value === "string" &
 type Reads = { [K in "attempts" | "ledger"]: Pick<DirectStorage[K], "query"> };
 
 // MCP metadata is stripped at build time. Enforce the same boundary on direct POSTs.
-const read = (run: (input: JsonRecord, rows: Reads) => Promise<unknown>): RouteEntry => ({
+const read = (hint: string, run: (input: JsonRecord, rows: Reads) => Promise<object | null>): RouteEntry => ({
   public: false, permission: "plugins:read", methods: ["POST"],
   async handler({ user, input }, ctx) {
     if (!user?.id || (user.role !== 40 && user.role !== 50)) throw new Error("Not authorized");
     try {
       requireInput(isPlainRecord(input));
-      return await run(input, directStorage(ctx.storage));
+      const result = await run(input, directStorage(ctx.storage));
+      if (result !== null) return result;
     } catch {
       // Never forward storage exceptions, provider data or caller input.
       throw new Error("Payment read unavailable");
     }
+    // Only a local pagination refusal returns null. EmDash 1.8 recognizes this
+    // shape natively; its sandbox forwards the message with HTTP 400.
+    throw Object.assign(new Error(hint), { name: "PluginRouteError", code: "READ_LIMIT", status: 422 });
   },
 });
 
 export const paymentReads = {
-  "mcp/status": read(async (input, { attempts }) => {
+  "mcp/status": read("Too many matches. Look up a specific paymentId.", async (input, { attempts }) => {
     const keys = Object.keys(input), [key] = keys;
     requireInput(keys.length === 1 && (key === "orderId" || key === "paymentId") && validId(input[key]));
     const page = await attempts.query({ where: { [key]: input[key] }, limit: 20 });
-    requireInput(!page.cursor);
+    if (page.cursor) return null;
     // Pre-creation cancellation fences use placeholder money and account fields.
     return { attempts: page.items.filter(({ data }) => !data.cancelTombstone).map(({ data }) => {
       const { status } = data;
@@ -40,7 +44,7 @@ export const paymentReads = {
       return { status, provider, mode, amountMinor, currency };
     }) };
   }),
-  "mcp/sales": read(async (input, { ledger }) => {
+  "mcp/sales": read("Sales request too broad. Retry with fewer orderIds.", async (input, { ledger }) => {
     const ids = input.orderIds;
     requireInput(Object.keys(input).every(key => key === "orderIds"));
     requireInput(ids === undefined || (Array.isArray(ids) && ids.length > 0 && ids.length <= QUERY_VALUES && ids.every(validId)));
@@ -50,6 +54,7 @@ export const paymentReads = {
     // One immutable capture per provider operation, including standalone sales.
     // Never expose a storage cursor or return a partial sum as the store total.
     do {
+      if (!budget.left()) return null;
       requireInput(budget.room(1));
       const page = await rows.query({
         where: { operationType: "capture", ...(ids ? { orderId: { in: ids } } : {}) }, limit: 100, cursor,

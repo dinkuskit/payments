@@ -134,3 +134,29 @@ test("EmDash discovers and dispatches only the two read tools on the built sandb
     assert.deepEqual(host.http.requests(), []);
   } finally { await host.dispose(); }
 });
+
+test("sandbox returns safe HTTP 400 guidance only for bounded MCP reads", async () => {
+  const host = await boot();
+  const query = vi.spyOn(PluginBridge.prototype, "storageQuery");
+  try {
+    const user = await host.fixtures.user({ email: "reader@example.invalid", role: "editor" });
+    for (const [route, body, calls, message] of [
+      ["mcp/status", { orderId: "sale-1" }, 1, "Too many matches. Look up a specific paymentId."],
+      ["mcp/sales", {}, 30, "Sales request too broad. Retry with fewer orderIds."],
+    ] as const) {
+      const request = () => host.actions.routes.request(route, {
+        method: "POST", user, body, headers: { "X-EmDash-Request": "1" },
+      });
+      // Simulate a continuation on every page without seeding thousands of D1 rows.
+      query.mockClear().mockResolvedValue({ items: [], cursor: "private" });
+      const response = await request();
+      assert.equal(response.status, 400);
+      assert.equal(query.mock.calls.length, calls);
+      assert.deepEqual((await response.json<{ error: unknown }>()).error, { code: "ROUTE_ERROR", message });
+      query.mockRejectedValue(new Error("private storage failure"));
+      const failure = await request();
+      assert.deepEqual((await failure.json<{ error: unknown }>()).error, { code: "ROUTE_ERROR", message: "Payment read unavailable" });
+    }
+    assert.deepEqual(host.http.requests(), []);
+  } finally { query.mockRestore(); await host.dispose(); }
+});

@@ -13,6 +13,7 @@ const tools = plugin.mcp.tools;
 const status = tools.payments_status_show, summary = tools.payments_sales_summary;
 const editor = { id: "editor", role: 40 }, admin = { id: "admin", role: 50 };
 const unavailable = { message: "Payment read unavailable" };
+const limitError = { name: "PluginRouteError", code: "READ_LIMIT", status: 422 };
 const empty = { count: 0, grossMinor: 0 };
 const payment = { provider: "stripe", mode: "live", amountMinor: 101, currency: "USD" };
 const facts = { ...payment, storeId: "store", orderId: "ord:1", merchantAccountId: "account", lockVersion: 1 };
@@ -77,8 +78,19 @@ test("lookup returns only closed values for every matching attempt, with no call
   assert.deepEqual(await call(meter, status, { orderId: "ord:1" }, admin), { attempts: [paid, { ...payment, status: "held" }] });
   assert.deepEqual(await call(meter, status, { orderId: "missing" }), { attempts: [] });
   assert.deepEqual(meter.calls, Array(3).fill("storage.attempts.query"));
+});
+
+test("status returns 20 matches but directs a broader lookup to paymentId without exposing records", async () => {
+  const { attempts, meter } = fixture();
+  const input = { orderId: attempt.orderId };
   for (let i = 0; i < 20; i++) attempts.set(String(i), { ...attempt, id: String(i) });
-  await assert.rejects(call(meter, status, { orderId: "ord:1" }), unavailable);
+  assert.equal((await call(meter, status, input)).attempts.length, 20);
+  meter.reset();
+  attempts.set("private", { ...attempt, id: "private" });
+  await assert.rejects(call(meter, status, input), {
+    ...limitError, message: "Too many matches. Look up a specific paymentId.",
+  });
+  assert.deepEqual(meter.calls, ["storage.attempts.query"]);
 });
 
 test("pre-creation cancel tombstones never report placeholder money as a payment", async () => {
@@ -127,7 +139,7 @@ test("gross counts captures, not orders, holds or refunds; live and test cents n
   assert.deepEqual(await call(meter, summary, { orderIds: ["ord:1"] }), { currency: "USD", live, test: empty });
 });
 
-test("corrupt rows, overflow and bridge exceptions return only a fixed error", async () => {
+test("corrupt rows and overflow return only a fixed error", async () => {
   const { attempts, ledger, meter } = fixture();
   const row = event(1);
   for (const bad of [{ provider: "private" }, { mode: "private" }, { currency: "EUR" }, { amountMinor: 0 },
@@ -145,24 +157,39 @@ test("corrupt rows, overflow and bridge exceptions return only a fixed error", a
   const large = event(2, { amountMinor: Number.MAX_SAFE_INTEGER });
   ledger.set(large.id, large);
   await assert.rejects(call(meter, summary, {}), unavailable);
-  const broken = { query() { throw new Error("private"); } };
-  const failed = bridgeMeter({ storage: { attempts: broken, ledger: broken } });
-  await assert.rejects(call(failed, status, { paymentId: "pi_1" }), unavailable);
-  await assert.rejects(call(failed, summary, {}), unavailable);
 });
 
-test("summary follows storage pagination up to call 30 and refuses incomplete results before call 31", async () => {
-  for (const pages of [BRIDGE_LIMIT, BRIDGE_LIMIT + 1]) {
+test("neither read forwards storage errors, even ones shaped like a read limit", async () => {
+  const broken = { query() { throw Object.assign(new Error("private row"), limitError, { details: "private" }); } };
+  const failed = bridgeMeter({ storage: { attempts: broken, ledger: broken } });
+  for (const [tool, input] of [[status, { paymentId: "pi_1" }], [summary, {}]]) {
+    await assert.rejects(call(failed, tool, input), error => {
+      assert.equal(error.message, unavailable.message);
+      assert.equal(error.name, "Error");
+      assert.deepEqual(Object.keys(error), []);
+      assert.equal(error.cause, undefined);
+      return true;
+    });
+  }
+});
+
+test("sales completes 3,000 captures but requests fewer orderIds before call 31", async () => {
+  const records = Array.from({ length: 3001 }, (_, i) => {
+    const data = event(i);
+    return { id: data.id, data };
+  });
+  for (const count of [3000, 3001]) {
     const ledger = { async query({ cursor, limit }) {
-      const n = Number(cursor ?? 0) + 1;
       assert.equal(limit, 100);
-      const data = event(n);
-      return { items: [{ id: data.id, data }], cursor: n < pages ? String(n) : undefined };
+      const start = Number(cursor ?? 0), end = start + limit;
+      return { items: records.slice(start, end), cursor: end < count ? String(end) : undefined };
     } };
     const meter = bridgeMeter({ storage: { ledger } });
     const response = call(meter, summary, {});
-    if (pages > BRIDGE_LIMIT) await assert.rejects(response, unavailable);
-    else assert.deepEqual(await response, { currency: "USD", live: { count: pages, grossMinor: pages * 101 }, test: empty });
+    if (count > 3000) await assert.rejects(response, {
+      ...limitError, message: "Sales request too broad. Retry with fewer orderIds.",
+    });
+    else assert.deepEqual(await response, { currency: "USD", live: { count, grossMinor: count * 101 }, test: empty });
     assert.deepEqual(meter.calls, Array(BRIDGE_LIMIT).fill("storage.ledger.query"));
     meter.assertWithinBudget();
   }
