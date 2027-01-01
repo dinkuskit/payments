@@ -12,8 +12,9 @@ import {
 } from "./core.js";
 import { parseClientKey, type AnetKeys } from "./keys.js";
 import { createAttempt, releaseLease, saveProgress } from "./ledger.js";
-import { isRecord, recordOf, type JsonRecord, type StripeFetch } from "./stripe.js";
+import type { StripeFetch } from "./stripe.js";
 import type { DirectAttemptRecord, DirectAttemptStatus, DirectMode, InFlightSubmission, ReversalOperationRecord, SettlementLedgerRecord } from "./types.js";
+import { isRecord, isString, recordOf, type JsonRecord } from "./validation.js";
 
 /*
  * Authorize.net payments with the store's own keys: Accept Hosted, its
@@ -82,6 +83,7 @@ const fact = (operationType: Fact["operationType"], providerOpId: string, amount
   ({ operationType, providerOpId, amountMinor, currency: "USD" });
 /** Money really on its way back, not only asked for. */
 const isRefunded = (tx: AuthorizeNetTransaction) => isRefund(tx) && hasStatus(REFUNDED, tx) && tx.responseCode === 1;
+const listedRefund = (item: JsonRecord) => REFUNDED.includes(String(item.transactionStatus));
 /** Transaction numbers only grow, so the shortest and lowest is the first. */
 const byNumber = (a: string, b: string) => a.length - b.length || (a < b ? -1 : 1);
 /** When the last card form of a checkout can no longer be used, and a payment made in it at the last moment is listed. */
@@ -92,11 +94,15 @@ const overdueAt = (row: DirectAttemptRecord) => settlesAt(row) + OVERDUE_MS;
 const refundedMinor = (tx: AuthorizeNetTransaction) => tx.settleAmountMinor || tx.authAmountMinor;
 const toDollars = (minor: number) => (minor / 100).toFixed(2);
 
+// Declines accept only numeric codes. Other diagnostics may have one uppercase prefix.
+const DIAGNOSTIC_CODE = /^[A-Z]?\d{1,6}$/;
+const declineCode = (code: string) => /^\d{1,6}$/.test(code) ? code : "declined";
+
 /** Authorize.net's own code for a refused call, or ours. Another kind of error is a defect and goes on. */
 export function anetCode(error: unknown): string {
   if (!(error instanceof AuthorizeNetError)) throw error;
   const code = error.providerDiagnostic?.code;
-  return code && /^[A-Z]?\d{1,6}$/.test(code) ? code : error.message;
+  return code && DIAGNOSTIC_CODE.test(code) ? code : error.message;
 }
 
 // ---------------------------------------------------------------------------
@@ -159,7 +165,7 @@ export function createAnetClient(fetch: StripeFetch, keys: Pick<AnetKeys, "mode"
       const { c, id, okId, err } = parseTx(await txReq(transactionRequest, refId));
       if (c === "1" && okId) return { transId: id };
       if (c !== "2" && c !== "3") throw new AuthorizeNetError("transaction_unclear");
-      return { refused: /^\d{1,6}$/.test(err) ? err : "declined" };
+      return { refused: declineCode(err) };
     },
     /** Charge a tokenized AcceptUI.js SAQ-A payment (`duplicateWindow = 0` so declined retries succeed immediately). */
     async chargeAcceptUi(input: {
@@ -188,10 +194,9 @@ export function createAnetClient(fetch: StripeFetch, keys: Pick<AnetKeys, "mode"
       }
       const { c, id, okId, err } = parseTx(body);
       if ((c === "1" || c === "4") && okId) return { outcome: c === "1" ? "approved" : "held", transId: id };
-      const errCode = err || (c === "2" ? "declined" : "transaction_unclear");
       return c === "2"
-        ? { outcome: "declined", code: /^\d{1,6}$/.test(errCode) ? errCode : "declined" }
-        : { outcome: "unclear", code: /^[A-Z]?\d{1,6}$/.test(errCode) ? errCode : "transaction_unclear" };
+        ? { outcome: "declined", code: declineCode(err) }
+        : { outcome: "unclear", code: DIAGNOSTIC_CODE.test(err) ? err : "transaction_unclear" };
     },
     webhooks: (method: "GET" | "POST" | "PUT" | "DELETE", id = "", body?: JsonRecord) => createAuthorizeNetFetchTransport({
       endpoint: `${new URL(api).origin}/rest/v1/webhooks${id && `/${encodeURIComponent(id)}`}`, method, fetch: safeFetch,
@@ -297,7 +302,7 @@ export function createAnetService(options: CoreOptions & {
   async function lookup(what: string | ((item: JsonRecord) => boolean), sentAt: string, wanted: (item: JsonRecord) => boolean = () => false, from?: number): Promise<Found> {
     const at = now(), since = Date.parse(sentAt) - CLOCK_MS;
     const matches: JsonRecord[] = [];
-    const is = typeof what === "string" ? (item: JsonRecord) => item.invoiceNumber === what : what;
+    const is = isString(what) ? (item: JsonRecord) => item.invoiceNumber === what : what;
     let complete = true, cut = false;
     const noRoom = () => !budget.room(2) && (complete = false, cut = true);
     const read = async (params: JsonRecord, pages: number): Promise<number> => {
@@ -320,7 +325,7 @@ export function createAnetService(options: CoreOptions & {
       complete = false;
       return Infinity;
     };
-    if (typeof what === "string") await read({ status: "pendingApproval" }, 1);
+    if (isString(what)) await read({ status: "pendingApproval" }, 1);
     await read({}, 2);
     const start = from ?? since;
     let next = 0;
@@ -349,7 +354,7 @@ export function createAnetService(options: CoreOptions & {
   const fits = ({ responseCode, settleAmountMinor, authAmountMinor }: AuthorizeNetTransaction) =>
     responseCode === 1 && (settleAmountMinor ?? 0) > 0 && settleAmountMinor! <= (authAmountMinor ?? 0);
   /** Only a payment that was taken can be disputed. A dispute can also be a transaction of its own, which names the payment. */
-  const wasTaken = (tx: AuthorizeNetTransaction) => DISPUTED.includes(tx.status ?? "") && !tx.refTransId && fits(tx);
+  const wasTaken = (tx: AuthorizeNetTransaction) => isDisp(tx) && !tx.refTransId && fits(tx);
   /** What one payment proves. `amountMinor` is what was really taken. */
   function reading(tx: AuthorizeNetTransaction, row: DirectAttemptRecord) {
     const status = tx.status ?? "";
@@ -634,10 +639,10 @@ export function createAnetService(options: CoreOptions & {
    */
   async function submit(input: unknown): Promise<AttemptResult> {
     requireInput(isPlainRecord(input) && isSafeText(input.attemptId, MAX_ATTEMPT_ID) && isSafeText(input.submissionId, 200) &&
-      isPlainRecord(input.opaqueData) && typeof input.opaqueData.dataDescriptor === "string" &&
+      isPlainRecord(input.opaqueData) && isString(input.opaqueData.dataDescriptor) &&
       ACCEPT_UI_DESCRIPTORS.has(input.opaqueData.dataDescriptor) && isSafeText(input.opaqueData.dataValue, 4096) &&
       (input.idempotencyKey === undefined || (isSafeText(input.idempotencyKey, 200) && input.idempotencyKey.trim() === input.idempotencyKey)) &&
-      (input.displayedTotal === undefined || (typeof input.displayedTotal === "string" && /^(0|[1-9]\d{0,15})$/.test(input.displayedTotal))));
+      (input.displayedTotal === undefined || (isString(input.displayedTotal) && /^(0|[1-9]\d{0,15})$/.test(input.displayedTotal))));
     const { attemptId, submissionId, opaqueData: { dataDescriptor, dataValue }, idempotencyKey, displayedTotal } = input as {
       attemptId: string; submissionId: string; opaqueData: { dataDescriptor: string; dataValue: string }; idempotencyKey?: string; displayedTotal?: string;
     };
@@ -854,7 +859,7 @@ export function createAnetService(options: CoreOptions & {
       (recorded.add(i.providerOpId), i.operationType.endsWith("_refund") && i.createdAt >= held.createdAt && !ours.some(o => o.providerOpId === i.providerOpId))));
     if (hit === "hit") return "yes";
     if (!hit || !budget.room(4)) return "unclear";
-    const { matches, complete, cut } = await lookup(item => REFUNDED.includes(String(item.transactionStatus)) && !recorded.has(String(item.transId)) &&
+    const { matches, complete, cut } = await lookup(item => listedRefund(item) && !recorded.has(String(item.transId)) &&
       String(item.accountNumber).endsWith(tx.cardLast4 ?? "") && !ours.some(({ refundRef }) => refundRef === item.invoiceNumber), held.createdAt);
     for (const item of matches.slice(0, MAX_READS)) {
       if (!budget.room(2)) return "unclear";
@@ -931,9 +936,8 @@ export function createAnetService(options: CoreOptions & {
   /** A refund was sent and its answer lost. Look for it, and never send it again. */
   async function findRefund(held: ReversalOperationRecord, attempt: DirectAttemptRecord): Promise<ReversalResult> {
     const sentAt = held.sentAt ?? held.createdAt;
-    const refunded = (item: JsonRecord) => REFUNDED.includes(String(item.transactionStatus));
-    const { matches } = await lookup(held.refundRef, sentAt, refunded);
-    const match = matches.find(refunded) ?? matches[0];
+    const { matches } = await lookup(held.refundRef, sentAt, listedRefund);
+    const match = matches.find(listedRefund) ?? matches[0];
     if (match) {
       const tx = await anet.transaction(String(match.transId));
       const ours = isRefunded(tx) && tx.refTransId === held.paymentId &&

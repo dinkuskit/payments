@@ -1,9 +1,17 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { rmSync } from "node:fs";
+import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildPlugin } from "@emdash-cms/plugin-cli";
 import { emdashPluginTest } from "@emdash-cms/plugin-test/config";
 import { defineConfig } from "vitest/config";
+
+import { stageSandbox } from "./scripts/build-sandbox.mjs";
+
+// The harness rebuilds from source, not dist. Exercise the same staged graph as release prepare.
+const sandbox = await mkdtemp(join(await realpath(tmpdir()), "payments-runtime-"));
+process.once("exit", () => rmSync(sandbox, { recursive: true, force: true }));
+await stageSandbox(import.meta.dirname, sandbox);
 
 const LEDGER_FIXTURE = "tests/fixtures/direct-ledger";
 
@@ -33,7 +41,7 @@ const astroBuild = {
 };
 
 const project = (name: string, include: string, dir?: string) => ({
-  plugins: [astroBuild, ledgerFixtureCode, emdashPluginTest({ dir })],
+  plugins: [astroBuild, ledgerFixtureCode, emdashPluginTest({ dir: dir ?? sandbox })],
   test: { name, include: [include], maxWorkers: 1, minWorkers: 1, testTimeout: 30_000 },
 });
 

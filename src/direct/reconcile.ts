@@ -13,11 +13,12 @@ import {
 } from "./ledger.js";
 import { createDirectService } from "./service.js";
 import {
-  createStripeClient, disputeKinds, isRecord, publicWebhookUrl, StripeError, STRIPE_WEBHOOK_PATH,
-  type JsonRecord, type StripeClient, type StripeFetch,
+  createStripeClient, disputeKinds, publicWebhookUrl, StripeError, STRIPE_WEBHOOK_PATH,
+  type StripeClient, type StripeFetch,
 } from "./stripe.js";
 import { createSweep, newSweepCursor, problemCode, SWEEP_VERSION, type SweepCursor, type WebhookHealth } from "./sweep.js";
 import type { DirectAttemptRecord, DirectProvider, HostProofKeyRing, LeasedRecord } from "./types.js";
+import { isRecord, isString, type JsonRecord } from "./validation.js";
 
 /*
  * One bounded tick of the store's schedule, meant for every minute. It finds what
@@ -348,7 +349,7 @@ async function pollEvents(tick: Tick, cursor: EventCursor, stripe: StripeClient,
     cursor.to = to;
     if (!await readEvents(tick, cursor, page.items, core, to - OVERLAP_SECONDS)) { tick.more = true; return; }
     const last = page.items.at(-1)?.id;
-    if (!page.more || typeof last !== "string") {
+    if (!page.more || !isString(last)) {
       cursor.from = Math.max(cursor.from, to - OVERLAP_SECONDS);
       cursor.to = cursor.after = null;
       remember(cursor, cursor.from);
@@ -364,12 +365,12 @@ async function pollEvents(tick: Tick, cursor: EventCursor, stripe: StripeClient,
 const remember = (cursor: EventCursor, since: number) => {
   cursor.seen = Object.fromEntries(Object.entries(cursor.seen).filter(([, created]) => created >= since).slice(0, MAX_SEEN));
 };
-const text = (value: unknown) => (typeof value === "string" && value ? value : null);
+const text = (value: unknown) => (isString(value) && value ? value : null);
 
 /** False when it had to stop before the end of the page. What happened from `shownAgain` on is in the next window as well. */
 async function readEvents(tick: Tick, cursor: EventCursor, items: JsonRecord[], core: Core, shownAgain: number): Promise<boolean> {
   const { budget, storage: { attempts, ledger }, now } = tick;
-  const fresh = items.filter(item => typeof item.id === "string" && !Object.hasOwn(cursor.seen, item.id)).map(item => {
+  const fresh = items.filter(item => isString(item.id) && !Object.hasOwn(cursor.seen, item.id)).map(item => {
     const type = String(item.type), obj = isRecord(item.data) && isRecord(item.data.object) ? item.data.object : {};
     const meta = isRecord(obj.metadata) ? obj.metadata : {}, id = text(obj.id) ?? "", status = text(obj.status) ?? "";
     const aboutAttempt = /^(?:checkout\.session|payment_intent)\./.test(type);

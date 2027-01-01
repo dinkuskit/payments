@@ -17,6 +17,7 @@ import {
   type SettlementIdentity,
   type SettlementLedgerRecord,
 } from "./types.js";
+import { hasText, isString } from "./validation.js";
 
 /*
  * Plugin storage has no transaction across rows, so each write here is one
@@ -91,7 +92,6 @@ export const IDENTITY_FIELDS = [
   "provider", "merchantAccountId", "mode", "storeId", "orderId", "lockVersion", "amountMinor", "currency",
 ] as const satisfies ReadonlyArray<keyof SettlementIdentity>;
 
-const hasText = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
 const isId = (value: unknown): value is string => hasText(value) && value.length <= MAX_ID_LENGTH;
 export const isCount = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value > 0;
@@ -494,4 +494,4 @@ export async function acknowledgeLedgerEvent(
 }
 
 export const saveCursor = (cursors: CursorStore, key: string, rev: string | null, data: unknown, now: number) =>
-  cursors.compareAndSet(key, rev, { value: typeof data === "string" ? data : JSON.stringify(data), updatedAt: iso(now) });
+  cursors.compareAndSet(key, rev, { value: isString(data) ? data : JSON.stringify(data), updatedAt: iso(now) });
