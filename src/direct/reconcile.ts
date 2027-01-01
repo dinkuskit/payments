@@ -1,6 +1,6 @@
 import type { PluginContext } from "emdash/plugin";
 import { createAnetClient, createAnetService, ANET_WEBHOOK_PATH } from "./anet.js";
-import { BudgetError, createBudget, type Budget } from "./budget.js";
+import { BudgetError, createBudget, rethrowBudget, type Budget } from "./budget.js";
 import { afterItsBeginning, backoff, iso, LEASE_MS, signEvent, type AttemptResult, type SignedEvent } from "./core.js";
 import { HOST_PROOF_KEY_SETTING, parseHostProofKeyRing } from "./evidence.js";
 import {
@@ -8,7 +8,7 @@ import {
   type AnetKeys, type DirectKey, type StripeKeys,
 } from "./keys.js";
 import {
-  claimDueAttempts, claimDueLedgerEvents, claimDueOperations, directStorage, QUERY_VALUES, rescheduleDue, unfinishedWorkFor,
+  claimDueAttempts, claimDueLedgerEvents, claimDueOperations, directStorage, QUERY_VALUES, rescheduleDue, saveCursor, unfinishedWorkFor,
   type DirectStorage, type RowStore,
 } from "./ledger.js";
 import { createDirectService } from "./service.js";
@@ -16,7 +16,7 @@ import {
   createStripeClient, disputeKinds, isRecord, publicWebhookUrl, StripeError, STRIPE_WEBHOOK_PATH,
   type JsonRecord, type StripeClient, type StripeFetch,
 } from "./stripe.js";
-import { createSweep, newSweepCursor, problemCode, type SweepCursor, type WebhookHealth } from "./sweep.js";
+import { createSweep, newSweepCursor, problemCode, SWEEP_VERSION, type SweepCursor, type WebhookHealth } from "./sweep.js";
 import type { DirectAttemptRecord, DirectProvider, HostProofKeyRing, LeasedRecord } from "./types.js";
 
 /*
@@ -34,8 +34,9 @@ const MAX_PROOFS = 4;
 /** One query and a write for each proof. */
 const FLUSH_CALLS = MAX_PROOFS + 1;
 const SAVE_CALLS = 1;
+const CURSOR_VERSION = 2;
 /** What a further unit of work of each kind needs at most in ordinary cases. The first one of a tick gets nearly everything. */
-const NEEDS = { poll: 9, attempts: 12, reversals: 20 };
+const NEEDS = { poll: 9, attempts: 12, reversals: 18 };
 type Lane = keyof typeof NEEDS;
 const LANES: Lane[] = ["poll", "attempts", "reversals"];
 
@@ -78,7 +79,7 @@ export interface Tick {
   /** Make an attempt due now. False when another call holds it: that one may have read the provider too early. */
   wake(row: { id: string }): Promise<boolean>;
   /** End an open checkout that its provider's own lists show was not paid. One write, only if nothing changed meanwhile. */
-  close(row: DirectAttemptRecord): Promise<boolean>;
+  close(row: DirectAttemptRecord, review?: boolean): Promise<boolean>;
 }
 
 export interface ReconcileOptions {
@@ -100,20 +101,24 @@ export interface ReconcileOptions {
 }
 
 interface SavedState {
+  v?: number;
   /** Which kind of work goes first. It changes every tick, so none can be crowded out for good. */
   turn: number;
   events: EventCursor | null;
   sweep: SweepCursor | null;
+  unsupported?: boolean;
 }
 
 function readState(value: string | null | undefined): SavedState {
   let saved: unknown = null;
   try { saved = JSON.parse(value ?? "null"); } catch { /* Start over: every step is safe to repeat. */ }
-  const { turn, events, sweep } = isRecord(saved) ? saved : {} as JsonRecord;
+  const { v, turn, events, sweep } = isRecord(saved) ? saved : {} as JsonRecord;
+  const sw = isRecord(sweep) ? sweep as unknown as SweepCursor : null;
+  const unsupported = (typeof v === "number" && v > CURSOR_VERSION) || (typeof sw?.v === "number" && sw.v > SWEEP_VERSION);
   return {
-    turn: Number.isSafeInteger(turn) ? turn as number : 0,
-    events: isRecord(events) ? events as unknown as EventCursor : null,
-    sweep: isRecord(sweep) ? sweep as unknown as SweepCursor : null,
+    v: CURSOR_VERSION, turn: Number.isSafeInteger(turn) ? turn as number : 0,
+    events: isRecord(events) ? events as unknown as EventCursor : null, sweep: sw,
+    ...(unsupported ? { unsupported: true } : {}),
   };
 }
 
@@ -127,17 +132,18 @@ export async function reconcile(options: ReconcileOptions): Promise<ReconcileRes
   const tick: Tick = {
     budget, storage, now, more: false, problem: null, ended: [],
     async wake({ id }) {
-      const { applied } = await attempts.updateIf(id, { where: { leaseUntil: { lt: now() } }, set: { dueAt: iso(now()), updatedAt: iso(now()) } });
+      const at = iso(now());
+      const { applied } = await attempts.updateIf(id, { where: { leaseUntil: { lt: now() } }, set: { dueAt: at, updatedAt: at } });
       // This tick is past the attempts already, so the next one should not wait a minute.
       if (applied && looked) tick.more = true;
       return applied;
     },
-    async close(row) {
+    async close(row, review) {
       const { applied } = await attempts.updateIf(row.id, {
         where: { status: "open", sessionId: row.sessionId, paymentId: null, leaseUntil: { lt: now() } },
-        set: { status: "expired", dueAt: null, reason: null, updatedAt: iso(now()) },
+        set: { status: review ? "review" : "expired", dueAt: null, reason: review ? "lookup_incomplete" : null, updatedAt: iso(now()) },
       });
-      if (applied) tick.ended.push({ attemptId: row.id, orderId: row.orderId, lockVersion: row.lockVersion, outcome: "expired-unpaid" });
+      if (applied && !review) tick.ended.push({ attemptId: row.id, orderId: row.orderId, lockVersion: row.lockVersion, outcome: "expired-unpaid" });
       return applied;
     },
   };
@@ -147,38 +153,29 @@ export async function reconcile(options: ReconcileOptions): Promise<ReconcileRes
   if ((keys || drainingList.length > 0) && fetch) {
     // With no calls left, the one refused here looks like an unreachable provider to whoever made it. Nothing failed: the next tick makes it.
     const onFailure = (code: string) => { if (!budget.exhausted()) tick.problem ??= code; };
+    const base = { storage, budget, ring, now, newId, onFailure };
     const makeServiceFor = (k: DirectKey) => k.provider === "stripe"
-      ? { ...createDirectService({ storage, ring, now, newId, onFailure, keys: k, stripe: createStripeClient(fetch, k.key) }), provider: "stripe" as const }
-      : { ...createAnetService({ storage, ring, now, newId, onFailure, keys: k, anet: createAnetClient(fetch, k) }), provider: "authorize_net" as const };
-    const drainingMatch = (row: { provider: string; mode: string; merchantAccountId: string }) =>
-      drainingList.find(k => {
-        const id = keyIdentity(k);
-        return id.provider === row.provider && id.mode === row.mode && id.merchantAccountId === row.merchantAccountId;
-      });
-    const service = keys ? makeServiceFor(keys) : null;
-    const account = service?.core.account ?? null;
-    const cursorKey = account ? `${account.provider}:${account.accountId}:${account.mode}` : `draining:${keyIdentity(drainingList[0]).provider}:${keyIdentity(drainingList[0]).merchantAccountId}:${keyIdentity(drainingList[0]).mode}`;
-    const saved = await cursors.getVersioned(cursorKey);
-    const state = readState(saved?.value.value);
+      ? { ...createDirectService({ ...base, keys: k, stripe: createStripeClient(fetch, k.key) }), provider: "stripe" as const }
+      : { ...createAnetService({ ...base, keys: k, anet: createAnetClient(fetch, k) }), provider: "authorize_net" as const };
+    const sameAcct = (a: DirectKey, r: { provider: string; mode: string; merchantAccountId: string }) =>
+      sameAccountIdentity(keyIdentity(a), r as never);
+    const drainingMatch = (row: { provider: string; mode: string; merchantAccountId: string }) => drainingList.find(k => sameAcct(k, row));
+    const service = keys ? makeServiceFor(keys) : null, account = service?.core.account ?? null;
+    const d0 = drainingList[0] && keyIdentity(drainingList[0]);
+    const cursorKey = account ? `${account.provider}:${account.accountId}:${account.mode}` : `draining:${d0.provider}:${d0.merchantAccountId}:${d0.mode}`;
+    const saved = await cursors.getVersioned(cursorKey), state = readState(saved?.value.value);
 
-    /** Work on one claimed row, routing draining rows to their matching draining key (D18). */
     const carefully = async <T extends LeasedRecord & { id: string; provider: string; mode: string; merchantAccountId: string }>(
       rows: RowStore<T>, held: T, work: (svc: ReturnType<typeof makeServiceFor>) => Promise<void>,
     ) => {
-      const sameActive = account !== null && held.provider === account.provider && held.mode === account.mode && held.merchantAccountId === account.accountId;
-      const drainKey = sameActive ? undefined : drainingMatch(held);
-      const targetSvc = sameActive && service ? service : drainKey ? makeServiceFor(drainKey) : null;
-      if (!targetSvc) {
-        await rescheduleDue(rows, held, now() + HOUR_MS, now());
-        return;
-      }
+      const sameActive = service?.core.isOurs(held);
+      const d = sameActive ? null : drainingMatch(held);
+      const targetSvc = sameActive ? service : d ? makeServiceFor(d) : null;
+      if (!targetSvc) return void await rescheduleDue(rows, held, now() + HOUR_MS, now());
       try { await work(targetSvc); } catch (error) {
-        if (error instanceof BudgetError) throw error;
+        rethrowBudget(error);
         tick.problem ??= problemCode(error);
-        // The lease was given back with the error, and the row is still due.
-        await rows.updateIf(held.id, {
-          where: { attempts: held.attempts, leaseUntil: { lt: now() } } as never, set: { dueAt: iso(now() + HOUR_MS) } as Partial<T>,
-        });
+        await rows.updateIf(held.id, { where: { attempts: held.attempts, leaseUntil: { lt: now() } } as never, set: { dueAt: iso(now() + HOUR_MS) } as Partial<T> });
       }
     };
     const claim = () => ({ now: now(), limit: 1, leaseMs: LEASE_MS, leaseOwner: newId() });
@@ -191,7 +188,7 @@ export async function reconcile(options: ReconcileOptions): Promise<ReconcileRes
           await pollEvents(tick, state.events, service.stripe, service.core);
         } else {
           state.sweep ??= newSweepCursor(now());
-          await createSweep(tick, state.sweep, service).run({ keys: keys as AnetKeys, siteUrl: options.siteUrl, saveWebhook: options.saveWebhook });
+          await createSweep(tick, state.sweep, service, cursorKey).run({ keys: keys as AnetKeys, siteUrl: options.siteUrl, saveWebhook: options.saveWebhook });
         }
       },
       async attempts() {
@@ -230,43 +227,44 @@ export async function reconcile(options: ReconcileOptions): Promise<ReconcileRes
       return items.some(({ data }) => data.leaseUntil < now());
     };
 
-    // Every fourth tick the first lane may also use what is kept for proofs, for the longest work there is.
-    budget.reserve(SAVE_CALLS + (state.turn % 4 === 3 ? 0 : FLUSH_CALLS));
-    for (let place = 0; place < LANES.length; place += 1) {
-      const lane = LANES[(state.turn + place) % LANES.length];
-      if (lane === "poll" && !service) continue;
-      try {
-        if (place === 0 || budget.room(NEEDS[lane])) await lanes[lane]();
-        else tick.more ||= await waits(lane);
-      } catch (error) {
-        if (error instanceof BudgetError) tick.more = true;
-        else tick.problem ??= problemCode(error);
-      }
-    }
-    if (state.sweep?.health) webhookHealth = { status: state.sweep.health.status, checkedAt: iso(state.sweep.health.at) };
-
-    state.turn = (state.turn + 1) % 12;
-    // The slower of two ticks loses this, and with it only its place: what it found is already saved.
-    budget.reserve(0);
-    try {
-      await cursors.compareAndSet(cursorKey, saved?.revision ?? null, { value: JSON.stringify(state), updatedAt: iso(now()) });
-    } catch (error) { tick.problem ??= problemCode(error); }
-  }
-
-  // Auto-retire any draining key with zero open work remaining (D18).
-  if (options.draining?.length && options.retireDraining && budget.room(5)) {
-    for (const drainKey of options.draining) {
-      if (!budget.room(5)) { tick.more = true; break; }
-      try {
-        if (!await unfinishedWorkFor(storage, keyIdentity(drainKey))) {
-          await options.retireDraining(drainKey);
+    if (state.unsupported) {
+      tick.problem = "cursor_version_unsupported";
+    } else {
+      // Preserve reconcile's 6-call reserve (SAVE_CALLS + FLUSH_CALLS) leaving <= 24 calls for work (`D9`).
+      budget.reserve(SAVE_CALLS + FLUSH_CALLS);
+      for (let place = 0; place < LANES.length; place += 1) {
+        const lane = LANES[(state.turn + place) % LANES.length];
+        if (lane === "poll" && !service) continue;
+        try {
+          if (place === 0 || budget.room(NEEDS[lane])) await lanes[lane]();
+          else tick.more ||= await waits(lane);
+        } catch (error) {
+          if (error instanceof BudgetError) tick.more = true;
+          else tick.problem ??= problemCode(error);
         }
-      } catch (error) {
-        if (error instanceof BudgetError) { tick.more = true; break; }
-        tick.problem ??= problemCode(error);
       }
+      if (state.sweep?.health) webhookHealth = { status: state.sweep.health.status, checkedAt: iso(state.sweep.health.at) };
+
+      state.v = CURSOR_VERSION;
+      state.turn = (state.turn + 1) % 12;
+      // Keep FLUSH_CALLS reserved across cursor save so proof flush never gets starved.
+      budget.reserve(FLUSH_CALLS);
+      try {
+        await saveCursor(cursors, cursorKey, saved?.revision ?? null, state, now());
+      } catch (error) { tick.problem ??= problemCode(error); }
     }
   }
+
+  // Auto-retire any draining key with zero open work remaining (D18), preserving FLUSH_CALLS.
+  if (drainingList.length && options.retireDraining) {
+    for (const drainKey of drainingList) {
+      if (!budget.room(5)) { tick.more = true; break; }
+      try { if (!await unfinishedWorkFor(storage, keyIdentity(drainKey))) await options.retireDraining(drainKey); }
+      catch (error) { if (error instanceof BudgetError) { tick.more = true; break; } tick.problem ??= problemCode(error); }
+    }
+  }
+
+  budget.reserve(0);
 
   const proofs: SignedEvent[] = [];
   // Last, so an event found just now goes out at once. Needs no provider key: the rows may be from an account since disconnected.
@@ -372,62 +370,48 @@ const text = (value: unknown) => (typeof value === "string" && value ? value : n
 async function readEvents(tick: Tick, cursor: EventCursor, items: JsonRecord[], core: Core, shownAgain: number): Promise<boolean> {
   const { budget, storage: { attempts, ledger }, now } = tick;
   const fresh = items.filter(item => typeof item.id === "string" && !Object.hasOwn(cursor.seen, item.id)).map(item => {
-    const type = String(item.type);
-    const object = isRecord(item.data) && isRecord(item.data.object) ? item.data.object : {};
-    const metadata = isRecord(object.metadata) ? object.metadata : {};
-    const id = text(object.id) ?? "", status = text(object.status) ?? "";
+    const type = String(item.type), obj = isRecord(item.data) && isRecord(item.data.object) ? item.data.object : {};
+    const meta = isRecord(obj.metadata) ? obj.metadata : {}, id = text(obj.id) ?? "", status = text(obj.status) ?? "";
     const aboutAttempt = /^(?:checkout\.session|payment_intent)\./.test(type);
-    // What the ledger says once this has been dealt with.
-    const refund = [core.ledgerId("full_refund", id), core.ledgerId("partial_refund", id)];
-    const dispute = disputeKinds(status).map(kind => core.ledgerId(kind, id));
+    const exp = type === "checkout.session.expired";
     return {
       eventId: item.id as string, created: Number(item.created) || 0, id,
-      attemptId: aboutAttempt ? text(metadata.dinkus_attempt) : null, storeId: metadata.dinkus_store,
-      paymentId: aboutAttempt ? null : text(object.payment_intent),
-      expired: type === "checkout.session.expired",
-      unpaid: status === "expired" && object.payment_status === "unpaid" && object.payment_intent === null,
-      refund: type.includes("refund") ? refund : null, dispute,
+      attemptId: aboutAttempt ? text(meta.dinkus_attempt) : null, storeId: meta.dinkus_store,
+      paymentId: aboutAttempt ? null : text(obj.payment_intent),
+      expired: exp && status === "expired" && obj.payment_status === "unpaid" && obj.payment_intent === null ? 2 : exp ? 1 : 0,
+      refund: type.includes("refund") ? [core.ledgerId("full_refund", id), core.ledgerId("partial_refund", id)] : null,
+      dispute: disputeKinds(status).map(kind => core.ledgerId(kind, id)),
       succeeded: status === "succeeded", failed: status === "failed" || status === "canceled",
     };
   });
   const wanted = [...new Set(fresh.filter(item => item.paymentId).flatMap(item => item.refund ?? item.dispute))];
-  const recorded = wanted.length > 0 ? await ledger.getMany(wanted) : new Map<string, unknown>();
-  const has = (id: string) => recorded.has(id);
-  /** The ledger does not say what this refund or dispute says, or says a refund that then failed. */
-  const news = (item: typeof fresh[number]) => (item.refund
-    ? (item.succeeded && !item.refund.some(has)) || (item.failed && item.refund.some(has))
-    : item.dispute.some(id => !has(id)));
+  const recorded = wanted.length > 0 ? await ledger.getMany(wanted) : new Map<string, unknown>(), has = (id: string) => recorded.has(id);
+  const news = (item: typeof fresh[number]) => item.refund ? (item.succeeded && !item.refund.some(has)) || (item.failed && item.refund.some(has)) : item.dispute.some(id => !has(id));
 
   const rows = new Map<string, DirectAttemptRecord>();
-  const named = [...new Set(fresh.map(item => item.attemptId).filter(id => id !== null))];
+  const named = [...new Set(fresh.map(i => i.attemptId).filter(id => id !== null))];
   if (named.length > 0) for (const [id, row] of await attempts.getMany(named)) rows.set(id, row);
-  const payments = [...new Set(fresh.filter(item => item.paymentId && news(item)).map(item => item.paymentId!))];
+  const payments = [...new Set(fresh.filter(i => i.paymentId && news(i)).map(i => i.paymentId!))];
   for (let start = 0; start < payments.length; start += QUERY_VALUES) {
-    const found = await attempts.query({ where: { paymentId: { in: payments.slice(start, start + QUERY_VALUES) } }, limit: 100 });
-    for (const { data } of found.items) rows.set(data.paymentId!, data);
+    for (const { data } of (await attempts.query({ where: { paymentId: { in: payments.slice(start, start + QUERY_VALUES) } }, limit: 100 })).items) rows.set(data.paymentId!, data);
   }
 
   for (const item of fresh) {
     if (!budget.room(1)) return false;
     const row = rows.get(item.attemptId ?? item.paymentId ?? "");
-    // One Stripe account can serve other stores and other software.
-    const ours = row && row.merchantAccountId === core.account.accountId && row.mode === core.account.mode && row.provider === "stripe" &&
-      (item.paymentId !== null || item.storeId === row.storeId);
+    const ours = row && core.isOurs(row) && (item.paymentId !== null || item.storeId === row.storeId);
     const settled = row?.status === "paid" || row?.status === "review";
     const matters = ours && (item.paymentId !== null ? news(item) && !(item.failed && row.reason === "refund_failed")
-      : !settled && !(item.expired && (row.status === "expired" || row.status === "not_created")));
+      : !settled && !(item.expired > 0 && (row.status === "expired" || row.status === "not_created")));
     if (matters) {
-      const over = item.expired && item.unpaid && row.status === "open" && row.sessionId === item.id;
+      const over = item.expired === 2 && row.status === "open" && row.sessionId === item.id;
       const due = row.dueAt !== null && row.dueAt <= iso(now()) && row.leaseUntil < now();
       if (!(over && await tick.close(row)) && !due && !await tick.wake(row)) {
         if (cursor.again.length >= QUERY_VALUES) return false;
         if (!cursor.again.includes(row.id)) cursor.again.push(row.id);
       }
     }
-    // Another call may be about to save the very payment or refund this is about. So what means nothing yet is looked at
-    // again for as long as it is shown, which is longer than a call can run.
-    const settledNews = item.paymentId === null || matters || (row && !item.failed && !news(item));
-    if (settledNews || item.created < shownAgain) cursor.seen[item.eventId] = item.created;
+    if (item.paymentId === null || matters || (row && !item.failed && !news(item)) || item.created < shownAgain) cursor.seen[item.eventId] = item.created;
   }
   return true;
 }
@@ -436,43 +420,43 @@ async function readEvents(tick: Tick, cursor: EventCursor, items: JsonRecord[], 
 // The route's part
 // ---------------------------------------------------------------------------
 
+export async function deleteOwnedWebhook(fetch: StripeFetch, siteUrl: string, key: DirectKey): Promise<boolean> {
+  const ours = (path: string) => key.webhook?.url && key.webhook.url === publicWebhookUrl(siteUrl, path);
+  try {
+    if (key.provider === "stripe" && key.webhook?.endpointId && ours(STRIPE_WEBHOOK_PATH)) {
+      await createStripeClient(fetch, key.key).deleteWebhook(key.webhook.endpointId);
+    } else if (key.provider === "authorize_net" && key.webhook && ours(ANET_WEBHOOK_PATH)) {
+      await createAnetClient(fetch, key).webhooks("DELETE", key.webhook.webhookId);
+    }
+    return true;
+  } catch { return false; }
+}
+
 /** Read the settings and run one tick, with every call counted from the first. */
 export async function runReconcile(ctx: Pick<PluginContext, "settings" | "storage" | "http" | "site">): Promise<ReconcileResult> {
-  const budget = createBudget();
-  const { settings, http } = ctx;
-  const saved = await readProviderKeys({ getVersioned: budget.counted(settings.getVersioned) as typeof settings.getVersioned });
-  const ring = parseHostProofKeyRing(await budget.counted((key: string) => settings.get<string>(key))(HOST_PROOF_KEY_SETTING) ?? "");
+  const budget = createBudget(), { http } = ctx, settings = budget.wrap(ctx.settings);
+  const saved = await readProviderKeys(settings);
+  const ring = parseHostProofKeyRing(await settings.get<string>(HOST_PROOF_KEY_SETTING) ?? "");
   const active = saved.state === "saved" ? saved.active : null;
   const draining = saved.state === "saved" || saved.state === "draining" ? saved.draining : [];
   const countedFetch = http ? budget.fetch((url, init) => http.fetch(url, init)) : null;
 
+  const casKeys = (nextActive: DirectKey | null, nextDraining: DirectKey[]) => saved.state === "saved" || saved.state === "draining"
+    ? settings.compareAndSet(PROVIDER_KEYS_SETTING, saved.revision, serializeProviderKeys(nextActive, nextDraining))
+    : Promise.resolve({ applied: false });
+
   const retireDraining = async (key: DirectKey) => {
-    if (saved.state !== "saved" && saved.state !== "draining") return;
-    const nextDraining = draining.filter(item => item.binding !== key.binding);
-    const updated = await budget.counted((value: string) =>
-      settings.compareAndSet(PROVIDER_KEYS_SETTING, saved.revision, value))(serializeProviderKeys(active, nextDraining));
+    const updated = await casKeys(active, draining.filter(item => item.binding !== key.binding));
     if (!updated.applied || !countedFetch) return;
-    const sharedWithActive = active !== null && sameAccountIdentity(keyIdentity(active), keyIdentity(key));
-    if (sharedWithActive) return;
-    const ours = (path: string) => key.webhook?.url && key.webhook.url === publicWebhookUrl(ctx.site.url, path);
-    try {
-      if (key.provider === "stripe" && key.webhook?.endpointId && ours(STRIPE_WEBHOOK_PATH)) {
-        await createStripeClient(countedFetch, key.key).deleteWebhook(key.webhook.endpointId);
-      } else if (key.provider === "authorize_net" && key.webhook && ours(ANET_WEBHOOK_PATH)) {
-        await createAnetClient(countedFetch, key).webhooks("DELETE", key.webhook.webhookId);
-      }
-    } catch { /* Webhook cleanup failure never blocks retirement; settings already dropped the draining key. */ }
+    if (!active || !sameAccountIdentity(keyIdentity(active), keyIdentity(key))) {
+      await deleteOwnedWebhook(countedFetch, ctx.site.url, key);
+    }
   };
 
   return reconcile({
     budget, ring, keys: active, draining, retireDraining, siteUrl: ctx.site.url,
     storage: budget.storage(directStorage(ctx.storage)),
     fetch: countedFetch,
-    saveWebhook: async webhook => {
-      if (saved.state !== "saved") return false;
-      const nextActive = { ...saved.active, webhook } as DirectKey;
-      return (await budget.counted((value: string) =>
-        settings.compareAndSet(PROVIDER_KEYS_SETTING, saved.revision, value))(serializeProviderKeys(nextActive, draining))).applied;
-    },
+    saveWebhook: async webhook => saved.state === "saved" && (await casKeys({ ...saved.active, webhook } as DirectKey, draining)).applied,
   });
 }

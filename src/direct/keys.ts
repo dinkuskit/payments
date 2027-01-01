@@ -1,5 +1,6 @@
 import type { PluginContext } from "emdash/plugin";
 import { checkAuthorizeNetAccount } from "../authorize-net/config.js";
+import { toHex } from "./evidence.js";
 import { isRecord, isWebhookSecret, stripeKeyMode, type JsonRecord, type SavedWebhook } from "./stripe.js";
 import type { DirectMode, DirectProvider } from "./types.js";
 
@@ -89,21 +90,14 @@ export const dedupeDraining = (keys: DirectKey[], active: DirectKey | null = nul
 };
 
 /** True when retaining `outgoing` alongside `existing` (excluding `nextActive`) would exceed `MAX_DRAINING_KEYS`. */
-export const wouldOverflowDraining = (existing: DirectKey[], outgoing: DirectKey, nextActive: DirectKey | null = null): boolean => {
-  const seen = new Set<string>(nextActive ? [nextActive.binding] : []);
-  for (const key of existing) {
-    if (key.binding !== nextActive?.binding) seen.add(key.binding);
-  }
-  if (outgoing.binding !== nextActive?.binding) seen.add(outgoing.binding);
-  return seen.size > MAX_DRAINING_KEYS;
-};
+export const wouldOverflowDraining = (existing: DirectKey[], outgoing: DirectKey, nextActive: DirectKey | null = null): boolean =>
+  new Set([outgoing, ...existing].map(k => k.binding).filter(b => b !== nextActive?.binding)).size > MAX_DRAINING_KEYS;
 
 export const serializeProviderKeys = (active: DirectKey | null, draining: DirectKey[] = []): string =>
   JSON.stringify({ active, draining: dedupeDraining(draining, active) });
 
 export async function sha256Hex(text: string): Promise<string> {
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
-  return Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join("");
+  return toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text))));
 }
 
 export const keyBinding = (key: string, accountId: string) => sha256Hex(`stripe\n${accountId}\n${key}`);
@@ -111,7 +105,7 @@ export const keyBinding = (key: string, accountId: string) => sha256Hex(`stripe\
 export const anetBinding = ({ mode, merchantId, apiLoginId, transactionKey, signatureKey }: Omit<AnetKeys, "binding" | "ready" | "webhook" | "clientKey">) =>
   sha256Hex(["authorize_net", mode, merchantId, apiLoginId, transactionKey, signatureKey].join("\n"));
 
-function parseClientKey(value: unknown): string | null | undefined {
+export function parseClientKey(value: unknown): string | null | undefined {
   if (value === undefined) return undefined;
   if (value === null) return null;
   if (typeof value === "string" && value.trim().length > 0 && value.length <= 256) return value.trim();
@@ -164,27 +158,19 @@ export async function readProviderKeys(settings: Pick<PluginContext["settings"],
   // A JSON.parse message can quote its input, so the error is dropped.
   try { saved = JSON.parse(entry.value); } catch { saved = null; }
 
+  const prov = (x: unknown): DirectProvider => isRecord(x) && x.provider === "authorize_net" ? "authorize_net" : "stripe";
+  const bad = (provider: DirectProvider = "stripe") => ({ state: "invalid" as const, revision, provider });
   if (isRecord(saved) && ("active" in saved || "draining" in saved)) {
-    if (!Object.keys(saved).every(k => k === "active" || k === "draining")) {
-      return { state: "invalid", revision, provider: "stripe" };
-    }
+    if (!Object.keys(saved).every(k => k === "active" || k === "draining")) return bad();
     const rawActive = saved.active;
     const rawDraining = saved.draining ?? [];
-    if (!Array.isArray(rawDraining) || rawDraining.length > MAX_DRAINING_KEYS) {
-      return { state: "invalid", revision, provider: "stripe" };
-    }
-    const active = rawActive === null || rawActive === undefined ? null : await parseSingleKey(rawActive);
-    if (rawActive !== null && rawActive !== undefined && !active) {
-      const p = isRecord(rawActive) && rawActive.provider === "authorize_net" ? "authorize_net" : "stripe";
-      return { state: "invalid", revision, provider: p };
-    }
+    if (!Array.isArray(rawDraining) || rawDraining.length > MAX_DRAINING_KEYS) return bad();
+    const active = rawActive == null ? null : await parseSingleKey(rawActive);
+    if (rawActive != null && !active) return bad(prov(rawActive));
     const draining: DirectKey[] = [];
     for (const item of rawDraining) {
       const parsed = await parseSingleKey(item);
-      if (!parsed) {
-        const p = isRecord(item) && item.provider === "authorize_net" ? "authorize_net" : "stripe";
-        return { state: "invalid", revision, provider: p };
-      }
+      if (!parsed) return bad(prov(item));
       draining.push(parsed);
     }
     const cleanDraining = dedupeDraining(draining, active);
@@ -193,7 +179,6 @@ export async function readProviderKeys(settings: Pick<PluginContext["settings"],
     return { state: "none", revision };
   }
 
-  const provider = isRecord(saved) && saved.provider === "authorize_net" ? "authorize_net" : "stripe";
   const keys = await parseSingleKey(saved);
-  return keys ? { state: "saved", revision, keys, active: keys, draining: [] } : { state: "invalid", revision, provider };
+  return keys ? { state: "saved", revision, keys, active: keys, draining: [] } : bad(prov(saved));
 }

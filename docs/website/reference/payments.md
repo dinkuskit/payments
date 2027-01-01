@@ -59,7 +59,7 @@ The key and signing secret are encrypted, and the page never shows them again. P
 
 When switching accounts, changing test/live mode, or switching between Stripe and Authorize.net while payments, refunds, or records are still open, Payments retains up to four outgoing keys in a draining list so webhooks, cancels, refunds, voids, and reconciliation finish safely while new checkouts use only the active account. Draining keys are removed automatically once open work reaches zero, or immediately with the **Remove draining key** button (danger confirmation).
 
-Developers: the [Direct Stripe contract](https://github.com/dinkuskit/payments/blob/v{{version}}/docs/direct-stripe.md) describes the private routes a store calls, including `settlement/cancel`.
+Developers: the [Direct Stripe contract](https://github.com/dinkuskit/payments/blob/v{{version}}/docs/direct-stripe.md) describes the private routes a store calls, including `settlement/capabilities` and `settlement/cancel` (with pre-creation `not-created` cancellation tombstones).
 
 ## Use your own Authorize.net keys
 
@@ -113,6 +113,15 @@ If an order stays unpaid although the shopper paid, check that your site's sched
 A shopper who leaves Stripe's payment page without trying a card can check out again once that page expires, about half an hour after it opened. If a card was tried, Payments waits until Stripe shows the payment as cancelled or failed. An abandoned Authorize.net checkout ends a few minutes after its form stops working, once Payments has seen that no transaction exists for it.
 
 If the order total is below the smallest amount Stripe will charge, Stripe refuses before it opens a payment page, and the cart is released. The shopper can change the cart and check out again.
+
+### Recovery review outcomes
+
+When bounded background recovery cannot confirm a payment or reversal on its own, Payments stops retrying and marks the record for `review` instead of guessing:
+
+| Review reason | When it happens | What to do |
+| --- | --- | --- |
+| `lookup_incomplete` | A Stripe verification or recovery continuation makes no progress across 10 consecutive attempts (for example, repeated Stripe list errors), or an Authorize.net sweep cannot confirm an open checkout went unpaid after an unreferenced missing transaction stays unresolved for 24 hours | Check the payment, refunds, and disputes in the Stripe Dashboard or Authorize.net Merchant Interface and compare them with the order in Commerce. Once the provider issue clears, retry verification or settle the order manually |
+| `capture_missing` | An Authorize.net reversal settles as a void, but the original payment's capture record is still absent from the ledger after 5 attempts (uncaptured fraud-review holds void without a capture record and do not trigger this) | Check the original transaction in the Authorize.net Merchant Interface and the order's payment record in Commerce to confirm whether funds were captured and voided. Do not fulfill an order whose payment was voided, and reconcile the ledger state manually if needed |
 
 ## Next steps
 

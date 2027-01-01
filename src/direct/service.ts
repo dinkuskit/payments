@@ -1,5 +1,6 @@
 import { createPricedChargeLines } from "../checkout/charge-lines.js";
 import type { PaymentRequest } from "../commerce/checkout-port.js";
+import { perCall } from "./budget.js";
 import {
   backoff, createDirectCore, iso, isPositive, isStoreUrl, isText, LEASE_MS, refundType, refuse, RETRY_MS,
   type AttemptResult, type CoreOptions, type Fact, type ReversalResult,
@@ -9,7 +10,9 @@ import { createAttempt, releaseLease, saveProgress } from "./ledger.js";
 import {
   disputeKinds, encodeForm, hasInFlightIntent, isRecord, readAll, readCheckout, StripeError, type JsonRecord, type StripeClient,
 } from "./stripe.js";
-import type { DirectAttemptRecord, FinancialOperationType, ReversalOperationRecord } from "./types.js";
+import type {
+  DirectAttemptRecord, FinancialOperationType, ReversalOperationRecord, SettlementLedgerRecord, StripeRecoveryState,
+} from "./types.js";
 
 export { acknowledge, MAX_ACKS, SettlementRefusal, type AttemptResult, type ReversalResult, type SignedEvent } from "./core.js";
 
@@ -27,6 +30,7 @@ const RESEND_MS = 23 * 60 * 60 * 1000;
 const STRIPE_MIN_PAGE_SECONDS = 1800;
 /** The schedule learns from Stripe's events that a page was paid or ran out. Only a page they never told of is asked about by itself, this long after its end. */
 const PAGE_OVERDUE_MS = 10 * 60 * 1000;
+const MAX_CONTINUATION_STALLS = 10;
 const TEST_CARD_MESSAGE = "Test mode, no real charge: pay with card 4242 4242 4242 4242, a future expiry date and three digits for the CVC.";
 
 const metadataOf = (value: JsonRecord): JsonRecord => (isRecord(value.metadata) ? value.metadata : {});
@@ -39,16 +43,13 @@ function stripeCode(error: unknown): string {
 type BoundAttempt = DirectAttemptRecord & { sessionId: string };
 
 export function createDirectService(options: CoreOptions & { stripe: StripeClient; keys: StripeKeys }) {
-  const { stripe, keys } = options;
-  const core = createDirectCore(options, keys, ({ sessionId, sessionUrl: redirectUrl, sessionCreatedAt: createdAt, sessionExpiresAt: expiresAt }) =>
+  return perCall(options, "stripe", opts => {
+  const { stripe, keys } = opts;
+  const core = createDirectCore(opts, keys, ({ sessionId, sessionUrl: redirectUrl, sessionCreatedAt: createdAt, sessionExpiresAt: expiresAt }) =>
     sessionId && createdAt && expiresAt ? { sessionId, redirectUrl, createdAt, expiresAt } : null);
-  const { attempts, operations, now, claim, holding, assertBinding, record, result, finish, reread, withoutProofs } = core;
+  const { attempts, operations, budget, now, claim, holding, assertBinding, resolveKeys, record, result, finish, defer, scanCont, beginCancel, reread, withoutProofs, saveHeld } = core;
   /** The code of a failed call that is tried again, told to whoever runs the schedule. */
-  const failure = (error: unknown): string => {
-    const code = stripeCode(error);
-    options.onFailure?.(code);
-    return code;
-  };
+  const failure = core.trackFailure(stripeCode);
   const idempotencyKey = async (kind: "session" | "refund", storeId: string, id: string) =>
     `dinkus-${kind}-${await sha256Hex(`${storeId}\n${id}`)}`;
 
@@ -59,14 +60,17 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
     if (typeof id !== "string" || !/^cs_[A-Za-z0-9_]{1,200}$/.test(id) || !isPositive(created) || !isPositive(expiresAt) ||
         !names(session, held) || !describes(session, held) || session.amount_total !== held.amountMinor || session.currency !== "usd" ||
         (session.status === "open" && !sessionUrl)) {
-      await finish(held, null, { status: "review", reason: "session_mismatch" });
+      await finish(held, null, { status: "review", reason: "session_mismatch", continuation: null });
       return null;
     }
+    const piId = typeof session.payment_intent === "string" ? session.payment_intent : isRecord(session.payment_intent) && typeof session.payment_intent.id === "string" ? session.payment_intent.id : undefined;
     const progress = {
       // A page that is no longer open must not be offered to a shopper while its payment is still unread.
-      status: session.status === "open" ? "open" : "held", sessionId: id, sessionUrl, sessionCreatedAt: created, sessionExpiresAt: expiresAt, reason: null,
+      status: session.status === "open" ? "open" : "held", sessionId: id, sessionUrl, sessionCreatedAt: created, sessionExpiresAt: expiresAt,
+      ...(piId ? { continuation: { phase: "lookup" as const, stripe: { pi: piId } } } : {}),
+      reason: null,
     } as const;
-    return await saveProgress(attempts, held, progress, { now: now(), leaseMs: LEASE_MS }) ? { ...held, ...progress } : null;
+    return await saveHeld(attempts, held, progress) ? { ...held, ...progress } : null;
   }
 
   const names = (session: JsonRecord, row: DirectAttemptRecord) => session.client_reference_id === row.id;
@@ -91,118 +95,124 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
   async function obtainSession(held: DirectAttemptRecord): Promise<DirectAttemptRecord | null> {
     // From here on the saved request ends too soon for Stripe to open a page from it.
     const tooLate = now() > (held.requestExpiresAt - STRIPE_MIN_PAGE_SECONDS) * 1000 + RETRY_MS;
+    const doneNull = async (due: number | null, progress: Parameters<typeof finish>[2]) => { await finish(held, due, progress); return null; };
     if (held.cancelRequested) {
-      if (!held.sentAt) {
-        await finish(held, null, { status: "not_created", cancelRequested: true, reason: "cancelled_before_send" });
-        return null;
-      }
-      // Read-only recovery of a lost creation response: NEVER call `createSession` after cancellation.
-      let session: JsonRecord | null = null;
-      let reason = "create_unconfirmed";
+      if (!held.sentAt) return doneNull(null, { status: "not_created", cancelRequested: true, reason: "cancelled_before_send" });
+      let session: JsonRecord | null = null, reason = "create_unconfirmed";
       try {
         session = await findSession(held, held.sentAt);
-        if (!session && tooLate) {
-          await finish(held, null, { status: "not_created", cancelRequested: true, reason: "never_created" });
-          return null;
-        }
-      } catch (error) {
-        reason = failure(error);
-      }
-      if (session) return saveSession(held, session);
-      await finish(held, now() + RETRY_MS, { cancelRequested: true, reason });
-      return null;
+        if (!session && tooLate) return doneNull(null, { status: "not_created", cancelRequested: true, reason: "never_created" });
+      } catch (error) { reason = failure(error); }
+      return session ? saveSession(held, session) : doneNull(now() + RETRY_MS, { cancelRequested: true, reason });
     }
-    if (tooLate && !held.sentAt) {
-      await finish(held, null, { status: "not_created", reason: "never_sent" });
-      return null;
-    }
+    if (tooLate && !held.sentAt) return doneNull(null, { status: "not_created", reason: "never_sent" });
     const sentAt = held.sentAt ?? iso(now());
-    let session: JsonRecord | null = null;
-    let reason = "create_unconfirmed";
+    let session: JsonRecord | null = null, reason = "create_unconfirmed";
     if (now() - Date.parse(sentAt) < RESEND_MS) {
-      if (!await saveProgress(attempts, held, { sentAt }, { now: now(), leaseMs: LEASE_MS })) return null;
+      if (!await saveHeld(attempts, held, { sentAt })) return null;
       try {
         session = await stripe.createSession(held.request, await idempotencyKey("session", held.storeId, held.id));
       } catch (error) {
         reason = stripeCode(error);
-        // The one refusal that proves no page was made and none will be (docs/checkout-sessions.md).
-        if (reason === "amount_too_small" && (error as StripeError).refused) {
-          await finish(held, null, { status: "not_created", reason });
-          return null;
-        }
+        if (reason === "amount_too_small" && (error as StripeError).refused) return doneNull(null, { status: "not_created", reason });
         failure(error);
       }
     }
-    // A page opened earlier is either in this list, or nobody ever had its address: it is saved here before
-    // anyone gets it.
     if (!session && tooLate) {
       try {
         session = await findSession(held, sentAt);
-        if (!session) {
-          await finish(held, null, { status: "not_created", reason: "never_created" });
-          return null;
-        }
-      } catch (error) {
-        reason = failure(error);
-      }
+        if (!session) return doneNull(null, { status: "not_created", reason: "never_created" });
+      } catch (error) { reason = failure(error); }
     }
-    if (session) return saveSession(held, session);
-    await finish(held, now() + RETRY_MS, { reason });
-    return null;
+    return session ? saveSession(held, session) : doneNull(now() + RETRY_MS, { reason });
   }
 
   /** Read one payment from Stripe and record all of it: the capture, its refunds and its disputes. */
   async function sync(row: BoundAttempt, held: boolean, read?: JsonRecord): Promise<AttemptResult> {
-    let session: JsonRecord;
-    try {
-      session = read ?? await stripe.session(row.sessionId);
-    } catch (error) {
-      const reason = failure(error);
-      // Why it is in review is still needed.
-      if (held) await finish(row, now() + RETRY_MS, row.status === "review" ? {} : { reason });
-      return result(row, { outcome: "unknown", reason });
-    }
-    const matches = session.id === row.sessionId && names(session, row);
-    const reading = readCheckout(session);
-    if (!matches || reading.state !== "paid") {
-      const status = !matches ? "review" : reading.state !== "unclear" ? reading.state : row.status === "paid" ? "paid" : "held";
-      const reason = !matches ? "session_mismatch" : reading.state === "unclear" ? "payment_unclear" : null;
-      const saved = held && await finish(row, status === "open" ? overdue(row) : status === "held" ? now() + backoff(row.attempts) : null, { status, reason });
-      // An ending that was not saved is not one yet: whoever holds the lease may have died with it.
-      if (!saved && status !== "open") return result(row, { outcome: "unknown", reason: reason ?? "busy", more: true });
-      return result({ ...row, status, reason }, reading.state === "unclear" && matches ? { outcome: "unknown" } : {});
+    const prior = row.continuation;
+    const ps = prior?.stripe;
+    const canResume = !read && held && Boolean(ps?.pi && ps.pi === row.paymentId && typeof ps.amt === "number" && typeof ps.cur === "string");
+    const rl = canResume && (row.reason === "budget_spent" || prior?.phase === "facts" || prior?.phase === "order_scan" || Boolean(ps?.ra || ps?.da));
+    let paymentId: string, amountMinor: number, currency: string, charge: JsonRecord | null = null, chId = ps?.ch;
+
+    if (canResume) {
+      paymentId = ps!.pi!; amountMinor = ps!.amt!; currency = ps!.cur!;
+    } else {
+      if (held && !read && !budget.room(2)) return defer(held, row, "budget_spent", now() + RETRY_MS, { continuation: prior ?? { phase: "lookup" } });
+      let session: JsonRecord;
+      try { session = read ?? await stripe.session(row.sessionId); } catch (error) {
+        return defer(held, row, failure(error), now() + RETRY_MS, {}, { more: row.paymentId !== null });
+      }
+      const matches = session.id === row.sessionId && names(session, row), reading = readCheckout(session);
+      if (!matches || reading.state !== "paid") {
+        const status = !matches ? "review" : reading.state !== "unclear" ? reading.state : row.status === "paid" ? "paid" : "held";
+        const reason = !matches ? "session_mismatch" : reading.state === "unclear" ? "payment_unclear" : null;
+        const saved = held && await finish(row, status === "open" ? overdue(row) : status === "held" ? now() + backoff(row.attempts) : null, {
+          status, reason, continuation: null,
+        });
+        return !saved && status !== "open" ? core.unk(row, reason ?? "busy")
+          : result({ ...row, status, reason }, reading.state === "unclear" && matches ? { outcome: "unknown" } : {});
+      }
+      ({ paymentId, amountMinor, currency, charge } = reading);
+      if (typeof charge?.id === "string") chId = charge.id;
     }
 
-    const { paymentId, amountMinor, currency, charge } = reading;
-    const facts: Fact[] = [{ operationType: "capture", providerOpId: paymentId, amountMinor, currency }];
-    const known = await core.savedRows(row);
-    const recordedRefund = (id: unknown) => known.get(core.ledgerId("full_refund", String(id))) ?? known.get(core.ledgerId("partial_refund", String(id)));
-    let unread: string | null = null, bounced = false;
-    // Without the charge there is no telling, so ask.
-    for (const [due, read] of [
-      // Stripe may count a failed refund as never made, so one that is on record is read again as well.
-      [charge?.amount_refunded !== 0 || [...known.values()].some(item => item.operationType.endsWith("refund")), async () => {
-        const refunds = (await readAll(stripe.refunds, { payment_intent: paymentId })).reverse();
-        // Commerce was told this money went back, and it did not. Whether another refund makes up for it, only the owner knows.
-        bounced = refunds.some(({ id, status }) => (status === "failed" || status === "canceled") && recordedRefund(id));
-        return refunds.filter(refund => refund.status === "succeeded")
-          .map(refund => readFact(refund, paymentId, refundType(Number(refund.amount), amountMinor)));
-      }],
-      [charge?.disputed !== false, () => disputeFacts(paymentId)],
-    ] as const) {
-      if (!due) continue;
-      // What is certain is recorded, even when the key may not read the rest or Stripe is down.
-      try { facts.push(...await read()); } catch (error) { unread = failure(error); }
+    const known = new Map<string, SettlementLedgerRecord>();
+    const facts: Fact[] = canResume && prior?.pendingFacts?.length
+      ? [...prior.pendingFacts]
+      : canResume && (prior?.phase === "facts" || prior?.phase === "order_scan") ? []
+      : [{ operationType: "capture", providerOpId: paymentId, amountMinor, currency }];
+    let { ra, da } = rl && ps ? ps : {}, rd = Boolean(rl && ps?.rd), dd = rl ? Boolean(ps?.dd) : charge?.disputed === false,
+      bounced = Boolean(rl && ps?.b), unread: string | null = null, conflict = Boolean(rl && ps?.c);
+
+    async function paginate(done: boolean, after: string | undefined, list: (p: JsonRecord) => Promise<{ items: JsonRecord[]; more: boolean }>, onPage: (items: JsonRecord[]) => Promise<boolean>) {
+      if (!done) try {
+        while (!done) {
+          if (held && !budget.room(4)) { unread ??= "budget_spent"; break; }
+          const page = await list({ payment_intent: paymentId, ...(after ? { starting_after: after } : {}) });
+          if (!await onPage(page.items)) { unread ??= "budget_spent"; break; }
+          const lastId = page.items.at(-1)?.id;
+          if (!page.more || !page.items.length || typeof lastId !== "string" || lastId === after) done = true; else after = lastId;
+        }
+      } catch (error) { unread = failure(error); }
+      return { done, after };
     }
-    const { events, more, conflict } = await record(row, facts, known);
-    // An amount Commerce did not ask for is still money taken: it gets a proof too, and Commerce holds the order.
+
+    const needRefunds = charge?.amount_refunded !== 0 || !charge || row.status === "paid" || row.status === "review" || row.reason === "refund_failed";
+    if (!needRefunds) rd = true;
+    else ({ done: rd, after: ra } = await paginate(rd, ra, stripe.refunds, async items => {
+      const failedIds = items.flatMap(r => (r.status === "failed" || r.status === "canceled") && typeof r.id === "string" ? [r.id] : []);
+      if (failedIds.length) {
+        const res = await resolveKeys(row, failedIds.flatMap(id => [{ operationType: "full_refund" as const, providerOpId: id }, { operationType: "partial_refund" as const, providerOpId: id }]), known, 1);
+        for (const v of res.values()) { if (v === "conflict") conflict = true; else if (v === "unresolved") return false; else if (typeof v === "object") bounced = true; }
+      }
+      for (const r of items) if (r.status === "succeeded") facts.push(readFact(r, paymentId, refundType(Number(r.amount), amountMinor)));
+      return true;
+    }));
+
+    ({ done: dd, after: da } = await paginate(dd, da, stripe.disputes, async items => {
+      for (const d of items) for (const kind of disputeKinds(d.status)) facts.push(readFact(d, paymentId, kind));
+      return true;
+    }));
+
+    const { events, more: unsaved, conflict: recConflict, pendingFacts, orderTotals } = await record(row, facts, known,
+      Boolean(canResume && rd && dd && (facts.length <= 2 || prior?.phase === "order_scan")), { reserve: 1, orderScan: prior?.orderScan });
+    conflict ||= recConflict;
+    const os = scanCont(orderTotals), incomplete = unsaved || unread !== null || !rd || !dd || Boolean(os);
+    const snap = (s?: StripeRecoveryState, pf = 0, c?: string | null) => `${s?.ra}|${s?.da}|${s?.rd}|${s?.dd}|${pf}|${c}`;
+    const progressed = !canResume || snap(ps, prior?.pendingFacts?.length, prior?.orderScan?.c) !== snap({ ra, da, rd, dd }, pendingFacts.length, orderTotals?.scan.c);
+    const stalls = incomplete ? (progressed ? 0 : (prior?.stalls ?? 0) + 1) : 0, stalledOut = incomplete && stalls >= MAX_CONTINUATION_STALLS;
     const problem = conflict ? "ledger_conflict" : amountMinor !== row.amountMinor || currency !== row.currency ? "amount_mismatch"
-      : bounced || (unread && row.reason === "refund_failed") ? "refund_failed" : null;
-    const status = problem ? "review" : "paid";
-    const reason = problem ?? unread;
-    const again = more || unread !== null;
-    // Without the lease the proofs are just as good, but the attempt still has to be marked paid.
-    const saved = held && await finish(row, again ? now() + RETRY_MS : null, { status, paymentId, reason });
+      : bounced || (unread && row.reason === "refund_failed") ? "refund_failed" : stalledOut ? "lookup_incomplete" : null;
+    const status = problem ? "review" : "paid", reason = problem ?? unread, again = !stalledOut && incomplete;
+    const continuation = again ? {
+      phase: !rd || !dd ? "lookup" as const : pendingFacts.length ? "facts" as const : "order_scan" as const,
+      stripe: { pi: paymentId, ch: chId, amt: amountMinor, cur: currency, ra, rd, da, dd, b: bounced, c: conflict } satisfies StripeRecoveryState,
+      ...(pendingFacts.length ? { pendingFacts } : {}),
+      ...(os ? { orderScan: os.orderScan } : {}),
+      stalls,
+    } : null;
+    const saved = held && await finish(row, again ? now() + RETRY_MS : null, { status, paymentId, reason, continuation });
     return result({ ...row, status, paymentId, reason }, { events, more: again || !saved });
   }
 
@@ -214,11 +224,6 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
     return { operationType, providerOpId: id, amountMinor: amount, currency: currency.toUpperCase() };
   }
 
-  async function disputeFacts(paymentId: string): Promise<Fact[]> {
-    const disputes = await readAll(stripe.disputes, { payment_intent: paymentId });
-    return disputes.reverse().flatMap(dispute => disputeKinds(dispute.status).map(kind => readFact(dispute, paymentId, kind)));
-  }
-
   const overdue = (row: DirectAttemptRecord) => Math.max(row.sessionExpiresAt! * 1000 + PAGE_OVERDUE_MS, now() + RETRY_MS);
 
   async function verify(attemptId: unknown): Promise<AttemptResult> {
@@ -227,6 +232,7 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
 
   /** `signedSessionId` comes from a verified event, for an attempt whose own answer was lost. */
   async function check(row: DirectAttemptRecord, signedSessionId?: string): Promise<AttemptResult> {
+    if (row.cancelTombstone) return result(row, { more: false });
     assertBinding(row);
     return look(row, await claim(attempts, row.id), signedSessionId);
   }
@@ -237,7 +243,7 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
       let read: JsonRecord | undefined;
       if (!current.sessionId) {
         // Someone else is asking Stripe for the page right now.
-        if (!held) return result(row, { outcome: "unknown", reason: "busy" });
+        if (!held) return core.unk(row);
         // Without `sentAt` nothing was ever sent, so the session is a store copy's. With it, even an attempt that
         // ended as not created takes a session Stripe turns out to have: that money is real.
         if (signedSessionId && held.sentAt) current = await saveSession(held, read = await stripe.session(signedSessionId));
@@ -248,6 +254,10 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
           return result(held);
         }
         if (!current) return reread(row.id);
+        // Split recovery cleanly after obtaining/recovering a session if budget is now tight (`D4`/`D9`).
+        if (!read && !budget.room(7)) {
+          return defer(true, current, current.reason, now() + RETRY_MS, { continuation: current.continuation ?? { phase: "lookup" } }, { outcome: current.status === "held" ? "unknown" : "open" });
+        }
       }
       return sync(current as BoundAttempt, held !== null, read);
     });
@@ -275,11 +285,8 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
         ...(keys.mode === "test" ? { custom_text: { submit: { message: TEST_CARD_MESSAGE } } } : {}),
       }),
     }, startedAt);
-    const row = saved.created ? saved.record : saved.existing;
-    if (!saved.created) {
-      assertBinding(row);
-      if (saved.conflict) refuse("REQUEST_CHANGED");
-    }
+    const { row, fenced } = core.resolveStartRow(saved, facts);
+    if (fenced) return fenced;
     // A page that has run out may have been paid at the last moment, so ask before saying anything.
     const ranOut = (attempt: DirectAttemptRecord) => attempt.sessionExpiresAt !== null && now() >= attempt.sessionExpiresAt * 1000;
     if (row.status === "open" && ranOut(row)) return withoutProofs(await check(row));
@@ -334,6 +341,8 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
   async function refundOnce(held: ReversalOperationRecord, attemptId: string): Promise<ReversalResult> {
     const settle = (dueAt: number | null, progress: Parameters<typeof core.settleReversal>[3]) =>
       core.settleReversal(held, attemptId, dueAt, progress);
+    const complete = (opId: string) => core.completeReversal(held, attemptId, opId);
+    if (held.externalSettled && held.providerOpId) return complete(held.providerOpId);
     const sentAt = held.sentAt ?? iso(now());
     let refund: JsonRecord | undefined;
     try {
@@ -343,7 +352,7 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
         let refusal: string | null = null;
         if (now() - Date.parse(sentAt) < RESEND_MS) {
           // Saved first: from here on, a crash means Stripe may have the refund.
-          if (!await saveProgress(operations, held, { status: "sending", sentAt }, { now: now(), leaseMs: LEASE_MS })) {
+          if (!await saveHeld(operations, held, { status: "sending", sentAt })) {
             return core.reversalResult(held, attemptId, { reason: "busy" });
           }
           try {
@@ -372,98 +381,59 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
     }
     if (status === "failed" || status === "canceled") return settle(null, { status: "refused", providerOpId: id, reason: `refund_${status}` });
     if (status !== "succeeded") return settle(now() + backoff(held.attempts), { status: "sending", providerOpId: id, reason: null });
-    return core.completeReversal(held, attemptId, id);
+    return complete(id);
   }
 
   /**
-   * Idempotent 0s Stripe session cancel (D5). CAS-sets `cancelRequested = true` before
+   * Idempotent 0s Stripe session cancel (D5). CAS-fences `cancelRequested = true` before
    * calling Stripe, reads the session first, only calls `/expire` when `open` and no
    * PaymentIntent is `processing` or `requires_action`, and re-reads to confirm terminal
    * unpaid (`status === "expired" && payment_status === "unpaid" && noChargeCanFollow`).
    */
-  async function cancel(attemptId: unknown): Promise<AttemptResult & { cancelOutcome: "expired-unpaid" | "not-created" | "in_flight" | "paid-observed" }> {
-    const row = await core.readAttempt(attemptId);
-    assertBinding(row);
-    const held = await claim(attempts, row.id);
-    if (!held) return { ...result(row, { outcome: "unknown", reason: "busy" }), cancelOutcome: "in_flight" };
-    return holding(attempts, held, async () => {
-      if (held.status === "paid") {
-        const synced = held.sessionId ? await sync(held as BoundAttempt, true) : result(held);
-        return { ...synced, cancelOutcome: "paid-observed" };
-      }
-      if (held.status === "expired" || held.status === "not_created") {
-        await finish(held, null, { cancelRequested: true });
-        const outcome = held.status === "not_created" || !held.sessionUrl ? "not-created" : "expired-unpaid";
-        return { ...result({ ...held, cancelRequested: true }), cancelOutcome: outcome };
-      }
-      // Fence re-minting durably before any external Stripe call.
-      if (!await saveProgress(attempts, held, { cancelRequested: true }, { now: now(), leaseMs: LEASE_MS })) {
-        return { ...(await reread(row.id)), cancelOutcome: "in_flight" };
-      }
-      const fenced: DirectAttemptRecord = { ...held, cancelRequested: true };
+  const cancel = (attemptId: unknown, meta?: unknown): Promise<AttemptResult & { cancelOutcome: "expired-unpaid" | "not-created" | "in_flight" | "paid-observed" }> =>
+    beginCancel(attemptId, held => (held.sessionId ? sync(held as BoundAttempt, true) : Promise.resolve(result(held))), row => reread(row.id), async fenced => {
+      const end = async (rowUpdate: Partial<DirectAttemptRecord>, due: number | null, cancelOutcome: "expired-unpaid" | "not-created" | "in_flight", extra: Partial<AttemptResult> = {}) => {
+        await finish(fenced, due, { cancelRequested: true, ...rowUpdate });
+        return { ...result({ ...fenced, cancelRequested: true, ...rowUpdate }, extra), cancelOutcome };
+      };
       if (!fenced.sessionId) {
-        if (!fenced.sentAt) {
-          await finish(fenced, null, { status: "not_created", cancelRequested: true, reason: "cancelled_before_send" });
-          return { ...result({ ...fenced, status: "not_created", reason: "cancelled_before_send" }), cancelOutcome: "not-created" };
-        }
-        // Keep `status: "creating"` so verify/reconcile recover via read-only `findSession` while `cancelRequested` blocks any new mint.
-        await finish(fenced, now() + RETRY_MS, { status: "creating", cancelRequested: true, reason: "create_unconfirmed" });
-        return { ...result({ ...fenced, status: "creating", reason: "create_unconfirmed" }, { outcome: "unknown" }), cancelOutcome: "in_flight" };
+        return !fenced.sentAt
+          ? end({ status: "not_created", reason: "cancelled_before_send" }, null, "not-created")
+          : end({ status: "creating", reason: "create_unconfirmed" }, now() + RETRY_MS, "in_flight", { outcome: "unknown" });
       }
-
       let session: JsonRecord;
-      try {
-        session = await stripe.session(fenced.sessionId);
-      } catch (error) {
-        const reason = failure(error);
-        await finish(fenced, now() + RETRY_MS, { cancelRequested: true, reason });
-        return { ...result({ ...fenced, reason }, { outcome: "unknown" }), cancelOutcome: "in_flight" };
-      }
+      try { session = await stripe.session(fenced.sessionId); }
+      catch (error) { return end({ reason: failure(error) }, now() + RETRY_MS, "in_flight", { outcome: "unknown" }); }
       const initial = readCheckout(session);
-      if (initial.state === "paid") {
-        return { ...(await sync(fenced as BoundAttempt, true, session)), cancelOutcome: "paid-observed" };
-      }
-      if (hasInFlightIntent(session) || session.payment_status !== "unpaid") {
-        await finish(fenced, now() + RETRY_MS, { status: "held", cancelRequested: true, reason: "payment_in_flight" });
-        return { ...result({ ...fenced, status: "held", reason: "payment_in_flight" }, { outcome: "unknown" }), cancelOutcome: "in_flight" };
-      }
+      if (initial.state === "paid") return { ...(await sync(fenced as BoundAttempt, true, session)), cancelOutcome: "paid-observed" };
+      const holdCancel = (reason: string) => end({ status: "held", reason }, now() + RETRY_MS, "in_flight", { outcome: "unknown" });
+      if (hasInFlightIntent(session) || session.payment_status !== "unpaid") return holdCancel("payment_in_flight");
       if (initial.state === "open") {
-        try {
-          await stripe.expireSession(fenced.sessionId, `dinkus-expire-${await sha256Hex(`${fenced.storeId}\n${fenced.id}`)}`);
-        } catch (error) {
-          const reason = failure(error);
-          await finish(fenced, now() + RETRY_MS, { status: "held", cancelRequested: true, reason });
-          return { ...result({ ...fenced, status: "held", reason }, { outcome: "unknown" }), cancelOutcome: "in_flight" };
-        }
-        try {
-          session = await stripe.session(fenced.sessionId);
-        } catch (error) {
-          const reason = failure(error);
-          await finish(fenced, now() + RETRY_MS, { status: "held", cancelRequested: true, reason });
-          return { ...result({ ...fenced, status: "held", reason }, { outcome: "unknown" }), cancelOutcome: "in_flight" };
-        }
+        try { await stripe.expireSession(fenced.sessionId, `dinkus-expire-${await sha256Hex(`${fenced.storeId}\n${fenced.id}`)}`); }
+        catch (error) { return holdCancel(failure(error)); }
+        try { session = await stripe.session(fenced.sessionId); }
+        catch (error) { return holdCancel(failure(error)); }
       }
       const finalReading = readCheckout(session);
-      if (finalReading.state === "paid") {
-        return { ...(await sync(fenced as BoundAttempt, true, session)), cancelOutcome: "paid-observed" };
-      }
+      if (finalReading.state === "paid") return { ...(await sync(fenced as BoundAttempt, true, session)), cancelOutcome: "paid-observed" };
       if (finalReading.state === "expired") {
         const saved = await finish(fenced, null, { status: "expired", cancelRequested: true, reason: "cancelled" });
-        if (!saved) return { ...result(fenced, { outcome: "unknown", reason: "busy", more: true }), cancelOutcome: "in_flight" };
-        const end = result({ ...fenced, status: "expired", reason: "cancelled" });
-        return { ...end, more: false, cancelOutcome: end.outcome === "not-created" ? "not-created" : "expired-unpaid" };
+        if (!saved) return { ...core.unk(fenced), cancelOutcome: "in_flight" };
+        const endRes = result({ ...fenced, status: "expired", reason: "cancelled" });
+        return { ...endRes, more: false, cancelOutcome: endRes.outcome === "not-created" ? "not-created" : "expired-unpaid" };
       }
-      await finish(fenced, now() + RETRY_MS, { status: "held", cancelRequested: true, reason: "payment_in_flight" });
-      return { ...result({ ...fenced, status: "held", reason: "payment_in_flight" }, { outcome: "unknown" }), cancelOutcome: "in_flight" };
-    });
-  }
-
+      return holdCancel("payment_in_flight");
+    }, meta);
   return {
     start, verify, cancel, webhook, reverse, core, stripe,
     /** Go on with work the schedule claimed. */
-    resumeAttempt: (held: DirectAttemptRecord) => look(held, held),
+    resumeAttempt: async (held: DirectAttemptRecord) => {
+      if (held.cancelTombstone) { await finish(held, null, {}); return result(held, { more: false }); }
+      return look(held, held);
+    },
     resumeReversal: (held: ReversalOperationRecord, attempt: DirectAttemptRecord) => core.advance(held, attempt, () => refundOnce(held, attempt.id)),
   };
+  }, { start: 2, verify: 3, cancel: 3, webhook: 2, reverse: 3 });
 }
 
 function chargeLines(payment: PaymentRequest): JsonRecord[] {

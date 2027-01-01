@@ -15,7 +15,7 @@ test("the built plugin names three provider hosts, and DinkusKit.com nowhere", (
   assert.deepEqual(manifest.allowedHosts, PROVIDER_HOSTS);
   assert.deepEqual(manifest.hooks, []);
   assert.deepEqual(manifest.routes.map(({ name }) => name),
-    ["admin", "settlement/start", "settlement/verify", "settlement/cancel", "settlement/submit", "settlement/webhook", "settlement/reverse", "settlement/reconcile", "settlement/ack"]);
+    ["admin", "settlement/capabilities", "settlement/start", "settlement/verify", "settlement/cancel", "settlement/submit", "settlement/webhook", "settlement/reverse", "settlement/reconcile", "settlement/ack"]);
   assert.equal(manifest.routes.some(route => route.public !== false), false, "no public route is left");
   for (const built of [EMDASH_PLUGIN_MANIFEST, EMDASH_PLUGIN_CODE]) {
     // `dinkuskit.commerce…` is the name of Commerce's data format, not an address.

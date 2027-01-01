@@ -87,17 +87,22 @@ export type CreateResult<T> =
   /** `conflict`: the saved row disagrees on the order or the money, so this is not a harmless repeat. */
   | { created: false; existing: T; conflict: boolean };
 
-const IDENTITY_FIELDS = [
+export const IDENTITY_FIELDS = [
   "provider", "merchantAccountId", "mode", "storeId", "orderId", "lockVersion", "amountMinor", "currency",
 ] as const satisfies ReadonlyArray<keyof SettlementIdentity>;
 
 const hasText = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
 const isId = (value: unknown): value is string => hasText(value) && value.length <= MAX_ID_LENGTH;
-const isCount = (value: unknown): value is number =>
+export const isCount = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 /** Epoch ms before the year 10000, after which ISO strings no longer sort by time. */
 const isTime = (value: unknown): value is number => isCount(value) && value < 253_402_300_800_000;
-const iso = (time: number) => new Date(time).toISOString();
+export const iso = (time: number) => new Date(time).toISOString();
+
+export const emptyAttemptFields = (id: string, invoiceRef: string, fingerprint: string, request: string, requestExpiresAt: number) => ({
+  id, invoiceRef, fingerprint, request, requestExpiresAt,
+  sentAt: null, sessionId: null, sessionUrl: null, sessionCreatedAt: null, sessionExpiresAt: null, paymentId: null,
+});
 
 function requireRecord(valid: boolean): asserts valid {
   if (!valid) throw new DirectLedgerError("invalid_record");
@@ -121,7 +126,7 @@ function chargeIdentity(facts: SettlementIdentity): SettlementIdentity {
   return identity;
 }
 
-function newLease(dueAt: number, now: number): LeasedRecord {
+export function newLease(dueAt: number, now: number): LeasedRecord {
   requireRecord(isTime(dueAt) && isTime(now));
   const at = iso(now);
   return { dueAt: iso(dueAt), leaseUntil: 0, leaseOwner: null, attempts: 0, createdAt: at, updatedAt: at };
@@ -182,9 +187,8 @@ export async function createAttempt(
   requireRecord(isId(id) && hasText(invoiceRef) && hasText(fingerprint) && hasText(request) && isCount(requestExpiresAt));
   requireRecord(flow === undefined || DIRECT_ATTEMPT_FLOWS.includes(flow));
   const record: DirectAttemptRecord = {
-    ...chargeIdentity(facts), ...newLease(dueAt, now), id, invoiceRef, fingerprint, request, requestExpiresAt,
-    sentAt: null, sessionId: null, sessionUrl: null, sessionCreatedAt: null, sessionExpiresAt: null,
-    paymentId: null, ...(flow ? { flow } : {}), status: "creating", reason: null,
+    ...chargeIdentity(facts), ...newLease(dueAt, now), ...emptyAttemptFields(id, invoiceRef, fingerprint, request, requestExpiresAt),
+    ...(flow ? { flow } : {}), status: "creating", reason: null,
   };
   return createOnce(attempts, record, [...IDENTITY_FIELDS, "fingerprint"], "invoiceRef");
 }
@@ -361,9 +365,9 @@ const unleased = (now: number): Partial<LeasedRecord> => {
 
 /** What a worker may change on a row it holds. Order and money facts never change. */
 export type Progress<T> =
-  T extends ReversalOperationRecord ? Partial<Pick<ReversalOperationRecord, "status" | "providerOpId" | "sentAt" | "reason">>
+  T extends ReversalOperationRecord ? Partial<Pick<ReversalOperationRecord, "status" | "providerOpId" | "sentAt" | "uncapturedHold" | "externalSettled" | "paidTwiceWake" | "reason">>
   : T extends DirectAttemptRecord ? Partial<Pick<DirectAttemptRecord,
-      "status" | "paymentId" | "sentAt" | "sessionId" | "sessionUrl" | "sessionCreatedAt" | "sessionExpiresAt" | "scannedTo" | "cancelRequested" | "flow" | "inFlightSubmission" | "reason">>
+      "status" | "paymentId" | "sentAt" | "sessionId" | "sessionUrl" | "sessionCreatedAt" | "sessionExpiresAt" | "scannedTo" | "cancelRequested" | "flow" | "inFlightSubmission" | "continuation" | "reason">>
   : Record<string, never>;
 
 type FieldChecks = Record<string, (value: unknown) => boolean>;
@@ -371,14 +375,18 @@ const isTextOrNull = (value: unknown) => value === null || hasText(value);
 const isStatusIn = (statuses: readonly string[]) => (value: unknown) => hasText(value) && statuses.includes(value);
 const isCountOrNull = (value: unknown) => value === null || isCount(value);
 const isSubmissionOrNull = (value: unknown) => value === null || (
-  typeof value === "object" && hasText((value as { id?: unknown }).id) && hasText((value as { sentAt?: unknown }).sentAt)
+  typeof value === "object" && hasText((value as { id?: unknown }).id) && hasText((value as { sentAt?: unknown }).sentAt) &&
+  ((value as { idempotencyKey?: unknown }).idempotencyKey === undefined || hasText((value as { idempotencyKey?: unknown }).idempotencyKey))
 );
+const isContinuationOrNull = (value: unknown) => value === null || (
+  typeof value === "object" && !Array.isArray(value) &&
+  isStatusIn(["session", "lookup", "facts", "order_scan"])((value as { phase?: unknown }).phase)
+);
+const isBool = (value: unknown) => typeof value === "boolean";
 const ATTEMPT_PROGRESS: FieldChecks = {
   status: isStatusIn(DIRECT_ATTEMPT_STATUSES), paymentId: isTextOrNull, sentAt: isTextOrNull, sessionId: isTextOrNull,
   sessionUrl: isTextOrNull, sessionCreatedAt: isCountOrNull, sessionExpiresAt: isCountOrNull, scannedTo: isCount,
-  cancelRequested: value => typeof value === "boolean",
-  flow: isStatusIn(DIRECT_ATTEMPT_FLOWS),
-  inFlightSubmission: isSubmissionOrNull,
+  cancelRequested: isBool, flow: isStatusIn(DIRECT_ATTEMPT_FLOWS), inFlightSubmission: isSubmissionOrNull, continuation: isContinuationOrNull,
   reason: isTextOrNull,
 };
 
@@ -388,25 +396,28 @@ const ATTEMPT_PROGRESS: FieldChecks = {
  */
 export async function unfinishedWorkFor(
   storage: Pick<DirectStorage, "attempts" | "operations" | "ledger">,
-  identity: { provider: DirectProvider; merchantAccountId: string; mode: DirectMode },
+  identity?: { provider: DirectProvider; merchantAccountId: string; mode: DirectMode },
 ): Promise<boolean> {
-  const matches = (row: SettlementIdentity) =>
-    row.provider === identity.provider && row.merchantAccountId === identity.merchantAccountId && row.mode === identity.mode;
+  const matches = (row: SettlementIdentity) => !identity ||
+    (row.provider === identity.provider && row.merchantAccountId === identity.merchantAccountId && row.mode === identity.mode);
   for (const rows of [storage.attempts, storage.operations, storage.ledger] as Array<RowStore<SettlementIdentity & LeasedRecord>>) {
     let cursor: string | undefined;
     for (let page = 0; page < 5; page += 1) {
-      const { items, cursor: next } = await rows.query({ where: { dueAt: { lte: "9999" } }, limit: PAGE, ...(cursor ? { cursor } : {}) });
+      const { items, cursor: next } = await rows.query({ where: { dueAt: { lte: "9999" } }, limit: identity ? PAGE : 1, ...(cursor ? { cursor } : {}) });
       if (items.some(({ data }) => matches(data))) return true;
       cursor = next;
       if (!cursor) break;
     }
     // Fail closed: if rows remain past the bounded scan window, treat the account as still having unfinished work.
-    if (cursor) return true;
+    if (cursor && identity) return true;
   }
   return false;
 }
 const REVERSAL_PROGRESS: FieldChecks = {
-  status: isStatusIn(REVERSAL_OPERATION_STATUSES), providerOpId: isTextOrNull, sentAt: isTextOrNull, reason: isTextOrNull,
+  status: isStatusIn(REVERSAL_OPERATION_STATUSES), providerOpId: isTextOrNull, sentAt: isTextOrNull,
+  uncapturedHold: isBool, externalSettled: isBool,
+  paidTwiceWake: value => value === null || isStatusIn(["pending", "done"])(value),
+  reason: isTextOrNull,
 };
 
 /**
@@ -479,3 +490,6 @@ export async function acknowledgeLedgerEvent(
   if (await writeHeld(ledger, held, done, { ackedAt: null })) return true;
   return hasText((await ledger.get(held.id))?.ackedAt);
 }
+
+export const saveCursor = (cursors: CursorStore, key: string, rev: string | null, data: unknown, now: number) =>
+  cursors.compareAndSet(key, rev, { value: typeof data === "string" ? data : JSON.stringify(data), updatedAt: iso(now) });

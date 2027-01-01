@@ -541,3 +541,54 @@ test("a populated v0.7.0 direct store upgrades cleanly with flat provider_keys a
   assert.equal((await verify(host)).outcome, "open");
   trace("10 v0.7.0 upgrade", "flat provider_keys + flow-less D1 attempt: existing token preserved, cancel PAYMENT_HELD before 20m, omitted flow stays hosted, clientKey backfilled without changing binding");
 });
+
+test("D5/D6/D9 runtime: settlement/capabilities, pre-creation cancel tombstone, and submit displayedTotal/idempotencyKey in sandbox", async () => {
+  const host = await store();
+  await host.connectAnet();
+
+  // D5: capabilities preflight succeeds with versioned ack and rejects version skew.
+  const caps = await host.call<{ ok: boolean; protocolVersion: number; schema: string; tombstoneSchema: string }>("settlement/capabilities", { protocolVersion: 1 });
+  assert.equal(caps.ok, true);
+  assert.equal(caps.protocolVersion, 1);
+  assert.match(caps.schema, /settlement-capabilities\/v1$/);
+  const badCaps = await host.trusted("settlement/capabilities", { protocolVersion: 99 });
+  assert.equal(badCaps.ok, false);
+  if (!badCaps.ok) assert.equal(badCaps.code, "PROTOCOL_VERSION_MISMATCH");
+
+  // D6: verify probe on absent attempt keeps UNKNOWN_ATTEMPT; pre-creation cancel persists tombstone and fences start.
+  const probe = await host.trusted("settlement/verify", { attemptId: "dinkus-host:handshake" });
+  assert.equal(probe.ok, false);
+  if (!probe.ok) assert.equal(probe.code, "UNKNOWN_ATTEMPT");
+  const preCancel = await host.call<{ outcome: string; cancelOutcome: string; more: boolean }>("settlement/cancel", { attemptId: "attempt-pre-tombstone" });
+  assert.deepEqual([preCancel.outcome, preCancel.cancelOutcome, preCancel.more], ["not-created", "not-created", false]);
+  const repeatCancel = await host.call<{ outcome: string; cancelOutcome: string }>("settlement/cancel", { attemptId: "attempt-pre-tombstone" });
+  assert.deepEqual([repeatCancel.outcome, repeatCancel.cancelOutcome], ["not-created", "not-created"]);
+  const fencedStart = await host.call<AnetStartResult>("settlement/start", {
+    ...anetInput({ orderId: "order:fenced-rt", lockVersion: 2 }, { attemptId: "attempt-pre-tombstone" }),
+    flow: "accept_ui",
+  });
+  assert.deepEqual([fencedStart.outcome, fencedStart.orderId, fencedStart.lockVersion, fencedStart.acceptUi], ["not-created", "order:fenced-rt", 2, null]);
+  assert.equal(host.anet.count("createTransactionRequest"), 0);
+
+  // D9: submit validates displayedTotal against frozen attempt total and rejects mismatches with zero charges.
+  host.anet.publicClientKey = "rt-client-key-d9";
+  await host.call("settlement/start", { ...anetInput({ orderId: "order:d9-rt" }, { attemptId: "attempt-d9-rt" }), flow: "accept_ui" });
+  const badTotal = await host.trusted("settlement/submit", {
+    attemptId: "attempt-d9-rt",
+    submissionId: "sub-d9-bad-total",
+    displayedTotal: "9999",
+    idempotencyKey: "idem-d9-1",
+    opaqueData: { dataDescriptor: "COMMON.ACCEPT.INAPP.PAYMENT", dataValue: "opaque-d9-bad" },
+  });
+  assert.equal(badTotal.ok, false);
+  if (!badTotal.ok) assert.equal(badTotal.code, "ATTEMPT_MISMATCH");
+  assert.equal(host.anet.count("createTransactionRequest"), 0);
+  const paid = await host.call<{ outcome: string }>("settlement/submit", {
+    attemptId: "attempt-d9-rt",
+    submissionId: "sub-d9-ok",
+    displayedTotal: "2500",
+    idempotencyKey: "idem-d9-2",
+    opaqueData: { dataDescriptor: "COMMON.ACCEPT.INAPP.PAYMENT", dataValue: "opaque-d9-ok" },
+  });
+  assert.equal(paid.outcome, "paid");
+});

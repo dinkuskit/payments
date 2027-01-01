@@ -274,6 +274,8 @@ test("D7/D8/D16: AcceptUI.js cancels in 0s; pre-upgrade legacy Accept Hosted enf
   await ui.service.start({ ...anetInput(), flow: "accept_ui" });
   const uiCancel = await ui.service.cancel("attempt-1001");
   assert.deepEqual([uiCancel.outcome, uiCancel.cancelOutcome, ui.saved("attempts")[0].status], ["expired-unpaid", "expired-unpaid", "expired"]);
+  const uiCancelAgain = await ui.service.cancel("attempt-1001");
+  assert.deepEqual([uiCancelAgain.outcome, uiCancelAgain.cancelOutcome, uiCancelAgain.more], ["expired-unpaid", "expired-unpaid", false]);
   assert.equal(ui.anet.count("createTransactionRequest"), 0);
 
   // Released v0.7.0 consumer omitting `flow` keeps Accept Hosted `{ formToken, hostedUrl }`!
