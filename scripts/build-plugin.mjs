@@ -2,7 +2,7 @@ import { rm, stat } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { BASELINE_OPTIONS, formatBudgetSummaryLine, inspectPluginBytes, loadBaselineBytes } from "./registry-bundle-budget.mjs";
+import { BASELINE_OPTIONS, findForbiddenSandboxImports, formatBudgetSummaryLine, inspectPluginBytes, loadBaselineBytes } from "./registry-bundle-budget.mjs";
 import { verifyBuiltPluginBundleSize } from "./release-flow.mjs";
 
 export {
@@ -35,6 +35,11 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
   const distDir = resolve(rootDir, "dist");
   const sandboxDir = resolve(distDir, "sandbox");
+
+  const forbidden = await findForbiddenSandboxImports(resolve(rootDir, "src/plugin.ts"), rootDir);
+  if (forbidden.length) {
+    throw new Error(`The sandboxed Registry plugin is Block Kit only; React and Kumo belong to native admin entries:\n${forbidden.join("\n")}`);
+  }
 
   // Clean up any stale legacy outputs outside dist/sandbox from older builds.
   for (const stale of ["registry", "worker.js", "worker.js.map", "README.md"]) {

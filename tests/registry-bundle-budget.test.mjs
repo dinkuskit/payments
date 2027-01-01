@@ -225,6 +225,33 @@ test("different size or same-size different packaged bytes fail closed", async (
   await assert.rejects(f.checkPackage(backend(113_934, "b")), /Discrepancy between built plugin.*byteDelta=0/);
 });
 
+// Sandboxed Registry plugins are Block Kit JSON only: React and Kumo belong to trusted native admin entries.
+test("React and Kumo never reach the built or packaged backend or the sandbox source graph", async (t) => {
+  const f = await fixture(t);
+  for (const code of ['import{jsx as e}from"react/jsx-runtime";', 'export{Button}from"@cloudflare/kumo";', 'import("react-dom/client");',
+    'const e=Symbol.for("react.transitional.element");', "e.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;"]) {
+    const bytes = Buffer.from(`${code}export default{};`);
+    await f.writeBuild(bytes);
+    await assert.rejects(f.checkBuild(), /dist\/sandbox\/plugin\.mjs must not contain React or Kumo \(Block Kit only\)/, code);
+    await assert.rejects(f.checkPackage(bytes), /backend\.js must not contain React or Kumo \(Block Kit only\)/, code);
+  }
+  assert.deepEqual(budget.findForbiddenRegistryCode((await realBackend()).toString("utf8")), []);
+  assert.deepEqual(await budget.findForbiddenSandboxImports("src/plugin.ts", repositoryRoot), []);
+
+  await mkdir(join(f.root, "src"));
+  const sandbox = async (files) => {
+    for (const [name, source] of Object.entries(files)) await writeFile(join(f.root, "src", name), source);
+    return budget.findForbiddenSandboxImports("src/plugin.ts", f.root);
+  };
+  assert.deepEqual(await sandbox({ "plugin.ts": 'import { routes } from "./routes.ts";\nexport default { routes };', "routes.ts": 'import "emdash";\nexport const routes = {};' }), []);
+  assert.deepEqual(await sandbox({ "routes.ts": 'import { createRoot } from "react-dom/client";\nexport const routes = { createRoot };' }),
+    ["src/routes.ts imports react-dom/client"]);
+  assert.deepEqual(await sandbox({ "routes.ts": 'export const routes = { kumo: () => import("@cloudflare/kumo") };' }),
+    ["src/routes.ts imports @cloudflare/kumo"]);
+  assert.deepEqual(await sandbox({ "routes.ts": 'export { routes } from "./view.tsx";', "view.tsx": "export const routes = { view: <div /> };" }),
+    ["src/view.tsx is JSX in the sandbox source graph"]);
+});
+
 test("standard build, package check and preparation read one optional reviewed record, never CLI approvals or clocks", async (t) => {
   const f = await fixture(t);
   const { root } = f;
