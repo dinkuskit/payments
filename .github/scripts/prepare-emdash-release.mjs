@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { appendFile, copyFile, cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, copyFile, cp, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -78,16 +78,20 @@ const stagedPackageJson = {
   version: releaseVersion,
   description: rootPackage.description,
   type: "module",
+  engines: rootPackage.engines,
   license: rootPackage.license,
   repository: rootPackage.repository,
 };
 
-const tempDir = await mkdtemp(join(tmpdir(), "payments-release-"));
+// The CLI matches the entry by its resolved path when stripping build-only schemas.
+const tempDir = await mkdtemp(join(await realpath(tmpdir()), "payments-release-"));
 try {
-  await mkdir(join(tempDir, "src"), { recursive: true });
-  await copyFile(builtPluginPath, join(tempDir, "src/plugin.ts"));
+  // The CLI strips MCP declarations from plugin.mjs. Probe the same source
+  // and locked dependencies again or the Registry loses its tool manifest.
+  await cp(join(rootDir, "src"), join(tempDir, "src"), { recursive: true });
+  await symlink(join(rootDir, "node_modules"), join(tempDir, "node_modules"), "dir");
 
-  for (const filename of ["README.md", "LICENSE"]) {
+  for (const filename of ["README.md", "LICENSE", "tsconfig.json"]) {
     const sourcePath = resolve(rootDir, filename);
     const stats = await stat(sourcePath).catch(() => null);
     if (stats?.isFile()) {

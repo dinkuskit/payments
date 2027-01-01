@@ -124,3 +124,7 @@
 {"action": "decision_locked", "at": "2026-12-28T13:20:46+00:00", "data": {"decision_id": "payments-acceptui-instant-cancel-20261228"}, "event_id": "a12f0255-9d8f-4808-b11b-1e4c72527a6d"}
 {"action": "decision_proposed", "at": "2026-12-28T13:20:46+00:00", "data": {"decision_id": "payments-drain-on-switch-20261228"}, "event_id": "c04dea04-5387-4258-8d51-ef56410c5441"}
 {"action": "decision_locked", "at": "2026-12-28T13:20:47+00:00", "data": {"decision_id": "payments-drain-on-switch-20261228"}, "event_id": "9f0bc429-2050-4385-baad-957277786b6f"}
+{"action": "focus_started", "at": "2027-01-01T14:45:46+00:00", "data": {"cadence": "sequential", "domain": "Read-only payment reporting in EmDash MCP"}, "event_id": "93fbc1a7-e933-4a58-922c-519c96e7605f"}
+{"action": "shared_understanding_confirmed", "at": "2027-01-01T14:45:46+00:00", "data": {"summary": "The requested scope for PR #199 is limited to payments_status_show and payments_sales_summary, for Editors and Administrators only. No write tools or changes to payment processing."}, "event_id": "fd18a4b4-2b45-49c6-af3a-5677fad2c57e"}
+{"action": "decision_proposed", "at": "2027-01-01T14:45:46+00:00", "data": {"decision_id": "payments-native-mcp-reads-199"}, "event_id": "0334896a-9a58-4069-bf5c-28b9bdfe2254"}
+{"action": "decision_locked", "at": "2027-01-01T14:45:47+00:00", "data": {"decision_id": "payments-native-mcp-reads-199"}, "event_id": "a7909967-a24e-430e-9d17-acd1542d3002"}
