@@ -24,6 +24,13 @@ through. Never list them as public: Stripe calls the store's own
 `/webhooks/payments/stripe` page, which passes the raw bytes on
 ([Direct Stripe](direct-stripe.md), [Direct Authorize.net](direct-authorize-net.md)).
 
+Both packages also declare private JSON POST routes `mcp/status` and `mcp/sales`
+(`public: false`, `plugins:read`). Keep these behind Access. They require an
+Editor or Administrator supplied by EmDash, including on direct requests;
+an unbound caller cannot use them. Only these two routes are MCP tools.
+EmDash requires site consent for MCP discovery and checks the plugin tool scope
+on scoped tokens. The handlers query local records only.
+
 `src/registry/manifest.ts` exports `registryRouteManifest` (for stable
 `r_3brsc2on3bu673rn`) and `betaRegistryRouteManifest` (for beta
 `r_sffx6l4z6mpqliki`), derived from the same route object as `src/plugin.ts`.

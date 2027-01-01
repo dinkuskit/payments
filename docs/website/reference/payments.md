@@ -84,6 +84,15 @@ Authorize.net checkouts use `AcceptUI.js` (SAQ-A lightbox) with an auto-discover
 
 Developers: the [Direct Authorize.net contract](https://github.com/dinkuskit/payments/blob/v{{version}}/docs/direct-authorize-net.md) covers `settlement/start`, `settlement/submit`, `settlement/cancel`, and legacy drain handling.
 
+## Read payment status and sales with MCP
+
+On EmDash 1.8, once the site enables the plugin’s MCP tools, Editors and Administrators can use two reads. EmDash prefixes each name with the installed plugin ID and `__`.
+
+- **`payments_status_show`** takes exactly one `paymentId` (provider payment ID) or `orderId` (store order ID). It returns the recorded status, provider, mode and USD amount in cents for each matching attempt. An empty list means no match. If an order has more than 20 attempts, use a payment ID instead. This is not a live provider check or proof that Commerce marked an order paid.
+- **`payments_sales_summary`** takes `{}` for the store or `orderIds` for up to 50 orders. It reports `count` and `grossMinor` (USD cents) separately for live and test captures, including standalone sales. Each recorded capture counts once, even if two payments belong to one order. Refunds, voids and disputes do not reduce gross sales. If a read cannot finish within 30 pages of 100 captures, it fails rather than returning partial totals. Retry with fewer orders.
+
+Use IDs of 1–500 letters (A–Z, a–z), digits, dots, colons, underscores or hyphens. Neither tool returns IDs, customer details, tokens or keys. Neither contacts the provider, changes records or moves money.
+
 ## Alerts on Payment settings
 
 Check the mode on the notice, even if you've switched accounts or disconnected. Payments lists live orders first and shows test orders separately. No real money moved on a test order. Don't send money to a shopper for a failed test refund.

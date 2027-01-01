@@ -25,22 +25,17 @@ const SETTLEMENT = ["start", "verify", "cancel", "submit", "webhook", "reverse",
 
 test("Registry manifest is derived from explicit private route declarations", () => {
   assert.doesNotThrow(() => assertExplicitRegistryRouteAuth(plugin.routes));
-  assert.deepEqual(registryRouteManifest.publicRoutes, []);
-  assert.deepEqual(registryRouteManifest.routes, [
-    { name: "admin", path: `/_emdash/api/plugins/${registryInstallationIdentity.installedPluginId}/admin`, public: false, permission: "plugins:manage", methods: ["POST"] },
-    ...SETTLEMENT.map(name => ({
-      name, path: `/_emdash/api/plugins/${registryInstallationIdentity.installedPluginId}/${name}`, public: false, permission: "plugins:manage", methods: ["POST"],
-    })),
-  ]);
+  for (const manifest of [registryRouteManifest, betaRegistryRouteManifest]) {
+    assert.deepEqual(manifest.publicRoutes, []);
+    const route = (name, permission) => ({
+      name, path: `/_emdash/api/plugins/${manifest.installedPluginId}/${name}`, public: false, permission, methods: ["POST"],
+    });
+    assert.deepEqual(manifest.routes, [
+      ...["admin", ...SETTLEMENT].map(name => route(name, "plugins:manage")),
+      route("mcp/status", "plugins:read"), route("mcp/sales", "plugins:read"),
+    ]);
+  }
   assert.equal(registryRouteManifest.installedPluginId, registryInstallationIdentity.installedPluginId);
-
-  assert.deepEqual(betaRegistryRouteManifest.publicRoutes, []);
-  assert.deepEqual(betaRegistryRouteManifest.routes, [
-    { name: "admin", path: `/_emdash/api/plugins/${betaRegistryInstallationIdentity.installedPluginId}/admin`, public: false, permission: "plugins:manage", methods: ["POST"] },
-    ...SETTLEMENT.map(name => ({
-      name, path: `/_emdash/api/plugins/${betaRegistryInstallationIdentity.installedPluginId}/${name}`, public: false, permission: "plugins:manage", methods: ["POST"],
-    })),
-  ]);
   assert.equal(betaRegistryRouteManifest.installedPluginId, betaRegistryInstallationIdentity.installedPluginId);
 });
 
@@ -180,6 +175,6 @@ test("the Access docs name every private route for both installed IDs and no pub
     assert.ok(docs.includes(`/_emdash/api/plugins/${manifest.installedPluginId}/admin`));
     assert.ok(docs.includes(`/_emdash/admin/plugins/${manifest.installedPluginId}/status`));
   }
-  for (const name of SETTLEMENT) assert.ok(docs.includes(`\`${name}\``), name);
+  for (const name of [...SETTLEMENT, "mcp/status", "mcp/sales"]) assert.ok(docs.includes(`\`${name}\``), name);
   assert.equal(docs.includes("store-proof`"), false);
 });

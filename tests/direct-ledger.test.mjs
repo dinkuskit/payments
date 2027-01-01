@@ -27,8 +27,8 @@ test("the manifest declares the ledger storage and proof key, and names no host 
   const read = async path => parse(await readFile(new URL(path, import.meta.url), "utf8"));
   const manifest = await read("../emdash-plugin.jsonc");
   assert.deepEqual(manifest.storage, {
-    attempts: { indexes: ["dueAt", "paymentId", "reason", "updatedAt"], uniqueIndexes: ["invoiceRef"] },
-    ledger: { indexes: ["dueAt", "orderId"] },
+    attempts: { indexes: ["dueAt", "paymentId", "orderId", "reason", "updatedAt"], uniqueIndexes: ["invoiceRef"] },
+    ledger: { indexes: ["dueAt", "orderId", "operationType"] },
     operations: { indexes: ["dueAt", "orderId"], uniqueIndexes: ["refundRef"] },
     cursors: { indexes: [] },
   });

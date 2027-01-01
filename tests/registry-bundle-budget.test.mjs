@@ -464,6 +464,21 @@ async function realBackend() {
   return readFile(join(repositoryRoot, bundle));
 }
 
+test("official Registry preparation keeps both MCP schemas alongside the byte-identical backend", async (t) => {
+  const built = await realBackend();
+  const source = JSON.parse(await readFile(join(repositoryRoot, "dist/sandbox/manifest.json"), "utf8"));
+  const out = await mkdtemp(join(tmpdir(), "payments-mcp-"));
+  t.after(() => rm(out, { recursive: true, force: true }));
+  const run = cli(repositoryRoot, [prepareScript, "--out-dir", join(out, "release")], "");
+  assert.equal(run.status, 0, run.stderr);
+  const bytes = await readFile(join(out, "release", `${source.id}-${source.version}.tar.gz`));
+  const result = await validatePluginBundle(bytes);
+  assert.equal(result.success, true);
+  assert.deepEqual(result.value.manifest.mcp.tools.map(tool => tool.name), ["payments_status_show", "payments_sales_summary"]);
+  assert.deepEqual(result.value.manifest.mcp, source.mcp);
+  assert.deepEqual(Buffer.from(result.value.backend), built);
+});
+
 test("default CI command reports signed first-pilot delta, real packaged identity and both margins", async () => {
   const built = await realBackend();
   const run = cli(repositoryRoot, checkPackage);

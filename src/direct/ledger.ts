@@ -216,6 +216,9 @@ export async function createReversalOperation(
   return createOnce(operations, record, [...IDENTITY_FIELDS, "attemptId", "operationType", "paymentId"], "refundRef");
 }
 
+export const ledgerEventId = ({ provider, merchantAccountId, mode, operationType, providerOpId }: FinancialEventEvidence) =>
+  `${provider}:${merchantAccountId}:${mode}:${operationType}:${providerOpId}`;
+
 export type LedgerFacts = FinancialEventEvidence & {
   /** Epoch ms this plugin first saw the event. */
   observedAt: number;
@@ -229,8 +232,7 @@ export type LedgerFacts = FinancialEventEvidence & {
 export function buildLedgerRecord(facts: LedgerFacts): SettlementLedgerRecord {
   checkedIdentity(facts);
   const evidence = financialEventEvidence(facts);
-  const { provider, merchantAccountId, mode, operationType, providerOpId } = evidence;
-  const id = `${provider}:${merchantAccountId}:${mode}:${operationType}:${providerOpId}`;
+  const id = ledgerEventId(evidence);
   requireRecord(isId(id));
   return {
     ...evidence,
