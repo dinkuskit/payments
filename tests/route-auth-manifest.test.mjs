@@ -21,7 +21,7 @@ import {
 } from "../src/registry/manifest.ts";
 import { hostedHttpRoutes, hostedPublicRouteManifest } from "../src/hosted/manifest.ts";
 
-const SETTLEMENT = ["start", "verify", "cancel", "submit", "webhook", "reverse", "reconcile", "ack"].map(name => `settlement/${name}`);
+const SETTLEMENT = ["capabilities", "start", "verify", "cancel", "submit", "webhook", "reverse", "reconcile", "ack"].map(name => `settlement/${name}`);
 
 test("Registry manifest is derived from explicit private route declarations", () => {
   assert.doesNotThrow(() => assertExplicitRegistryRouteAuth(plugin.routes));

@@ -55,7 +55,7 @@ test("neither reader accepts arbitrary filters, write commands, approvals, revis
       assert.equal(tool.input.safeParse(extra).success, false);
       await assert.rejects(call(meter, tool, extra, admin), unavailable);
     }
-    for (const bad of [null, [], true, "ord:1"]) await assert.rejects(call(meter, tool, bad), unavailable);
+    for (const bad of [null, [], true, "ord:1", Object.create({ orderIds: ["ord:1"] })]) await assert.rejects(call(meter, tool, bad), unavailable);
   }
   for (const id of ["", " ", "x".repeat(501), "a@b.invalid", { in: ["ord:1"] }, 1, null]) {
     await assert.rejects(call(meter, status, { paymentId: id }), unavailable);
@@ -79,6 +79,16 @@ test("lookup returns only closed values for every matching attempt, with no call
   assert.deepEqual(meter.calls, Array(3).fill("storage.attempts.query"));
   for (let i = 0; i < 20; i++) attempts.set(String(i), { ...attempt, id: String(i) });
   await assert.rejects(call(meter, status, { orderId: "ord:1" }), unavailable);
+});
+
+test("pre-creation cancel tombstones never report placeholder money as a payment", async () => {
+  const { attempts, meter } = fixture();
+  const input = { orderId: attempt.orderId };
+  attempts.set("t", { ...attempt, id: "t", paymentId: null, cancelTombstone: true, status: "not_created", amountMinor: 1 });
+  assert.deepEqual(await call(meter, status, input), { attempts: [] });
+  attempts.set("a", attempt);
+  assert.deepEqual(await call(meter, status, input), { attempts: [{ ...payment, status: "paid" }] });
+  assert.deepEqual(meter.calls, ["storage.attempts.query", "storage.attempts.query"]);
 });
 
 for (const provider of ["stripe", "authorize_net"]) {

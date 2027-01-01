@@ -59,7 +59,7 @@ The key and signing secret are encrypted, and the page never shows them again. P
 
 When switching accounts, changing test/live mode, or switching between Stripe and Authorize.net while payments, refunds, or records are still open, Payments retains up to four outgoing keys in a draining list so webhooks, cancels, refunds, voids, and reconciliation finish safely while new checkouts use only the active account. Draining keys are removed automatically once open work reaches zero, or immediately with the **Remove draining key** button (danger confirmation).
 
-Developers: the [Direct Stripe contract](https://github.com/dinkuskit/payments/blob/v{{version}}/docs/direct-stripe.md) describes the private routes a store calls, including `settlement/cancel`.
+Developers: the [Direct Stripe contract](https://github.com/dinkuskit/payments/blob/v{{version}}/docs/direct-stripe.md) describes the private routes a store calls, including `settlement/capabilities` and `settlement/cancel` (with pre-creation `not-created` cancellation tombstones).
 
 ## Use your own Authorize.net keys
 
@@ -88,7 +88,7 @@ Developers: the [Direct Authorize.net contract](https://github.com/dinkuskit/pay
 
 On EmDash 1.8, once the site enables the plugin’s MCP tools, Editors and Administrators can use two reads. EmDash prefixes each name with the installed plugin ID and `__`.
 
-- **`payments_status_show`** takes exactly one `paymentId` (provider payment ID) or `orderId` (store order ID). It returns the recorded status, provider, mode and USD amount in cents for each matching attempt. An empty list means no match. If an order has more than 20 attempts, use a payment ID instead. This is not a live provider check or proof that Commerce marked an order paid.
+- **`payments_status_show`** takes exactly one `paymentId` (provider payment ID) or `orderId` (store order ID). It returns the recorded status, provider, mode and USD amount in cents for each matching attempt. Cancellations before payment creation are excluded. An empty list means no matching payment. If an order has more than 20 records (including those cancellations), use a payment ID instead. This is not a live provider check or proof that Commerce marked an order paid.
 - **`payments_sales_summary`** takes `{}` for the store or `orderIds` for up to 50 orders. It reports `count` and `grossMinor` (USD cents) separately for live and test captures, including standalone sales. Each recorded capture counts once, even if two payments belong to one order. Refunds, voids and disputes do not reduce gross sales. If a read cannot finish within 30 pages of 100 captures, it fails rather than returning partial totals. Retry with fewer orders.
 
 Use IDs of 1–500 letters (A–Z, a–z), digits, dots, colons, underscores or hyphens. Neither tool returns IDs, customer details, tokens or keys. Neither contacts the provider, changes records or moves money.

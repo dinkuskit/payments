@@ -80,14 +80,16 @@ pre-existing keys without changing `binding`), and receive:
 `scriptUrl` is `https://js.authorize.net/v3/AcceptUI.js` for `live` and
 `https://jstest.authorize.net/v3/AcceptUI.js` for `test`.
 
-- `settlement/submit` accepts `{ attemptId, submissionId, opaqueData: { dataDescriptor, dataValue } }`
-  (`COMMON.ACCEPT.INAPP.PAYMENT` and USD `COMMON.APPLE.INAPP.PAYMENT`), CAS-acquires a durable
-  `inFlightSubmission` lease before calling `createTransactionRequest` (`authCaptureTransaction`,
+- `settlement/submit` accepts `{ attemptId, submissionId, opaqueData: { dataDescriptor, dataValue }, displayedTotal?, idempotencyKey? }`
+  (`COMMON.ACCEPT.INAPP.PAYMENT` and USD `COMMON.APPLE.INAPP.PAYMENT`), verifies optional `displayedTotal`
+  against the frozen attempt total (`ATTEMPT_MISMATCH` on mismatch) and validates `idempotencyKey` when supplied,
+  CAS-acquires a durable `inFlightSubmission` lease before calling `createTransactionRequest` (`authCaptureTransaction`,
   `duplicateWindow = 0`, `refId = invoiceRef`, `order.invoiceNumber = invoiceRef`), clears the lease
   on decline (`responseCode = 2`) for immediate retry, locks `held` on `responseCode = 4`, and keeps
   the lease until full 3-list reconciliation on timeout.
 - `settlement/cancel` on `AcceptUI.js` attempts cancels immediately in `0s` when no submission is
-  in-flight, held, or captured.
+  in-flight, held, or captured, and persists an idempotent pre-creation `not-created` tombstone if called
+  before `settlement/start`.
 - Existing `v0.7.0` consumers that omit `flow: "accept_ui"` continue to receive
   `{ formToken, hostedUrl }` from the released Accept Hosted contract so Payments can
   upgrade ahead of store pay pages safely.

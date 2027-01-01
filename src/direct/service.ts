@@ -47,13 +47,9 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
   const { stripe, keys } = opts;
   const core = createDirectCore(opts, keys, ({ sessionId, sessionUrl: redirectUrl, sessionCreatedAt: createdAt, sessionExpiresAt: expiresAt }) =>
     sessionId && createdAt && expiresAt ? { sessionId, redirectUrl, createdAt, expiresAt } : null);
-  const { attempts, operations, budget, now, claim, holding, assertBinding, resolveKeys, record, result, finish, defer, scanCont, beginCancel, reread, withoutProofs } = core;
+  const { attempts, operations, budget, now, claim, holding, assertBinding, resolveKeys, record, result, finish, defer, scanCont, beginCancel, reread, withoutProofs, saveHeld } = core;
   /** The code of a failed call that is tried again, told to whoever runs the schedule. */
-  const failure = (error: unknown): string => {
-    const code = stripeCode(error);
-    opts.onFailure?.(code);
-    return code;
-  };
+  const failure = core.trackFailure(stripeCode);
   const idempotencyKey = async (kind: "session" | "refund", storeId: string, id: string) =>
     `dinkus-${kind}-${await sha256Hex(`${storeId}\n${id}`)}`;
 
@@ -74,7 +70,7 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
       ...(piId ? { continuation: { phase: "lookup" as const, stripe: { pi: piId } } } : {}),
       reason: null,
     } as const;
-    return await saveProgress(attempts, held, progress, { now: now(), leaseMs: LEASE_MS }) ? { ...held, ...progress } : null;
+    return await saveHeld(attempts, held, progress) ? { ...held, ...progress } : null;
   }
 
   const names = (session: JsonRecord, row: DirectAttemptRecord) => session.client_reference_id === row.id;
@@ -113,7 +109,7 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
     const sentAt = held.sentAt ?? iso(now());
     let session: JsonRecord | null = null, reason = "create_unconfirmed";
     if (now() - Date.parse(sentAt) < RESEND_MS) {
-      if (!await saveProgress(attempts, held, { sentAt }, { now: now(), leaseMs: LEASE_MS })) return null;
+      if (!await saveHeld(attempts, held, { sentAt })) return null;
       try {
         session = await stripe.createSession(held.request, await idempotencyKey("session", held.storeId, held.id));
       } catch (error) {
@@ -236,6 +232,7 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
 
   /** `signedSessionId` comes from a verified event, for an attempt whose own answer was lost. */
   async function check(row: DirectAttemptRecord, signedSessionId?: string): Promise<AttemptResult> {
+    if (row.cancelTombstone) return result(row, { more: false });
     assertBinding(row);
     return look(row, await claim(attempts, row.id), signedSessionId);
   }
@@ -288,11 +285,8 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
         ...(keys.mode === "test" ? { custom_text: { submit: { message: TEST_CARD_MESSAGE } } } : {}),
       }),
     }, startedAt);
-    const row = saved.created ? saved.record : saved.existing;
-    if (!saved.created) {
-      assertBinding(row);
-      if (saved.conflict) refuse("REQUEST_CHANGED");
-    }
+    const { row, fenced } = core.resolveStartRow(saved, facts);
+    if (fenced) return fenced;
     // A page that has run out may have been paid at the last moment, so ask before saying anything.
     const ranOut = (attempt: DirectAttemptRecord) => attempt.sessionExpiresAt !== null && now() >= attempt.sessionExpiresAt * 1000;
     if (row.status === "open" && ranOut(row)) return withoutProofs(await check(row));
@@ -358,7 +352,7 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
         let refusal: string | null = null;
         if (now() - Date.parse(sentAt) < RESEND_MS) {
           // Saved first: from here on, a crash means Stripe may have the refund.
-          if (!await saveProgress(operations, held, { status: "sending", sentAt }, { now: now(), leaseMs: LEASE_MS })) {
+          if (!await saveHeld(operations, held, { status: "sending", sentAt })) {
             return core.reversalResult(held, attemptId, { reason: "busy" });
           }
           try {
@@ -396,7 +390,7 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
    * PaymentIntent is `processing` or `requires_action`, and re-reads to confirm terminal
    * unpaid (`status === "expired" && payment_status === "unpaid" && noChargeCanFollow`).
    */
-  const cancel = (attemptId: unknown): Promise<AttemptResult & { cancelOutcome: "expired-unpaid" | "not-created" | "in_flight" | "paid-observed" }> =>
+  const cancel = (attemptId: unknown, meta?: unknown): Promise<AttemptResult & { cancelOutcome: "expired-unpaid" | "not-created" | "in_flight" | "paid-observed" }> =>
     beginCancel(attemptId, held => (held.sessionId ? sync(held as BoundAttempt, true) : Promise.resolve(result(held))), row => reread(row.id), async fenced => {
       const end = async (rowUpdate: Partial<DirectAttemptRecord>, due: number | null, cancelOutcome: "expired-unpaid" | "not-created" | "in_flight", extra: Partial<AttemptResult> = {}) => {
         await finish(fenced, due, { cancelRequested: true, ...rowUpdate });
@@ -429,12 +423,14 @@ export function createDirectService(options: CoreOptions & { stripe: StripeClien
         return { ...endRes, more: false, cancelOutcome: endRes.outcome === "not-created" ? "not-created" : "expired-unpaid" };
       }
       return holdCancel("payment_in_flight");
-    });
-
+    }, meta);
   return {
     start, verify, cancel, webhook, reverse, core, stripe,
     /** Go on with work the schedule claimed. */
-    resumeAttempt: (held: DirectAttemptRecord) => look(held, held),
+    resumeAttempt: async (held: DirectAttemptRecord) => {
+      if (held.cancelTombstone) { await finish(held, null, {}); return result(held, { more: false }); }
+      return look(held, held);
+    },
     resumeReversal: (held: ReversalOperationRecord, attempt: DirectAttemptRecord) => core.advance(held, attempt, () => refundOnce(held, attempt.id)),
   };
   }, { start: 2, verify: 3, cancel: 3, webhook: 2, reverse: 3 });

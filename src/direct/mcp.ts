@@ -1,9 +1,9 @@
 import type { RouteEntry } from "emdash/plugin";
 import { createBudget } from "./budget.js";
-import { isPositive, requireInput } from "./core.js";
+import { isPlainRecord, isPositive, requireInput } from "./core.js";
 import { financialEventEvidence, settlementIdentity } from "./evidence.js";
 import { directStorage, ledgerEventId, QUERY_VALUES, type DirectStorage } from "./ledger.js";
-import { isRecord, type JsonRecord } from "./stripe.js";
+import type { JsonRecord } from "./stripe.js";
 import { DIRECT_ATTEMPT_STATUSES } from "./types.js";
 
 export const LOOKUP_ID = /^[A-Za-z0-9_.:-]{1,500}$/;
@@ -17,7 +17,7 @@ const read = (run: (input: JsonRecord, rows: Reads) => Promise<unknown>): RouteE
   async handler({ user, input }, ctx) {
     if (!user?.id || (user.role !== 40 && user.role !== 50)) throw new Error("Not authorized");
     try {
-      requireInput(isRecord(input));
+      requireInput(isPlainRecord(input));
       return await run(input, directStorage(ctx.storage));
     } catch {
       // Never forward storage exceptions, provider data or caller input.
@@ -32,7 +32,8 @@ export const paymentReads = {
     requireInput(keys.length === 1 && (key === "orderId" || key === "paymentId") && validId(input[key]));
     const page = await attempts.query({ where: { [key]: input[key] }, limit: 20 });
     requireInput(!page.cursor);
-    return { attempts: page.items.map(({ data }) => {
+    // Pre-creation cancellation fences use placeholder money and account fields.
+    return { attempts: page.items.filter(({ data }) => !data.cancelTombstone).map(({ data }) => {
       const { status } = data;
       const { provider, mode, amountMinor, currency } = settlementIdentity(data);
       requireInput(DIRECT_ATTEMPT_STATUSES.includes(status) && currency === "USD" && isPositive(amountMinor));

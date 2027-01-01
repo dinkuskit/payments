@@ -7,13 +7,13 @@ import {
 import { verifyAuthorizeNetWebhook, type AuthorizeNetWebhookEvent } from "../authorize-net/webhook.js";
 import { perCall, rethrowBudget } from "./budget.js";
 import {
-  backoff, createDirectCore, iso, isText, LEASE_MS, LEDGER_KINDS, refundType, refuse, RETRY_MS,
+  backoff, createDirectCore, iso, isPlainRecord, isSafeText, isText, LEDGER_KINDS, MAX_ATTEMPT_ID, refundType, refuse, requireInput, RETRY_MS,
   type AttemptResult, type CoreOptions, type Fact, type ReversalResult,
 } from "./core.js";
-import type { AnetKeys } from "./keys.js";
+import { parseClientKey, type AnetKeys } from "./keys.js";
 import { createAttempt, releaseLease, saveProgress } from "./ledger.js";
-import { isRecord, type JsonRecord, type StripeFetch } from "./stripe.js";
-import type { DirectAttemptRecord, DirectAttemptStatus, DirectMode, ReversalOperationRecord, SettlementLedgerRecord } from "./types.js";
+import { isRecord, recordOf, type JsonRecord, type StripeFetch } from "./stripe.js";
+import type { DirectAttemptRecord, DirectAttemptStatus, DirectMode, InFlightSubmission, ReversalOperationRecord, SettlementLedgerRecord } from "./types.js";
 
 /*
  * Authorize.net payments with the store's own keys: Accept Hosted, its
@@ -53,8 +53,7 @@ export const ACCEPT_UI_DESCRIPTORS = new Set(["COMMON.ACCEPT.INAPP.PAYMENT", "CO
 export const acceptUiScriptUrl = (mode: DirectMode): string =>
   mode === "live" ? "https://js.authorize.net/v3/AcceptUI.js" : "https://jstest.authorize.net/v3/AcceptUI.js";
 export function extractPublicClientKey(merchant: JsonRecord): string | null {
-  const raw = merchant.publicClientKey;
-  return typeof raw === "string" && raw.trim().length > 0 && raw.length <= 256 ? raw.trim() : null;
+  return parseClientKey(merchant.publicClientKey) ?? null;
 }
 export const CAPTURED = ["capturedPendingSettlement", "settledSuccessfully"];
 /** On its way from captured to settled: neither a void nor a refund can be made. */
@@ -72,17 +71,17 @@ export const REFUNDED = ["refundPendingSettlement", "refundSettledSuccessfully"]
  */
 export const DISPUTED = ["chargeback", "chargebackReversal"];
 
-const recordOf = (value: unknown): JsonRecord => (isRecord(value) ? value : {});
-const isHeld = (tx: AuthorizeNetTransaction) => HELD.includes(tx.status ?? "") || (tx.responseCode === 4 && !DEAD.includes(tx.status ?? ""));
-const isDead = (tx: AuthorizeNetTransaction) => DEAD.includes(tx.status ?? "");
-const isRefund = (tx: AuthorizeNetTransaction) => tx.transactionType === "refundTransaction" || REFUNDED.includes(tx.status ?? "");
-const isDisp = (tx: AuthorizeNetTransaction) => DISPUTED.includes(tx.status ?? "");
+const hasStatus = (list: readonly string[], tx: AuthorizeNetTransaction) => list.includes(tx.status ?? "");
+const isHeld = (tx: AuthorizeNetTransaction) => hasStatus(HELD, tx) || (tx.responseCode === 4 && !hasStatus(DEAD, tx));
+const isDead = (tx: AuthorizeNetTransaction) => hasStatus(DEAD, tx);
+const isRefund = (tx: AuthorizeNetTransaction) => tx.transactionType === "refundTransaction" || hasStatus(REFUNDED, tx);
+const isDisp = (tx: AuthorizeNetTransaction) => hasStatus(DISPUTED, tx);
 const openTx = ({ state }: { state: string }) => state === "held" || state === "unclear";
 
 const fact = (operationType: Fact["operationType"], providerOpId: string, amountMinor: number): Fact =>
   ({ operationType, providerOpId, amountMinor, currency: "USD" });
 /** Money really on its way back, not only asked for. */
-const isRefunded = (tx: AuthorizeNetTransaction) => isRefund(tx) && REFUNDED.includes(tx.status ?? "") && tx.responseCode === 1;
+const isRefunded = (tx: AuthorizeNetTransaction) => isRefund(tx) && hasStatus(REFUNDED, tx) && tx.responseCode === 1;
 /** Transaction numbers only grow, so the shortest and lowest is the first. */
 const byNumber = (a: string, b: string) => a.length - b.length || (a < b ? -1 : 1);
 /** When the last card form of a checkout can no longer be used, and a payment made in it at the last moment is listed. */
@@ -91,6 +90,7 @@ export const settlesAt = (row: DirectAttemptRecord) =>
 /** When an open checkout is looked up by itself. */
 const overdueAt = (row: DirectAttemptRecord) => settlesAt(row) + OVERDUE_MS;
 const refundedMinor = (tx: AuthorizeNetTransaction) => tx.settleAmountMinor || tx.authAmountMinor;
+const toDollars = (minor: number) => (minor / 100).toFixed(2);
 
 /** Authorize.net's own code for a refused call, or ours. Another kind of error is a defect and goes on. */
 export function anetCode(error: unknown): string {
@@ -115,16 +115,17 @@ export function createAnetClient(fetch: StripeFetch, keys: Pick<AnetKeys, "mode"
   const transport = createAuthorizeNetFetchTransport({ endpoint: api, fetch: safeFetch });
   const gateway = createAuthorizeNetGateway({ ...keys, merchantCurrency: "USD", transport });
   const merchantAuthentication = { name: keys.apiLoginId, transactionKey: keys.transactionKey };
+  const badResp = (): never => { throw new AuthorizeNetError("invalid_provider_response"); };
   // Authorize.net checks the order of fields: sign-in first, then as its schema lists them.
   const call = async (name: string, fields: JsonRecord = {}) => {
     const body = responseBody(await transport.request({ [name]: { merchantAuthentication, ...fields } }));
     // An answer without its result would read as an empty list, and an empty list means "never paid".
-    if (recordOf(body.messages).resultCode !== "Ok") throw new AuthorizeNetError("invalid_provider_response");
+    if (recordOf(body.messages).resultCode !== "Ok") badResp();
     return body;
   };
   async function list(name: string, field: string, params: JsonRecord): Promise<{ items: JsonRecord[]; total: number }> {
     const { [field]: items = [], totalNumInResultSet } = await call(name, params);
-    if (!Array.isArray(items) || !items.every(isRecord)) throw new AuthorizeNetError("invalid_provider_response");
+    if (!Array.isArray(items) || !items.every(isRecord)) return badResp();
     return { items, total: Number(totalNumInResultSet) || 0 };
   }
 
@@ -132,6 +133,8 @@ export function createAnetClient(fetch: StripeFetch, keys: Pick<AnetKeys, "mode"
     const r = recordOf(recordOf(body).transactionResponse), c = String(r.responseCode ?? ""), id = String(r.transId ?? "");
     return { c, id, okId: /^[1-9]\d*$/.test(id), err: String(recordOf(Array.isArray(r.errors) ? r.errors[0] : null).errorCode ?? "") };
   };
+  const txReq = (transactionRequest: JsonRecord, refId?: string) =>
+    transport.request({ createTransactionRequest: { merchantAuthentication, refId, transactionRequest } });
   return {
     hosted,
     createHostedPayment: gateway.createHostedPayment,
@@ -153,7 +156,7 @@ export function createAnetClient(fetch: StripeFetch, keys: Pick<AnetKeys, "mode"
     },
     /** Move money back. Answers only when Authorize.net clearly did or clearly refused; anything else is an error. */
     async reverse(transactionRequest: JsonRecord, refId?: string): Promise<{ transId: string } | { refused: string }> {
-      const { c, id, okId, err } = parseTx(await transport.request({ createTransactionRequest: { merchantAuthentication, refId, transactionRequest } }));
+      const { c, id, okId, err } = parseTx(await txReq(transactionRequest, refId));
       if (c === "1" && okId) return { transId: id };
       if (c !== "2" && c !== "3") throw new AuthorizeNetError("transaction_unclear");
       return { refused: /^\d{1,6}$/.test(err) ? err : "declined" };
@@ -170,20 +173,16 @@ export function createAnetClient(fetch: StripeFetch, keys: Pick<AnetKeys, "mode"
       | { outcome: "declined"; code: string }
       | { outcome: "unclear"; code: string }
     > {
-      const amount = (input.amountMinor / 100).toFixed(2);
-      const tax = input.taxMinor && input.taxMinor > 0 ? { amount: (input.taxMinor / 100).toFixed(2) } : undefined;
       const transactionRequest: JsonRecord = {
         transactionType: "authCaptureTransaction",
-        amount,
-        payment: { opaqueData: { dataDescriptor: input.opaqueData.dataDescriptor, dataValue: input.opaqueData.dataValue } },
+        amount: toDollars(input.amountMinor),
+        payment: { opaqueData: input.opaqueData },
         order: { invoiceNumber: input.invoiceRef },
-        ...(tax ? { tax } : {}),
+        ...(input.taxMinor && input.taxMinor > 0 ? { tax: { amount: toDollars(input.taxMinor) } } : {}),
         transactionSettings: { setting: [{ settingName: "duplicateWindow", settingValue: "0" }] },
       };
       let body: unknown;
-      try {
-        body = await transport.request({ createTransactionRequest: { merchantAuthentication, refId: input.invoiceRef, transactionRequest } });
-      } catch (error) {
+      try { body = await txReq(transactionRequest, input.invoiceRef); } catch (error) {
         rethrowBudget(error);
         return { outcome: "unclear", code: anetCode(error) };
       }
@@ -225,7 +224,10 @@ export async function ensureAnetWebhook(anet: AnetClient, url: string): Promise<
     return item.status === "active" && item.url === url && isText(item.webhookId) && ANET_WEBHOOK_EVENTS.every(event => events.includes(event))
       ? { webhookId: item.webhookId, url } : null;
   };
-  for (const item of mine) if (delivering(item)) return { webhook: delivering(item), changed: false };
+  for (const item of mine) {
+    const hit = delivering(item);
+    if (hit) return { webhook: hit, changed: false };
+  }
   const old = mine.find(item => isText(item.webhookId));
   const wanted = { url, eventTypes: [...new Set([...(old ? eventsOf(old) : []), ...ANET_WEBHOOK_EVENTS])], status: "active" };
   try {
@@ -279,13 +281,9 @@ export function createAnetService(options: CoreOptions & {
   const core = createDirectCore(opts, { ...keys, accountId: keys.merchantId }, row => row.sessionId
     ? { sessionId: row.invoiceRef, redirectUrl: null, createdAt: Math.floor(Date.parse(row.createdAt) / 1000), expiresAt: row.requestExpiresAt }
     : null);
-  const { attempts, operations, ledger, budget, now, claim, holding, assertBinding, resolveKeys, record, result, unk, finish, defer, scanCont, beginCancel, withoutProofs } = core;
+  const { attempts, operations, ledger, budget, now, claim, holding, assertBinding, resolveKeys, record, result, unk, finish, defer, scanCont, beginCancel, withoutProofs, saveHeld } = core;
   /** The code of a failed call that is tried again, told to whoever runs the schedule. */
-  const failure = (error: unknown): string => {
-    const code = anetCode(error);
-    opts.onFailure?.(code);
-    return code;
-  };
+  const failure = core.trackFailure(anetCode);
   const ended = (row: DirectAttemptRecord) => now() >= row.requestExpiresAt * 1000;
 
   /**
@@ -470,14 +468,14 @@ export function createAnetService(options: CoreOptions & {
   /** No captured payment: still open, held for the owner, or over. */
   async function unpaid(row: DirectAttemptRecord, held: boolean, all: Array<ReturnType<typeof reading>>, found?: Found): Promise<AttemptResult> {
     const waiting = all.find(({ state }) => state === "held") ?? all.find(({ state }) => state === "unclear");
-    const tried = all.length > 0 || Boolean(found?.matches.length);
-    const sentAtMs = row.inFlightSubmission ? Date.parse(row.inFlightSubmission.sentAt) : NaN;
-    const horizon = row.inFlightSubmission
+    const tried = all.length > 0 || Boolean(found?.matches.length), ifs = row.inFlightSubmission;
+    const sentAtMs = ifs ? Date.parse(ifs.sentAt) : NaN;
+    const horizon = ifs
       ? Math.max(settlesAt(row), Number.isFinite(sentAtMs) ? sentAtMs + AUTHORIZE_NET_SETTLE_MARGIN_SECONDS * 1000 : settlesAt(row))
       : settlesAt(row);
     // An uncertain submission stays locked until every list is read to its end past the safe settlement boundary.
-    const clearInFlight = Boolean(row.inFlightSubmission) && found?.complete === true && !found.cut && !waiting && found.at >= horizon;
-    const lockedSubmission = Boolean(row.inFlightSubmission) && !clearInFlight;
+    const clearInFlight = Boolean(ifs) && found?.complete === true && !found.cut && !waiting && found.at >= horizon;
+    const lockedSubmission = Boolean(ifs) && !clearInFlight;
     // Counted from before the lists were read: they say nothing about what came after.
     const late = !waiting && (found?.at ?? now()) >= horizon;
     const over = !waiting && !lockedSubmission && (row.status === "expired" || row.status === "not_created" || (late && found?.complete === true));
@@ -494,18 +492,18 @@ export function createAnetService(options: CoreOptions & {
       : waiting ? now() + HELD_MS
       : lockedSubmission ? now() + (status === "review" ? HELD_MS : RETRY_MS)
       : overdueAt(row);
-    const saved = held && await finish(row, nextDue, {
-      status, paymentId, reason, ...(clearInFlight ? { inFlightSubmission: null } : {}),
-    });
+    const clear = clearInFlight ? { inFlightSubmission: null } : {};
+    const saved = held && await finish(row, nextDue, { status, paymentId, reason, ...clear });
     // An ending that was not saved is not one yet: whoever holds the lease may have died with it.
     if (!saved && (over || late)) return unk(row);
-    return result({ ...row, status, paymentId, reason, ...(clearInFlight ? { inFlightSubmission: null } : {}) }, {
+    return result({ ...row, status, paymentId, reason, ...clear }, {
       // Everything there is to know was read, so nobody has to send this again. A held payment waits for the owner.
       more: !saved || (lockedSubmission && status === "held"), ...(status === "open" && ended(row) ? { outcome: "unknown" as const } : {}),
     });
   }
 
   async function check(row: DirectAttemptRecord, hints: AuthorizeNetTransaction[] = []): Promise<AttemptResult> {
+    if (row.cancelTombstone) return result(row, { more: false });
     assertBinding(row);
     return look(row, await claim(attempts, row.id), hints);
   }
@@ -561,9 +559,9 @@ export function createAnetService(options: CoreOptions & {
   async function start(input: unknown): Promise<AnetStartResult> {
     const { payment, successUrl: returnUrl, cancelUrl, startedAt, facts } = await core.readStart(input);
     const { id, storeId } = facts;
-    const rawInput = isRecord(input) ? input : {};
+    const { flow, instrument } = input as { flow?: unknown; instrument?: unknown };
     // Preserve the released v0.7.0 Accept Hosted contract unless the caller opts in to AcceptUI.js.
-    const wantAcceptUi = rawInput.flow === "accept_ui" || rawInput.instrument === "accept_ui";
+    const wantAcceptUi = flow === "accept_ui" || instrument === "accept_ui";
     // Authorize.net's page sends the shopper back, and this plugin sends it only HTTPS addresses.
     if (![returnUrl, cancelUrl].every(url => url.startsWith("https:") && !url.includes("#"))) refuse("BAD_RETURN_URL");
     if (!keys.ready && !await attempts.get(id)) refuse("ACCOUNT_NOT_READY");
@@ -578,19 +576,13 @@ export function createAnetService(options: CoreOptions & {
         attemptId: id, siteId: storeId, shortRef, total: payment.total, tax: payment.pricing?.tax?.minor, returnUrl, cancelUrl, cardOnly: true,
       }),
     }, startedAt);
-    const row = saved.created ? saved.record : saved.existing;
-    if (!saved.created) {
-      assertBinding(row);
-      if (saved.conflict) refuse("REQUEST_CHANGED");
-    }
+    const { row, fenced } = core.resolveStartRow(saved, facts);
+    if (fenced) return page(null, fenced);
     // D8/D16: pre-upgrade legacy Accept Hosted rows (no `flow`) NEVER mint a replacement form token.
     const isPreUpgradeLegacy = row.flow === undefined && row.sessionUrl !== null;
-    if (isPreUpgradeLegacy) {
-      if (ended(row)) return page(null, await check(row));
-      return page(row, result(row));
-    }
-    if (row.status !== "creating" && row.status !== "open") return page(row, result(row));
+    if (!isPreUpgradeLegacy && row.status !== "creating" && row.status !== "open") return page(row, result(row));
     if (ended(row)) return page(null, await check(row));
+    if (isPreUpgradeLegacy) return page(row, result(row));
     if (usable(row) || !keys.ready) {
       if (row.flow === "accept_ui" && !row.cancelRequested && keys.ready) await ensureClientKey();
       return page(row, result(row));
@@ -640,46 +632,57 @@ export function createAnetService(options: CoreOptions & {
    * Declines (`responseCode = 2`) clear the lease and stay `open`; fraud holds (`responseCode = 4`)
    * transition to `held`; timeouts keep the lease until 3-list reconciliation clears or confirms it.
    */
-  const bad = (ok: unknown) => { if (!ok) refuse("BAD_REQUEST"); };
   async function submit(input: unknown): Promise<AttemptResult> {
-    bad(isRecord(input) && isText(input.attemptId) && isText(input.submissionId, 200) && isRecord(input.opaqueData));
-    const { attemptId, submissionId, opaqueData } = input as { attemptId: string; submissionId: string; opaqueData: JsonRecord };
-    const { dataDescriptor, dataValue } = opaqueData;
-    bad(typeof dataDescriptor === "string" && ACCEPT_UI_DESCRIPTORS.has(dataDescriptor) &&
-      typeof dataValue === "string" && dataValue.trim().length > 0 && dataValue.length <= 4096);
-    const validOpaque = { dataDescriptor: dataDescriptor as string, dataValue: dataValue as string };
+    requireInput(isPlainRecord(input) && isSafeText(input.attemptId, MAX_ATTEMPT_ID) && isSafeText(input.submissionId, 200) &&
+      isPlainRecord(input.opaqueData) && typeof input.opaqueData.dataDescriptor === "string" &&
+      ACCEPT_UI_DESCRIPTORS.has(input.opaqueData.dataDescriptor) && isSafeText(input.opaqueData.dataValue, 4096) &&
+      (input.idempotencyKey === undefined || (isSafeText(input.idempotencyKey, 200) && input.idempotencyKey.trim() === input.idempotencyKey)) &&
+      (input.displayedTotal === undefined || (typeof input.displayedTotal === "string" && /^(0|[1-9]\d{0,15})$/.test(input.displayedTotal))));
+    const { attemptId, submissionId, opaqueData: { dataDescriptor, dataValue }, idempotencyKey, displayedTotal } = input as {
+      attemptId: string; submissionId: string; opaqueData: { dataDescriptor: string; dataValue: string }; idempotencyKey?: string; displayedTotal?: string;
+    };
     const row = await core.readAttempt(attemptId);
+    if (row.cancelTombstone) refuse("CANCELLED");
     assertBinding(row);
-    bad(row.flow === "accept_ui" && row.currency === "USD");
-    if (row.cancelRequested) refuse("CANCELLED");
-    if (row.status === "paid") refuse("ALREADY_PAID");
-    if (row.inFlightSubmission) {
-      return unk(row, row.inFlightSubmission.id === submissionId ? "payment_unclear" : "payment_in_flight");
-    }
+    requireInput(row.flow === "accept_ui" && row.currency === "USD");
+    const abortIf = (r: DirectAttemptRecord) =>
+      r.status === "paid" ? "ALREADY_PAID"
+      : r.cancelRequested ? "CANCELLED"
+      : (displayedTotal && displayedTotal !== String(r.amountMinor)) ? "ATTEMPT_MISMATCH"
+      : null;
+    const inFlightReply = (r: DirectAttemptRecord) => {
+      const inf = r.inFlightSubmission!, sameSub = inf.id === submissionId;
+      if (sameSub ? inf.idempotencyKey !== idempotencyKey : (inf.idempotencyKey && inf.idempotencyKey === idempotencyKey)) {
+        refuse("REQUEST_CHANGED");
+      }
+      return unk(r, sameSub ? "payment_unclear" : "payment_in_flight");
+    };
+    const preErr = abortIf(row);
+    if (preErr) refuse(preErr);
+    if (row.inFlightSubmission) return inFlightReply(row);
     if (row.status !== "open") return result(row);
     if (ended(row)) return check(row);
     if (!keys.ready) refuse("ACCOUNT_NOT_READY");
     const held = await claim(attempts, row.id);
     if (!held) return unk(row);
     return holding(attempts, held, async () => {
-      const abort = async (code: string) => { await releaseLease(attempts, held, now()); refuse(code); };
-      if (held.cancelRequested) await abort("CANCELLED");
-      if (!keys.ready) await abort("ACCOUNT_NOT_READY");
+      const heldErr = abortIf(held) ?? (!keys.ready ? "ACCOUNT_NOT_READY" : null);
+      if (heldErr) refuse(heldErr);
       if (held.status !== "open" || held.inFlightSubmission) {
+        const reply = held.inFlightSubmission ? inFlightReply(held) : result(held);
         await releaseLease(attempts, held, now());
-        return held.inFlightSubmission ? unk(held, "payment_in_flight") : result(held);
+        return reply;
       }
-      const lease = { id: submissionId, sentAt: iso(now()) };
-      if (!await saveProgress(attempts, held, { sentAt: held.sentAt ?? lease.sentAt, inFlightSubmission: lease }, { now: now(), leaseMs: LEASE_MS })) {
+      const lease: InFlightSubmission = { id: submissionId, sentAt: iso(now()), ...(idempotencyKey ? { idempotencyKey } : {}) };
+      if (!await saveHeld(attempts, held, { sentAt: held.sentAt ?? lease.sentAt, inFlightSubmission: lease })) {
         return unk(held);
       }
-      const parsedReq = JSON.parse(held.request) as { tax?: string };
-      const taxMinor = parsedReq.tax !== undefined ? Number(parsedReq.tax) : undefined;
+      const taxMinor = Number((JSON.parse(held.request) as { tax?: string }).tax);
       const charge = await anet.chargeAcceptUi({
-        opaqueData: validOpaque,
+        opaqueData: { dataDescriptor, dataValue },
         amountMinor: held.amountMinor,
         invoiceRef: held.invoiceRef,
-        taxMinor: Number.isSafeInteger(taxMinor) && taxMinor! > 0 ? taxMinor : undefined,
+        taxMinor: Number.isSafeInteger(taxMinor) && taxMinor > 0 ? taxMinor : undefined,
       });
       const done = async (due: number | null, up: Partial<DirectAttemptRecord>, extra: Partial<AttemptResult>) => {
         await finish(held, due, up);
@@ -701,21 +704,21 @@ export function createAnetService(options: CoreOptions & {
    * - `accept_ui`: instant `0s` release whenever no submission is in-flight, held, or captured.
    * - Legacy `accept_hosted`: enforces `20m` (`max(requestExpiresAt, sessionExpiresAt) + 300s`) + complete untruncated 3-list clean scan.
    */
-  const cancel = (attemptId: unknown): Promise<AttemptResult & { cancelOutcome: "expired-unpaid" | "not-created" | "in_flight" | "held" | "paid-observed"; earliestVerificationAt?: string }> =>
+  const cancel = (attemptId: unknown, meta?: unknown): Promise<AttemptResult & { cancelOutcome: "expired-unpaid" | "not-created" | "in_flight" | "held" | "paid-observed"; earliestVerificationAt?: string }> =>
     beginCancel(attemptId, held => sync(held, true), held => unk(held), async fenced => {
       const end = async (up: Partial<DirectAttemptRecord>, due: number | null, cancelOutcome: "expired-unpaid" | "not-created" | "in_flight" | "held", extra: Partial<AttemptResult> = {}) => {
-        const ok = await finish(fenced, due, { cancelRequested: true, ...up });
-        return !ok && due === null ? { ...unk(fenced), cancelOutcome: "in_flight" as const } : { ...result({ ...fenced, cancelRequested: true, ...up }, extra), cancelOutcome };
+        const next = { cancelRequested: true, ...up }, ok = await finish(fenced, due, next);
+        return !ok && due === null ? { ...unk(fenced), cancelOutcome: "in_flight" as const } : { ...result({ ...fenced, ...next }, extra), cancelOutcome };
       };
       if (fenced.flow === "accept_ui") {
         if (fenced.inFlightSubmission || fenced.status === "held" || fenced.paymentId !== null) {
           return end({}, now() + (fenced.status === "held" && !fenced.inFlightSubmission ? HELD_MS : RETRY_MS), "in_flight",
             { outcome: "unknown", reason: fenced.reason ?? "payment_in_flight" });
         }
-        return end({ status: "expired", reason: "cancelled" }, null, "expired-unpaid", { outcome: "expired-unpaid", more: false });
+        return end({ status: "expired", reason: "cancelled" }, null, "expired-unpaid");
       }
       if (!fenced.sessionId && !fenced.sentAt) {
-        return { ...(await end({ status: "not_created", reason: "cancelled_before_send" }, null, "not-created")), more: false };
+        return end({ status: "not_created", reason: "cancelled_before_send" }, null, "not-created");
       }
       const earliestMs = settlesAt(fenced);
       if (now() < earliestMs) {
@@ -727,7 +730,7 @@ export function createAnetService(options: CoreOptions & {
         cancelOutcome: synced.outcome === "paid" ? "paid-observed" : (synced.outcome === "expired-unpaid" || synced.outcome === "not-created") ? synced.outcome
           : synced.reason === "held_for_review" ? "held" : "in_flight",
       };
-    });
+    }, meta);
   /** Open without a usable session, or `creating` with an active lease, means another call is working right now. */
   const current = (row: DirectAttemptRecord) =>
     page(row, (row.status === "open" && !usable(row)) || (row.status === "creating" && row.leaseUntil >= now()) ? unk(row) : result(row));
@@ -895,7 +898,7 @@ export function createAnetService(options: CoreOptions & {
     if (status === "capturedPendingSettlement" || status === "authorizedPendingCapture" || isHeld(tx)) {
       if (!whole) return hold("not_settled");
       if ((status === "authorizedPendingCapture" || isHeld(tx)) && !held.uncapturedHold) {
-        if (!await saveProgress(operations, held, { uncapturedHold: true }, { now: now(), leaseMs: LEASE_MS })) {
+        if (!await saveHeld(operations, held, { uncapturedHold: true })) {
           return revBusy(held, aId);
         }
         held = { ...held, uncapturedHold: true };
@@ -912,11 +915,11 @@ export function createAnetService(options: CoreOptions & {
 
     // From here on, a crash means Authorize.net may have the refund. It is never sent a second time.
     const sending = { status: "sending", sentAt: iso(now()), reason: null } as const;
-    if (!await saveProgress(operations, held, sending, { now: now(), leaseMs: LEASE_MS })) {
+    if (!await saveHeld(operations, held, sending)) {
       return revBusy(held, aId);
     }
     const answer = await anet.reverse({
-      transactionType: "refundTransaction", amount: (held.amountMinor / 100).toFixed(2),
+      transactionType: "refundTransaction", amount: toDollars(held.amountMinor),
       payment: { creditCard: { cardNumber: tx.cardLast4, expirationDate: "XXXX" } },
       refTransId: held.paymentId, order: { invoiceNumber: held.refundRef },
     }, held.refundRef);
