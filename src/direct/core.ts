@@ -1,12 +1,13 @@
-import { requestFingerprint, validatePaymentRequest } from "../checkout/sessions.js";
+import { validatePaymentRequest } from "../checkout/sessions.js";
 import { isCurrentPaymentRequest, type CurrentPaymentRequest } from "../commerce/checkout-port.js";
-import { createBudget, type Budget } from "./budget.js";
+import { createBudget, rethrowBudget, type Budget } from "./budget.js";
 import { financialEventEvidence, settlementIdentity, signFinancialEvent } from "./evidence.js";
 import { sha256Hex } from "./keys.js";
 import {
-  acknowledgeLedgerEvent, buildLedgerRecord, claimById, createReversalOperation, IDENTITY_FIELDS, insertLedgerEvent, QUERY_VALUES,
-  releaseLease, rescheduleDue, sameSettlement, saveCursor, saveProgress, type DirectStorage, type LedgerFacts, type Progress, type RowStore,
+  acknowledgeLedgerEvent, buildLedgerRecord, claimById, createReversalOperation, emptyAttemptFields, IDENTITY_FIELDS, insertLedgerEvent, isCount, iso, newLease, QUERY_VALUES,
+  releaseLease, rescheduleDue, sameSettlement, saveCursor, saveProgress, type CreateResult, type DirectStorage, type LedgerFacts, type Progress, type RowStore,
 } from "./ledger.js";
+export { isCount as isPositive, iso };
 import { isRecord } from "./stripe.js";
 import type {
   DirectAttemptRecord, DirectAttemptStatus, DirectMode, DirectProvider, FinancialEventEvidence, FinancialOperationType,
@@ -91,11 +92,118 @@ export interface OrderTotals {
 }
 
 export const afterItsBeginning = ({ operationType }: Pick<Fact, "operationType">) => Number(operationType === "dispute_lost");
-export const iso = (time: number) => new Date(time).toISOString();
-export const isText = (value: unknown, max = 500): value is string =>
+export const MAX_ATTEMPT_ID = 500;
+export const isText = (value: unknown, max = MAX_ATTEMPT_ID): value is string =>
   typeof value === "string" && value.trim().length > 0 && value.length <= max;
-export const isPositive = (value: unknown): value is number =>
-  typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+export const hasControlChars = (value: string): boolean => {
+  for (let i = 0; i < value.length; i += 1) {
+    const c = value.charCodeAt(i);
+    if (c <= 0x1f || (c >= 0x7f && c <= 0x9f)) return true;
+  }
+  return false;
+};
+export const isSafeText = (value: unknown, max = MAX_ATTEMPT_ID): value is string => isText(value, max) && !hasControlChars(value);
+export const isPlainRecord = (value: unknown): value is Record<string, unknown> => {
+  if (!isRecord(value)) return false;
+  const p = Object.getPrototypeOf(value);
+  return p === Object.prototype || p === null;
+};
+export const SETTLEMENT_PROTOCOL_VERSION = 1 as const;
+export const SETTLEMENT_CAPABILITIES_SCHEMA = "dinkuskit.payments.settlement-capabilities/v1" as const;
+export const CANCEL_TOMBSTONE_SCHEMA = "dinkuskit.payments.cancel-tombstone/v1" as const;
+export function settlementCapabilities(input: unknown) {
+  const base = {
+    protocolVersion: SETTLEMENT_PROTOCOL_VERSION,
+    schema: SETTLEMENT_CAPABILITIES_SCHEMA,
+    tombstoneSchema: CANCEL_TOMBSTONE_SCHEMA,
+  } as const;
+  if (input !== undefined) {
+    requireInput(isPlainRecord(input));
+    for (const [k, v] of Object.entries(input)) {
+      requireInput(Object.hasOwn(base, k));
+      if (v !== undefined && v !== base[k as keyof typeof base]) refuse("PROTOCOL_VERSION_MISMATCH");
+    }
+  }
+  return {
+    ok: true as const,
+    ...base,
+    capabilities: {
+      preCreationCancelTombstone: true as const,
+      idempotentCancelTombstone: true as const,
+      submitTotalVerification: true as const,
+      submitIdempotencyValidation: true as const,
+      terminalUnpaidOutcomes: ["expired-unpaid", "not-created"] as const,
+    },
+  };
+}
+const isPositive = isCount;
+
+export const tombstoneResult = (row: DirectAttemptRecord): AttemptResult => ({
+  attemptId: row.id, orderId: row.orderId, lockVersion: row.lockVersion,
+  outcome: "not-created", session: null, reason: row.reason, more: false, events: [],
+});
+
+const assertTombstoneMeta = (row: DirectAttemptRecord, orderId?: string, lockVersion?: number) => {
+  const bound = row.tombstoneBound ?? 0;
+  if (((bound & 1) && orderId && orderId !== row.orderId) ||
+      ((bound & 2) && lockVersion && lockVersion !== row.lockVersion)) {
+    refuse("ATTEMPT_MISMATCH");
+  }
+  return bound;
+};
+
+export async function cancelPreCreationTombstone(
+  attempts: RowStore<DirectAttemptRecord>,
+  attemptId: unknown,
+  meta: unknown,
+  account: { provider: DirectProvider; mode: DirectMode; merchantAccountId: string },
+  now = Date.now,
+): Promise<
+  | { kind: "tombstone"; result: AttemptResult & { cancelOutcome: "not-created" } }
+  | { kind: "attempt"; row: DirectAttemptRecord; orderId?: string; lockVersion?: number }
+> {
+  requireInput(isSafeText(attemptId, MAX_ATTEMPT_ID));
+  const s200 = (v: unknown): v is string => isSafeText(v, 200);
+  const m = meta === undefined ? undefined : (requireInput(isPlainRecord(meta)), meta);
+  if (m) {
+    requireInput([m.idempotencyKey, m.orderId, m.storeId].every(v => v === undefined || s200(v)) &&
+      (m.lockVersion === undefined || isPositive(m.lockVersion)));
+  }
+  const orderId = m?.orderId as string | undefined;
+  const lockVersion = m?.lockVersion as number | undefined;
+  const storeId = m?.storeId as string | undefined;
+  let row = await attempts.get(attemptId);
+  if (!row) {
+    const t = now(), tombstone: DirectAttemptRecord = {
+      ...account,
+      storeId: storeId ?? "tombstone", orderId: orderId ?? attemptId.slice(0, 200), lockVersion: lockVersion ?? 1,
+      amountMinor: 1, currency: "USD", ...newLease(t, t), dueAt: null,
+      ...emptyAttemptFields(attemptId, `tombstone:${await sha256Hex(attemptId)}`, "tombstone", "tombstone", Math.floor(t / 1000)),
+      cancelRequested: true, cancelTombstone: true, tombstoneBound: (orderId ? 1 : 0) | (lockVersion ? 2 : 0),
+      status: "not_created", reason: "cancelled_before_create",
+    };
+    let applied = false;
+    try { ({ applied } = await attempts.compareAndSet(attemptId, null, tombstone)); } catch (error) { rethrowBudget(error); }
+    row = applied ? tombstone : await attempts.get(attemptId) ?? refuse("SETTLEMENT_UNAVAILABLE");
+  }
+  if (!row.cancelTombstone) return { kind: "attempt", row, orderId, lockVersion };
+  for (let tries = 0; tries < 2; tries += 1) {
+    const bound = assertTombstoneMeta(row, orderId, lockVersion);
+    const nextBound = bound | (orderId ? 1 : 0) | (lockVersion ? 2 : 0);
+    if (nextBound === bound) break;
+    const updated = await attempts.updateIf(row.id, {
+      where: { cancelTombstone: true, tombstoneBound: bound },
+      set: {
+        ...(orderId && !(bound & 1) ? { orderId } : {}),
+        ...(lockVersion && !(bound & 2) ? { lockVersion } : {}),
+        tombstoneBound: nextBound, updatedAt: iso(now()),
+      },
+    });
+    if (updated.applied) { row = updated.data; break; }
+    row = await attempts.get(attemptId) ?? refuse("SETTLEMENT_UNAVAILABLE");
+  }
+  return { kind: "tombstone", result: { ...tombstoneResult(row), cancelOutcome: "not-created" } };
+}
 export const refundType = (amountMinor: number, capturedMinor: number) =>
   amountMinor === capturedMinor ? "full_refund" as const : "partial_refund" as const;
 
@@ -132,6 +240,8 @@ export function createDirectCore(
 
   const claim = <T extends LeasedRecord>(rows: RowStore<T>, id: string) =>
     claimById(rows, id, { now: now(), leaseMs: LEASE_MS, leaseOwner: newId() });
+  const saveHeld = <T extends DirectAttemptRecord | ReversalOperationRecord>(rows: RowStore<T>, held: T, progress: Progress<T>) =>
+    saveProgress(rows, held, progress, { now: now(), leaseMs: LEASE_MS });
 
   async function holding<T extends LeasedRecord & { id: string }, R>(rows: RowStore<T>, held: T | null, work: () => Promise<R>): Promise<R> {
     try { return await work(); } catch (error) {
@@ -288,7 +398,7 @@ export function createDirectCore(
   const finish = (held: DirectAttemptRecord, dueAt: number | null, progress: Progress<DirectAttemptRecord>) =>
     rescheduleDue(attempts, held, dueAt, now(), progress);
   const readAttempt = async (attemptId: unknown): Promise<DirectAttemptRecord> => {
-    requireInput(isText(attemptId));
+    requireInput(isSafeText(attemptId, MAX_ATTEMPT_ID));
     return await attempts.get(attemptId) ?? refuse("UNKNOWN_ATTEMPT");
   };
   const reread = async (id: string): Promise<AttemptResult> => result(await readAttempt(id));
@@ -310,9 +420,15 @@ export function createDirectCore(
     onPaid: (held: DirectAttemptRecord) => Promise<AttemptResult>,
     onBusy: (held: DirectAttemptRecord) => Promise<AttemptResult> | AttemptResult,
     work: (fenced: DirectAttemptRecord) => Promise<R>,
+    meta?: unknown,
   ): Promise<R> {
-    const row = await readAttempt(attemptId);
+    const resolved = await cancelPreCreationTombstone(attempts, attemptId, meta, {
+      provider: account.provider, mode: account.mode, merchantAccountId: account.accountId,
+    }, now);
+    if (resolved.kind === "tombstone") return resolved.result as R;
+    const { row, orderId, lockVersion } = resolved;
     assertBinding(row);
+    if ((orderId && orderId !== row.orderId) || (lockVersion && lockVersion !== row.lockVersion)) refuse("ATTEMPT_MISMATCH");
     const held = await claim(attempts, row.id);
     if (!held) return { ...unk(row), cancelOutcome: "in_flight" } as R;
     const cr = { cancelRequested: true };
@@ -323,7 +439,7 @@ export function createDirectCore(
         const end = result({ ...held, ...cr });
         return { ...end, more: false, cancelOutcome: end.outcome } as R;
       }
-      if (!await saveProgress(attempts, held, cr, { now: now(), leaseMs: LEASE_MS })) {
+      if (!await saveHeld(attempts, held, cr)) {
         return { ...(await onBusy(held)), cancelOutcome: "in_flight" } as R;
       }
       return work({ ...held, ...cr });
@@ -334,7 +450,7 @@ export function createDirectCore(
     requireInput(isRecord(input) && isRecord(input.lock) && isStoreUrl(input.successUrl) && isStoreUrl(input.cancelUrl));
     const { lock, successUrl, cancelUrl } = input, { orderId, lockVersion, storeId } = lock;
     requireInput(isText(orderId) && isText(storeId) && isPositive(lockVersion));
-    assertBinding({ provider: lock.provider, mode: lock.mode, merchantAccountId: lock.merchantAccountId });
+    assertBinding(lock as unknown as SettlementIdentity);
     let payment: CurrentPaymentRequest;
     try {
       const valid = validatePaymentRequest(lock.payment as CurrentPaymentRequest);
@@ -347,7 +463,7 @@ export function createDirectCore(
       facts: {
         id: payment.attemptId, provider: account.provider, merchantAccountId: account.accountId, mode: account.mode,
         storeId, orderId, lockVersion, amountMinor: Number(payment.total.minor), currency: "USD",
-        fingerprint: await sha256Hex(requestFingerprint(payment)),
+        fingerprint: await sha256Hex(JSON.stringify(payment)),
         requestExpiresAt: Math.floor(startedAt / 1000) + PAGE_SECONDS, dueAt: startedAt + RETRY_MS,
       },
     };
@@ -417,6 +533,7 @@ export function createDirectCore(
     const { commandId, attemptId, amountMinor } = input;
     requireInput(isText(commandId, 200) && isText(attemptId) && isPositive(amountMinor));
     const attempt = await readAttempt(attemptId);
+    if (attempt.cancelTombstone) refuse("NOT_PAID");
     assertBinding(attempt);
     const { paymentId } = attempt;
     let row = await operations.get(commandId);
@@ -444,9 +561,27 @@ export function createDirectCore(
       ? finalizeReversal({ ...held, ...set }, held, attemptId) : busy(held, attemptId);
   }
 
+  function resolveStartRow(saved: CreateResult<DirectAttemptRecord>, facts: { orderId: string; lockVersion: number }) {
+    const row = saved.created ? saved.record : saved.existing;
+    if (!saved.created) {
+      if (row.cancelTombstone) {
+        assertTombstoneMeta(row, facts.orderId, facts.lockVersion);
+        return { row, fenced: result(row, { orderId: facts.orderId, lockVersion: facts.lockVersion, more: false }) };
+      }
+      assertBinding(row);
+      if (saved.conflict) refuse("REQUEST_CHANGED");
+    }
+    return { row, fenced: null };
+  }
+
   return {
     attempts, operations, ledger, cursors, budget, now, claim, holding, account, isOurs, assertBinding,
-    resolveKeys, record, ledgerId, captureOf, result, unk, finish, defer, scanCont, beginCancel, readAttempt, reread, withoutProofs, readStart,
+    trackFailure: (read: (error: unknown) => string) => (error: unknown): string => {
+      const code = read(error);
+      options.onFailure?.(code);
+      return code;
+    },
+    resolveKeys, record, ledgerId, captureOf, result, unk, finish, defer, scanCont, beginCancel, readAttempt, reread, withoutProofs, readStart, resolveStartRow, saveHeld,
     reverse, advance, reversalResult, settleReversal, completeReversal,
   };
 }

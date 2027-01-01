@@ -17,14 +17,20 @@ export interface CheckoutChargeLine {
 export type ChargeLineMapping = "stripe-whole-line-v1" | "stripe-whole-line-v2" | "stripe-whole-line-v3";
 export const CURRENT_CHARGE_LINE_MAPPING: ChargeLineMapping = "stripe-whole-line-v3";
 
+const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
+const nonNegSafe = (minor: string | undefined) => {
+  const v = BigInt(minor ?? 0);
+  if (v < 0n || v > MAX_SAFE) throw new Error("invalid_pricing_mapping");
+  return v;
+};
+
 export function createPricedChargeLines(lines: readonly CheckoutLine[], pricing: CheckoutPricingSnapshot, requestTotal: string,
   mapping: ChargeLineMapping = CURRENT_CHARGE_LINE_MAPPING): CheckoutChargeLine[] {
   const items: CheckoutChargeLine[] = [];
   let total = 0n;
   for (const [index, line] of pricing.lines.entries()) {
-    const net = BigInt(line.netAmount.minor);
+    const net = nonNegSafe(line.netAmount.minor);
     if (net === 0n && mapping !== "stripe-whole-line-v3") continue;
-    if (net < 0n || net > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("invalid_pricing_mapping");
     const original = lines[index];
     // One charge per line at its net total, so the name carries the quantity: "Tee", or "Tee × 2".
     items.push(mapping === "stripe-whole-line-v1"
@@ -35,15 +41,13 @@ export function createPricedChargeLines(lines: readonly CheckoutLine[], pricing:
         ...(original.options ? { description: original.options } : {}) });
     total += net;
   }
-  const shipping = BigInt(pricing.shipping.charge.minor);
-  if (shipping < 0n || shipping > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("invalid_pricing_mapping");
+  const shipping = nonNegSafe(pricing.shipping.charge.minor);
   if (shipping > 0n) {
     items.push({ quantity: 1, amountMinor: pricing.shipping.charge.minor, name: "Shipping", description: "Flat shipping" });
     total += shipping;
   }
   // Sales tax, one line after shipping, as Commerce worked it out (dinkuskit/tax ledger tax-picks-rate-commerce-does-math).
-  const tax = BigInt(pricing.tax?.minor ?? 0);
-  if (tax < 0n || tax > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("invalid_pricing_mapping");
+  const tax = nonNegSafe(pricing.tax?.minor);
   if (tax > 0n) {
     items.push({ quantity: 1, amountMinor: pricing.tax!.minor, name: "Sales tax" });
     total += tax;

@@ -153,9 +153,10 @@ export async function reconcile(options: ReconcileOptions): Promise<ReconcileRes
   if ((keys || drainingList.length > 0) && fetch) {
     // With no calls left, the one refused here looks like an unreachable provider to whoever made it. Nothing failed: the next tick makes it.
     const onFailure = (code: string) => { if (!budget.exhausted()) tick.problem ??= code; };
+    const base = { storage, budget, ring, now, newId, onFailure };
     const makeServiceFor = (k: DirectKey) => k.provider === "stripe"
-      ? { ...createDirectService({ storage, budget, ring, now, newId, onFailure, keys: k, stripe: createStripeClient(fetch, k.key) }), provider: "stripe" as const }
-      : { ...createAnetService({ storage, budget, ring, now, newId, onFailure, keys: k, anet: createAnetClient(fetch, k) }), provider: "authorize_net" as const };
+      ? { ...createDirectService({ ...base, keys: k, stripe: createStripeClient(fetch, k.key) }), provider: "stripe" as const }
+      : { ...createAnetService({ ...base, keys: k, anet: createAnetClient(fetch, k) }), provider: "authorize_net" as const };
     const sameAcct = (a: DirectKey, r: { provider: string; mode: string; merchantAccountId: string }) =>
       sameAccountIdentity(keyIdentity(a), r as never);
     const drainingMatch = (row: { provider: string; mode: string; merchantAccountId: string }) => drainingList.find(k => sameAcct(k, row));
@@ -445,7 +446,6 @@ export async function runReconcile(ctx: Pick<PluginContext, "settings" | "storag
     : Promise.resolve({ applied: false });
 
   const retireDraining = async (key: DirectKey) => {
-    if (saved.state !== "saved" && saved.state !== "draining") return;
     const updated = await casKeys(active, draining.filter(item => item.binding !== key.binding));
     if (!updated.applied || !countedFetch) return;
     if (!active || !sameAccountIdentity(keyIdentity(active), keyIdentity(key))) {

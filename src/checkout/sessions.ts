@@ -191,103 +191,59 @@ function canonicalizePricing(pricing: CheckoutPricingSnapshot): CheckoutPricingS
   };
 }
 
-function canonicalizeLegacyRequest(request: LegacyExact1800PaymentRequest): LegacyExact1800PaymentRequest {
-  return {
-    attemptId: request.attemptId,
-    bindingRef: request.bindingRef,
-    lines: request.lines.map(canonicalizeLine),
-    total: usd(request.total),
-    paymentWindowSeconds: LEGACY_EXACT_PAYMENT_WINDOW_SECONDS,
-    paymentMethods: ["card"],
-  };
-}
-
-function canonicalizeCurrentRequest(request: CurrentPaymentRequest): CurrentPaymentRequest {
-  return {
-    attemptId: request.attemptId,
-    bindingRef: request.bindingRef,
-    lines: request.lines.map(canonicalizeLine),
-    total: usd(request.total),
-    ...(request.pricing ? { pricing: canonicalizePricing(request.pricing) } : {}),
-    paymentWindow: {
-      minSeconds: CURRENT_PAYMENT_WINDOW_MIN_SECONDS,
-      maxSeconds: CURRENT_PAYMENT_WINDOW_MAX_SECONDS,
-    },
-    paymentMethods: ["card"],
-  };
-}
-
 export function canonicalizePaymentRequest(request: PaymentRequest): PaymentRequest {
   const handoff = paymentRequestHandoff(request);
   if (!handoff) invalidRequest();
-  if (handoff.kind === "current-bounded-1800-1860") return canonicalizeCurrentRequest(handoff.request);
-  return canonicalizeLegacyRequest(handoff.request);
+  const base = {
+    attemptId: request.attemptId,
+    bindingRef: request.bindingRef,
+    lines: request.lines.map(canonicalizeLine),
+    total: usd(request.total),
+  };
+  return handoff.kind === "current-bounded-1800-1860"
+    ? {
+      ...base,
+      ...(handoff.request.pricing ? { pricing: canonicalizePricing(handoff.request.pricing) } : {}),
+      paymentWindow: { minSeconds: CURRENT_PAYMENT_WINDOW_MIN_SECONDS, maxSeconds: CURRENT_PAYMENT_WINDOW_MAX_SECONDS },
+      paymentMethods: ["card"],
+    }
+    : { ...base, paymentWindowSeconds: LEGACY_EXACT_PAYMENT_WINDOW_SECONDS, paymentMethods: ["card"] };
 }
 
-function legacyFingerprint(canonical: LegacyExact1800PaymentRequest): string {
-  return JSON.stringify({
-    attemptId: canonical.attemptId,
-    bindingRef: canonical.bindingRef,
-    lines: canonical.lines,
-    total: canonical.total,
-    paymentWindowSeconds: canonical.paymentWindowSeconds,
-    paymentMethods: canonical.paymentMethods,
-  });
-}
-
-function currentFingerprint(canonical: CurrentPaymentRequest): string {
-  return JSON.stringify({
-    attemptId: canonical.attemptId,
-    bindingRef: canonical.bindingRef,
-    lines: canonical.lines,
-    total: canonical.total,
-    ...(canonical.pricing ? { pricing: canonical.pricing } : {}),
-    paymentWindow: {
-      minSeconds: canonical.paymentWindow.minSeconds,
-      maxSeconds: canonical.paymentWindow.maxSeconds,
-    },
-    paymentMethods: canonical.paymentMethods,
-  });
-}
-
-function exactKeys(value: object, keys: readonly string[]): boolean {
-  const own = Object.keys(value);
+const objWith = (value: unknown, keys: readonly string[]): value is Record<string, unknown> => {
+  if (!isObject(value)) return false;
+  const own = Object.keys(value as object);
   return own.length === keys.length && keys.every(key => own.includes(key));
-}
+};
 
 function text(value: unknown, maxLength = MAX_ID_LENGTH): value is string {
   return typeof value === "string" && value.trim().length > 0 && value.length <= maxLength;
 }
 
-function pricingMoney(value: unknown): bigint {
-  if (!isObject(value) ||
-      !exactKeys(value as object, ["currency", "minor"])) invalidPricing();
-  const money = value as { currency: unknown; minor: unknown };
-  if (money.currency !== "USD" || typeof money.minor !== "string") invalidPricing();
-  return parseMinorUnits(money.minor);
+function usdMinor(value: unknown, fail: () => never): bigint {
+  if (!objWith(value, ["currency", "minor"]) || value.currency !== "USD" || typeof value.minor !== "string") fail();
+  return parseMinorUnits(value.minor);
 }
+const pricingMoney = (value: unknown): bigint => usdMinor(value, invalidPricing);
 
 /**
  * Sales tax (dinkuskit/tax ledger tax-picks-rate-commerce-does-math): Commerce sends `tax` on the snapshot and on every
  * line only for a checkout the Tax plugin priced, never on one it did not, and the total is net + shipping + tax.
  */
 function validatePricing(pricing: CheckoutPricingSnapshot, originalLines: CheckoutLine[], requestTotal: Money): void {
-  const taxed = Boolean(pricing) && typeof pricing === "object" && Object.hasOwn(pricing, "tax");
-  if (!isObject(pricing) ||
-      !exactKeys(pricing, ["schema", "merchandiseSubtotal", "couponDiscount", "netMerchandise", "shipping", "finalTotal", "lines", ...(taxed ? ["tax"] : [])])) {
+  const taxed = isObject(pricing) && Object.hasOwn(pricing, "tax");
+  const tx = taxed ? ["tax"] : [];
+  if (!objWith(pricing, ["schema", "merchandiseSubtotal", "couponDiscount", "netMerchandise", "shipping", "finalTotal", "lines", ...tx])) {
     invalidPricing();
   }
   const tax = taxed ? pricingMoney(pricing.tax) : 0n;
   if (tax < 0n) invalidPricing();
   if (pricing.schema !== CHECKOUT_PRICING_SCHEMA || !Array.isArray(pricing.lines) ||
       pricing.lines.length !== originalLines.length) invalidPricing();
-  const merchandise = pricingMoney(pricing.merchandiseSubtotal);
-  const couponDiscount = pricingMoney(pricing.couponDiscount);
-  const netMerchandise = pricingMoney(pricing.netMerchandise);
-  const finalTotal = pricingMoney(pricing.finalTotal);
+  const [merchandise, couponDiscount, netMerchandise, finalTotal] =
+    [pricing.merchandiseSubtotal, pricing.couponDiscount, pricing.netMerchandise, pricing.finalTotal].map(pricingMoney);
   if (pricing.finalTotal.minor !== requestTotal.minor || finalTotal === 0n) invalidPricing();
-  if (!isObject(pricing.shipping) ||
-      !exactKeys(pricing.shipping, ["configurationId", "revision", "mode", "charge"]) ||
+  if (!objWith(pricing.shipping, ["configurationId", "revision", "mode", "charge"]) ||
       !text(pricing.shipping.configurationId) || !Number.isSafeInteger(pricing.shipping.revision) ||
       pricing.shipping.revision < 1 || (pricing.shipping.mode !== "free" && pricing.shipping.mode !== "flat")) {
     invalidPricing();
@@ -298,19 +254,15 @@ function validatePricing(pricing: CheckoutPricingSnapshot, originalLines: Checko
   for (let i = 0; i < originalLines.length; i++) {
     const original = originalLines[i];
     const line = pricing.lines[i];
-    if (!isObject(line) ||
-        !exactKeys(line, ["catalogItemId", "quantity", "unitPrice", "lineSubtotal", "discount", "netAmount", ...(taxed ? ["tax"] : [])]) ||
+    if (!objWith(line, ["catalogItemId", "quantity", "unitPrice", "lineSubtotal", "discount", "netAmount", ...tx]) ||
         line.catalogItemId !== original.catalogItemId || line.quantity !== original.quantity ||
-        !Number.isSafeInteger(line.quantity) || line.quantity < 1 ||
-        !line.unitPrice || typeof line.unitPrice !== "object" ||
-        Array.isArray(line.unitPrice) ||
-        line.unitPrice.currency !== "USD" || line.unitPrice.minor !== original.unitPrice.minor) {
+        !Number.isSafeInteger(line.quantity) || line.quantity < 1) invalidPricing();
+    const up = line.unitPrice as { currency?: unknown; minor?: unknown } | null;
+    if (!up || typeof up !== "object" || Array.isArray(up) ||
+        up.currency !== "USD" || up.minor !== original.unitPrice.minor) {
       invalidPricing();
     }
-    const unit = pricingMoney(line.unitPrice);
-    const subtotal = pricingMoney(line.lineSubtotal);
-    const discount = pricingMoney(line.discount);
-    const net = pricingMoney(line.netAmount);
+    const [unit, subtotal, discount, net] = [line.unitPrice, line.lineSubtotal, line.discount, line.netAmount].map(pricingMoney);
     const taxOnLine = taxed ? pricingMoney(line.tax) : 0n;
     if (unit * BigInt(line.quantity) !== subtotal || discount > subtotal || subtotal - discount !== net || taxOnLine < 0n) {
       invalidPricing();
@@ -323,13 +275,8 @@ function validatePricing(pricing: CheckoutPricingSnapshot, originalLines: Checko
       netMerchandise + shipping + tax !== finalTotal) invalidPricing();
 }
 
-export function requestFingerprint(request: PaymentRequest): string {
-  const canonical = canonicalizePaymentRequest(request);
-  const handoff = paymentRequestHandoff(canonical);
-  if (!handoff) invalidRequest();
-  if (handoff.kind === "current-bounded-1800-1860") return currentFingerprint(handoff.request);
-  return legacyFingerprint(handoff.request);
-}
+export const requestFingerprint = (request: PaymentRequest): string =>
+  JSON.stringify(canonicalizePaymentRequest(request));
 
 export function assertStripeLineItemLimit(request: PaymentRequest, mapping: ChargeLineMapping = CURRENT_CHARGE_LINE_MAPPING): void {
   if (!("pricing" in request) || !request.pricing) return;
@@ -352,20 +299,16 @@ export function validatePaymentRequest(request: PaymentRequest): PaymentRequest 
   const requestKeys = handoff.kind === "current-bounded-1800-1860"
     ? ["attemptId", "bindingRef", "lines", "total", "paymentMethods", "paymentWindow", ...(Object.hasOwn(request, "pricing") ? ["pricing"] : [])]
     : ["attemptId", "bindingRef", "lines", "total", "paymentMethods", "paymentWindowSeconds"];
-  if (!exactKeys(request, requestKeys)) invalidRequest();
+  if (!objWith(request, requestKeys)) invalidRequest();
   if (!Array.isArray(request.paymentMethods) || request.paymentMethods.length !== 1 || request.paymentMethods[0] !== "card") {
     invalidRequest();
   }
-  if (!isObject(request.total) ||
-      !exactKeys(request.total, ["currency", "minor"]) ||
-      request.total.currency !== "USD" || typeof request.total.minor !== "string") invalidAmount();
-  const totalMinor = parseMinorUnits(request.total.minor);
+  const totalMinor = usdMinor(request.total, invalidAmount);
   if (totalMinor <= 0n) invalidAmount();
   if (!Array.isArray(request.lines) || request.lines.length === 0 || request.lines.length > 100) invalidRequest();
   let sum = 0n;
   for (const line of request.lines) {
-    if (!isObject(line) ||
-        !exactKeys(line, ["catalogItemId", "quantity", "name", "unitPrice", ...(Object.hasOwn(line, "options") ? ["options"] : [])]) ||
+    if (!objWith(line, ["catalogItemId", "quantity", "name", "unitPrice", ...(Object.hasOwn(line, "options") ? ["options"] : [])]) ||
         !text(line.catalogItemId) || !text(line.name, MAX_LINE_NAME_LENGTH) ||
         // Commerce sends the choices already made one line; anything else is not its text.
         (Object.hasOwn(line, "options") && (!text(line.options, MAX_LINE_OPTIONS_LENGTH) ||
@@ -373,18 +316,13 @@ export function validatePaymentRequest(request: PaymentRequest): PaymentRequest 
       invalidRequest();
     }
     if (!Number.isSafeInteger(line.quantity) || line.quantity <= 0) invalidRequest();
-    if (!isObject(line.unitPrice) ||
-        !exactKeys(line.unitPrice, ["currency", "minor"]) ||
-        line.unitPrice.currency !== "USD" || typeof line.unitPrice.minor !== "string") invalidAmount();
-    sum += parseMinorUnits(line.unitPrice.minor) * BigInt(line.quantity);
+    sum += usdMinor(line.unitPrice, invalidAmount) * BigInt(line.quantity);
     if (sum > MAX_SAFE_MINOR) invalidAmount();
   }
   if (!Object.hasOwn(request, "pricing") && sum !== totalMinor) invalidAmount();
   if (handoff.kind === "legacy-exact-1800" && Object.hasOwn(request, "pricing")) invalidRequest();
   if (handoff.kind === "current-bounded-1800-1860" && Object.hasOwn(request, "pricing")) {
     if (!request.pricing) invalidPricing();
-    pricingMoney(request.total);
-    for (const line of request.lines) pricingMoney(line.unitPrice);
     validatePricing(request.pricing, request.lines, request.total);
   }
   return canonicalizePaymentRequest(request);

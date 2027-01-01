@@ -185,16 +185,17 @@ export function createSweep(
 
   /** Returns 1 = done, 2 = missing, -1 = failed, 0 = retry. */
   async function followOne(item: WaitingItem): Promise<number> {
+    const bump = () => { item.tries += 1; item.at = nextAt(item.tries); };
     try {
       const f = await follow(item.id);
       if (f === "done") { seen.add(idKey(item)); return 1; }
-      item.tries += 1; item.at = nextAt(item.tries);
+      bump();
       if (f !== "missing") return 0;
       tick.problem ??= "transaction_not_found"; item.m = (item.m ?? 0) + 1;
       return 2;
     } catch (error) {
       rethrowBudget(error);
-      tick.problem ??= problemCode(error); item.tries += 1; item.at = nextAt(item.tries);
+      tick.problem ??= problemCode(error); bump();
       return -1;
     }
   }

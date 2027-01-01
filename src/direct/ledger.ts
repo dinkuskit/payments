@@ -93,11 +93,16 @@ export const IDENTITY_FIELDS = [
 
 const hasText = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
 const isId = (value: unknown): value is string => hasText(value) && value.length <= MAX_ID_LENGTH;
-const isCount = (value: unknown): value is number =>
+export const isCount = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 /** Epoch ms before the year 10000, after which ISO strings no longer sort by time. */
 const isTime = (value: unknown): value is number => isCount(value) && value < 253_402_300_800_000;
-const iso = (time: number) => new Date(time).toISOString();
+export const iso = (time: number) => new Date(time).toISOString();
+
+export const emptyAttemptFields = (id: string, invoiceRef: string, fingerprint: string, request: string, requestExpiresAt: number) => ({
+  id, invoiceRef, fingerprint, request, requestExpiresAt,
+  sentAt: null, sessionId: null, sessionUrl: null, sessionCreatedAt: null, sessionExpiresAt: null, paymentId: null,
+});
 
 function requireRecord(valid: boolean): asserts valid {
   if (!valid) throw new DirectLedgerError("invalid_record");
@@ -121,7 +126,7 @@ function chargeIdentity(facts: SettlementIdentity): SettlementIdentity {
   return identity;
 }
 
-function newLease(dueAt: number, now: number): LeasedRecord {
+export function newLease(dueAt: number, now: number): LeasedRecord {
   requireRecord(isTime(dueAt) && isTime(now));
   const at = iso(now);
   return { dueAt: iso(dueAt), leaseUntil: 0, leaseOwner: null, attempts: 0, createdAt: at, updatedAt: at };
@@ -182,9 +187,8 @@ export async function createAttempt(
   requireRecord(isId(id) && hasText(invoiceRef) && hasText(fingerprint) && hasText(request) && isCount(requestExpiresAt));
   requireRecord(flow === undefined || DIRECT_ATTEMPT_FLOWS.includes(flow));
   const record: DirectAttemptRecord = {
-    ...chargeIdentity(facts), ...newLease(dueAt, now), id, invoiceRef, fingerprint, request, requestExpiresAt,
-    sentAt: null, sessionId: null, sessionUrl: null, sessionCreatedAt: null, sessionExpiresAt: null,
-    paymentId: null, ...(flow ? { flow } : {}), status: "creating", reason: null,
+    ...chargeIdentity(facts), ...newLease(dueAt, now), ...emptyAttemptFields(id, invoiceRef, fingerprint, request, requestExpiresAt),
+    ...(flow ? { flow } : {}), status: "creating", reason: null,
   };
   return createOnce(attempts, record, [...IDENTITY_FIELDS, "fingerprint"], "invoiceRef");
 }
@@ -371,7 +375,8 @@ const isTextOrNull = (value: unknown) => value === null || hasText(value);
 const isStatusIn = (statuses: readonly string[]) => (value: unknown) => hasText(value) && statuses.includes(value);
 const isCountOrNull = (value: unknown) => value === null || isCount(value);
 const isSubmissionOrNull = (value: unknown) => value === null || (
-  typeof value === "object" && hasText((value as { id?: unknown }).id) && hasText((value as { sentAt?: unknown }).sentAt)
+  typeof value === "object" && hasText((value as { id?: unknown }).id) && hasText((value as { sentAt?: unknown }).sentAt) &&
+  ((value as { idempotencyKey?: unknown }).idempotencyKey === undefined || hasText((value as { idempotencyKey?: unknown }).idempotencyKey))
 );
 const isContinuationOrNull = (value: unknown) => value === null || (
   typeof value === "object" && !Array.isArray(value) &&
