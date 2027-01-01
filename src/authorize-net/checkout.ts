@@ -119,11 +119,19 @@ export interface AuthorizeNetTransaction {
   readonly settledAt?: string;
 }
 
+export type AuthorizeNetErrorProvenance = "semantic" | "incomplete" | "malformed";
+
 export class AuthorizeNetError extends Error {
   readonly providerDiagnostic?: { resultCode: string | null; code: string | null; text: string | null };
-  constructor(message: string, providerDiagnostic?: AuthorizeNetError["providerDiagnostic"]) {
+  readonly provenance?: AuthorizeNetErrorProvenance;
+  constructor(
+    message: string,
+    providerDiagnostic?: AuthorizeNetError["providerDiagnostic"],
+    provenance?: AuthorizeNetErrorProvenance,
+  ) {
     super(message);
     this.providerDiagnostic = providerDiagnostic;
+    if (provenance !== undefined) this.provenance = provenance;
   }
 }
 
@@ -177,8 +185,11 @@ function transactionFrom(body: unknown, merchantCurrency: string): AuthorizeNetT
   const response = responseBody(body).transaction as Record<string, unknown> | undefined;
   if (!response || typeof response !== "object") throw new AuthorizeNetError("transaction_not_found");
   const authAmountMinor = amountToMinor(response.authAmount);
+  if (response.authAmount !== undefined && response.authAmount !== null && authAmountMinor === null) {
+    throw new AuthorizeNetError("invalid_provider_response");
+  }
   const settleAmountMinor = amountToMinor(response.settleAmount);
-  if (response.settleAmount !== undefined && settleAmountMinor === null) {
+  if (response.settleAmount !== undefined && response.settleAmount !== null && settleAmountMinor === null) {
     throw new AuthorizeNetError("invalid_provider_response");
   }
   const order = response.order as { invoiceNumber?: unknown } | undefined;
@@ -408,24 +419,33 @@ const REFUND_TRANSACTION_TYPES = new Set(["refundTransaction"]);
 const VOID_TRANSACTION_TYPES = new Set(["voidTransaction"]);
 const REFUND_TRANSACTION_STATUSES = new Set(["refundPendingSettlement", "refundSettledSuccessfully"]);
 const PAID_TRANSACTION_STATUSES = new Set(["capturedPendingSettlement", "settledSuccessfully"]);
-const UNPAID_TRANSACTION_STATUSES = new Set(["declined", "failed", "voided", "errored", "error", "settlementError"]);
+/** Definitive unpaid sale statuses eligible for $0 settlement / retry. `settlementError` is excluded (must stay unknown). */
+const UNPAID_TRANSACTION_STATUSES = new Set(["declined", "failed", "voided", "errored", "error"]);
 const MAX_SAFE_MINOR = BigInt(Number.MAX_SAFE_INTEGER);
 
-function amountMismatch(): never { throw new AuthorizeNetError("amount_or_currency_mismatch"); }
+function amountMismatch(provenance: AuthorizeNetErrorProvenance = "semantic"): never {
+  throw new AuthorizeNetError("amount_or_currency_mismatch", undefined, provenance);
+}
 
 /**
  * A checkout amount is exact positive integer cents. Floating-point conversion is not used: `Number`
  * would collapse out-of-range minors onto a nearby value and could confirm the wrong amount.
  */
 function exactExpectedMinor(minor: string): bigint {
-  if (!/^(0|[1-9][0-9]*)$/.test(minor)) amountMismatch();
+  if (typeof minor !== "string" || !/^(0|[1-9][0-9]*)$/.test(minor)) amountMismatch("semantic");
   const value = BigInt(minor);
-  if (value <= 0n || value > MAX_SAFE_MINOR) amountMismatch();
+  if (value <= 0n || value > MAX_SAFE_MINOR) amountMismatch("semantic");
   return value;
 }
 
-function positiveMinor(value: number | null | undefined): bigint | null {
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) return null;
+function parseNonNegativeMinor(value: number | null | undefined, required: boolean): bigint | null {
+  if (value === null || value === undefined) {
+    if (required) amountMismatch("incomplete");
+    return null;
+  }
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    amountMismatch("malformed");
+  }
   return BigInt(value);
 }
 
@@ -436,28 +456,83 @@ function isRefundOrVoid(transaction: AuthorizeNetTransaction): boolean {
 }
 
 /**
+ * A positive partial settlement on `settledSuccessfully` (or `capturedPendingSettlement` with `settledAt`)
+ * is batch-final and cannot transition to a full capture later. Interim `capturedPendingSettlement` partials
+ * without settlement timestamp remain open so they never suppress later `paidTwice` detection.
+ */
+function isFinalPartial(transaction: AuthorizeNetTransaction): boolean {
+  return transaction.status === "settledSuccessfully" ||
+    (transaction.status === "capturedPendingSettlement" && Boolean(transaction.settledAt));
+}
+
+/**
  * `paid` and `unpaid` are decisions about a capture. `partial` is a capture settled for less than the
  * checkout. `nonpayment` is a refund or void: it is not a payment, even when the amount matches.
  * Neither `partial` nor `nonpayment` confirms the checkout, and neither is a second payment.
+ * `settlementError`, holds, pending captures, unrecognized statuses, and $0 settlements on paid statuses
+ * return `unknown` so they block retries and premature expiration.
  */
 export function transactionOutcome(transaction: AuthorizeNetTransaction, expected: { minor: string; currency: "USD" }): "paid" | "unpaid" | "unknown" | "partial" | "nonpayment" {
-  if (expected.currency !== "USD" || transaction.currency !== "USD") amountMismatch();
+  if (expected.currency !== "USD") amountMismatch("semantic");
+  if (transaction.currency !== "USD") {
+    amountMismatch(transaction.currency === null || transaction.currency === undefined || transaction.currency === "" ? "incomplete" : "semantic");
+  }
   const expectedMinor = exactExpectedMinor(expected.minor);
-  const auth = positiveMinor(transaction.authAmountMinor);
-  if (auth === null) amountMismatch();
-  const settle = positiveMinor(transaction.settleAmountMinor);
-  if (transaction.settleAmountMinor != null && settle === null) amountMismatch();
-  if (settle !== null && settle > auth) amountMismatch();
+  const auth = parseNonNegativeMinor(transaction.authAmountMinor, true)!;
+  const settle = parseNonNegativeMinor(transaction.settleAmountMinor, false);
+  if (settle !== null && settle > auth) amountMismatch("semantic");
+  if (auth === 0n && settle !== null && settle > 0n) amountMismatch("semantic");
   if (isRefundOrVoid(transaction)) {
-    if (auth > expectedMinor || (settle !== null && settle > expectedMinor)) amountMismatch();
+    if (auth > expectedMinor || (settle !== null && settle > expectedMinor)) amountMismatch("semantic");
     return "nonpayment";
   }
-  if (auth !== expectedMinor) amountMismatch();
-  if (settle !== null && settle !== expectedMinor) return "partial";
   const status = transaction.status ?? "";
-  if (transaction.responseCode === 1 && PAID_TRANSACTION_STATUSES.has(status)) return "paid";
-  if (UNPAID_TRANSACTION_STATUSES.has(status)) return "unpaid";
+  if (PAID_TRANSACTION_STATUSES.has(status)) {
+    if (auth !== expectedMinor) amountMismatch("semantic");
+    if (transaction.responseCode !== 1) return "unknown";
+    if (settle === 0n) return "unknown";
+    if (settle === null) return status === "capturedPendingSettlement" ? "paid" : "unknown";
+    if (settle < expectedMinor) return "partial";
+    return "paid";
+  }
+  if (auth > 0n && auth !== expectedMinor) amountMismatch("semantic");
+  if (UNPAID_TRANSACTION_STATUSES.has(status)) {
+    if (settle === null || settle === 0n) return "unpaid";
+    return "unknown";
+  }
   return "unknown";
+}
+
+export type AuthorizeNetTerminalDisposition =
+  | { kind: "unpaid" }
+  | { kind: "nonpayment" }
+  | { kind: "partial" }
+  | { kind: "mismatch"; reason: "amount_or_currency_mismatch" | "identity_mismatch" };
+
+export const AUTHORIZE_NET_SANDBOX_CALL_LIMIT = 30;
+
+export interface SandboxCallMeter {
+  readonly limit: number;
+  readonly used: number;
+  remaining(): number;
+  canAdmit(needed: number): boolean;
+  charge(label?: string): void;
+}
+
+export function createSandboxCallMeter(limit = AUTHORIZE_NET_SANDBOX_CALL_LIMIT, initialUsed = 0): SandboxCallMeter {
+  let count = initialUsed;
+  return {
+    limit,
+    get used() { return count; },
+    remaining() { return Math.max(0, limit - count); },
+    canAdmit(needed: number) { return count + needed <= limit; },
+    charge() {
+      count += 1;
+      if (count > limit) {
+        throw new AuthorizeNetError("sandbox_budget_exhausted");
+      }
+    },
+  };
 }
 
 /**
@@ -468,12 +543,22 @@ export interface AuthorizeNetAttemptRecord {
   token: string;
   /** The checkout as Commerce first asked for it (Stripe's request fingerprint); a changed request is refused. */
   requestFingerprint?: string;
+  /** Monotonic CAS version incremented on every write. */
+  version?: number;
   /** The first try Authorize.net proved paid. Kept apart from the try list, so later tries never push it out. */
   paidId?: string;
   /** Further tries Authorize.net proved paid for this same checkout: the checkout was paid more than once. */
   alsoPaid?: string[];
-  /** Tries read since the checkout was paid and found not to be a further payment, so they are not read again. */
+  /** Secondary paid transaction IDs awaiting durable `paidTwice` acknowledgement. */
+  pendingPaidTwice?: string[];
+  /** Bounded per-transaction terminal dispositions (`unpaid`, `nonpayment`, `partial`, `mismatch`). */
+  dispositions?: Record<string, AuthorizeNetTerminalDisposition>;
+  /** Legacy/rollback projection of terminal non-paid tries (derived from `dispositions` + `alsoPaid` overflow). */
   settled?: string[];
+  /** Set fail-closed when >20 unresolved tries arrive and none may be silently evicted. */
+  overflow?: boolean;
+  /** Fair round-robin cursor for multi-tick `recheck()` over persistent open/malformed tries. */
+  recheckCursor?: string;
   transactionId: string | null;
   transactionIds?: string[];
   /** How many payment notices this checkout has had. The try list is bounded and can rotate back to the same ids, so a count says a notice landed. */
@@ -547,6 +632,23 @@ function sameTransactionList(left: readonly string[], right: readonly string[]):
   return left.length === right.length && left.every((id, index) => id === right[index]);
 }
 
+function recordVersion(record: Pick<AuthorizeNetAttemptRecord, "version"> | null | undefined): number {
+  return typeof record?.version === "number" && Number.isSafeInteger(record.version) ? record.version : 0;
+}
+
+function isSettledOrTerminal(record: AuthorizeNetAttemptRecord, id: string): boolean {
+  return id === record.paidId ||
+    Boolean(record.alsoPaid?.includes(id)) ||
+    Boolean(record.dispositions?.[id]) ||
+    Boolean(record.settled?.includes(id));
+}
+
+/** A paid checkout's tries not yet read for a second payment. */
+export function authorizeNetOpenTries(record: AuthorizeNetAttemptRecord): string[] {
+  if (!record.paidId) return [];
+  return transactionsOf(record).filter(id => !isSettledOrTerminal(record, id));
+}
+
 /** Most further paid tries kept for one checkout. */
 export const AUTHORIZE_NET_ALSO_PAID_PER_ATTEMPT = 20;
 
@@ -572,26 +674,77 @@ export function createAuthorizeNetPaymentPort(options: {
     }) => T): T;
   };
   /**
-   * Told, inside the store transaction, each time a checkout is found paid more than once: the first paid try and
-   * every further one. The owner refunds the extra by hand; Payments never refunds on its own.
+   * Told once per `(attemptId, transactionId)` after the disposition + pending notification marker commit.
+   * The receiver must durably deduplicate by `(attemptId, transactionId)`. Payments never refunds on its own.
    */
-  paidTwice?: (attemptId: string, record: AuthorizeNetAttemptRecord) => void;
+  paidTwice?: (
+    attemptId: string,
+    record: AuthorizeNetAttemptRecord,
+    notice?: { transactionId: string; idempotencyKey: string },
+  ) => void | Promise<void>;
   now?: () => number;
   newShortRef?: () => string;
+  /** Optional host-managed 30-call sandbox meter shared across the entire outer invocation. */
+  meter?: SandboxCallMeter;
+  /** True when the host's SQL/fetch/alarm wrappers already charge `meter`. */
+  meterManagedByHost?: boolean;
 }): CheckoutPaymentPort & {
   recordTransaction(attemptId: string, transactionId: string): void;
   /** Reads a try notified after the checkout was already paid, so a second payment is never missed. */
   checkLateTry(attemptId: string, transactionId: string): Promise<void>;
   /** Tries of a paid checkout not yet read for a second payment: one Authorize.net could not answer for yet. */
   openTries(attemptId: string): string[];
-  /** Reads a paid checkout's open tries again; true once none is left. */
-  recheck(attemptId: string): Promise<boolean>;
+  /** Reads a paid checkout's open tries again; true once none (and no pending notification) is left. */
+  recheck(attemptId: string, recheckOptions?: { maxReads?: number }): Promise<boolean>;
+  /** Separately budgeted operator/reconciliation pass for legacy untyped `settled[]` entries. */
+  repairLegacySettled(attemptId: string, repairOptions?: { maxReads?: number }): Promise<{ repaired: number; remaining: number }>;
   payPage(sessionId: string): Promise<AuthorizeNetPayPage>;
 } {
   if (!options.siteId) throw new AuthorizeNetError("missing_site_id");
   const now = options.now ?? (() => Date.now());
   const newShortRef = options.newShortRef ?? generateAuthorizeNetShortRef;
   const seconds = () => Math.floor(now() / 1000);
+  const hostMetered = Boolean(options.meter && options.meterManagedByHost);
+  const getMeter = () => options.meter ?? createSandboxCallMeter(AUTHORIZE_NET_SANDBOX_CALL_LIMIT);
+  // Worst-case post-scan headroom per entry point:
+  // - lookup/ensureSession: commit(3) + recordPaid(1) + noteOpenTries/scheduleAlarm(4) = 8
+  // - payPage: commit(3) + CAS/mint(3) + noteOpenTries/scheduleAlarm(4) = 10 (or 8 for try evaluation + explicit mint guard)
+  // - recheck: commit(2) + open_tries update(1) + scheduleAlarm(3) + safety margin(2) = 8
+  // - checkLateTry: commit(3) + noteOpenTries/scheduleAlarm(4) = 7
+  const lookupPostReserve = hostMetered ? 8 : 3;
+  const lookupNotifyTailReserve = hostMetered ? 5 : 0; // recordPaid(1) + noteOpenTries/scheduleAlarm(4)
+  const payPagePostReserve = hostMetered ? 8 : 3;
+  const payPageMintTailReserve = hostMetered ? 7 : 3; // createHostedPayment(1) + CAS read/write(2) + noteOpenTries/scheduleAlarm(4)
+  const recheckPostReserve = hostMetered ? 8 : 3;
+  const recheckNotifyTailReserve = hostMetered ? 5 : 0; // final readWith(1) + open_tries update(1) + scheduleAlarm(3)
+  const lateTryPostReserve = hostMetered ? 7 : 3;
+  const lateTryNotifyTailReserve = hostMetered ? 4 : 0; // noteOpenTries/scheduleAlarm(4)
+
+  function runTx<T>(meter: SandboxCallMeter, fn: Parameters<typeof options.store.transaction<T>>[0]): T {
+    if (hostMetered) return options.store.transaction(fn);
+    return options.store.transaction(raw => fn({
+      read: id => { meter.charge("store.read"); return raw.read(id); },
+      write: (id, value) => { meter.charge("store.write"); return raw.write(id, value); },
+      readByShortRef: raw.readByShortRef ? ref => { meter.charge("store.readByShortRef"); return raw.readByShortRef!(ref); } : undefined,
+      readShortRef: raw.readShortRef ? id => { meter.charge("store.readShortRef"); return raw.readShortRef!(id); } : undefined,
+      bindShortRef: raw.bindShortRef ? (ref, id) => { meter.charge("store.bindShortRef"); return raw.bindShortRef!(ref, id); } : undefined,
+    }));
+  }
+
+  function fetchTransaction(meter: SandboxCallMeter, transactionId: string): Promise<AuthorizeNetTransaction> {
+    if (!hostMetered) meter.charge("gateway.getTransaction");
+    return options.gateway.getTransaction(transactionId);
+  }
+
+  function mintHostedPayment(
+    meter: SandboxCallMeter,
+    input: Parameters<typeof options.gateway.createHostedPayment>[0],
+  ): ReturnType<typeof options.gateway.createHostedPayment> {
+    if (!hostMetered) meter.charge("gateway.createHostedPayment");
+    return options.gateway.createHostedPayment(input);
+  }
+
+  const readWith = (meter: SandboxCallMeter, attemptId: string) => runTx(meter, tx => tx.read(attemptId));
   const read = (attemptId: string) => options.store.transaction(tx => tx.read(attemptId));
   // Commerce refuses a session that changes, so a pay page session is stored once and returned as is.
   const asSession = (record: AuthorizeNetAttemptRecord) => record.sessionId && record.redirectUrl
@@ -615,137 +768,465 @@ export function createAuthorizeNetPaymentPort(options: {
   };
   const savedTotal = (record: AuthorizeNetAttemptRecord) => ({ minor: record.amountMinor ?? "", currency: "USD" as const });
 
-  /**
-   * Any paid try makes the checkout paid; unpaid needs every try read and unpaid. Every try is read, so a second
-   * paid one is found too. A try that names another checkout or another amount (a refund made by hand, say) is
-   * not this checkout's payment: it never hides a paid try, and refuses the checkout only when nothing else decides.
-   * A same-amount refund or void, and a capture settled for less than the checkout, are not payments either.
-   */
-  async function tries(attemptId: string, record: AuthorizeNetAttemptRecord, total: { minor: string; currency: "USD" }):
-    Promise<{ paid: string[]; read: string[] } | { pending: true } | { unpaid: number }> {
-    const ids = transactionsOf(record);
-    const identity = await recordInvoiceReference(options.siteId, attemptId, record);
-    // A shopper can be declined and pay on a second try, and Authorize.net's notices can arrive in any order.
-    let pending = false, held = false, refused: string | undefined;
-    const paid: string[] = [], undecided: string[] = [];
-    for (const id of ids) {
-      let transaction;
-      // A try that can't be read now is pending; another try may still prove the payment.
-      try { transaction = await options.gateway.getTransaction(id); }
-      catch { pending = true; undecided.push(id); continue; }
-      if (transaction.invoiceNumber !== identity && transaction.refId !== identity) {
-        refused ??= "identity_mismatch";
-        continue;
-      }
-      let outcome;
-      try { outcome = transactionOutcome(transaction, total); }
-      catch (error) {
-        refused ??= error instanceof Error ? error.message : "amount_or_currency_mismatch";
-        continue;
-      }
-      if (outcome === "paid") paid.push(transaction.id);
-      else if (outcome === "partial" || outcome === "nonpayment") held = true;
-      else if (outcome === "unknown") { pending = true; undecided.push(id); }
+  type EvalVerdict =
+    | { kind: "paid"; id: string }
+    | { kind: "terminal"; disposition: AuthorizeNetTerminalDisposition }
+    | { kind: "open"; held: boolean };
+
+  async function classifyFetchedTransaction(
+    transaction: AuthorizeNetTransaction,
+    identity: string,
+    total: { minor: string; currency: "USD" },
+  ): Promise<EvalVerdict> {
+    const hasInvoice = typeof transaction.invoiceNumber === "string" && transaction.invoiceNumber.length > 0;
+    const hasRef = typeof transaction.refId === "string" && transaction.refId.length > 0;
+    if (!hasInvoice && !hasRef) {
+      // Missing identity fields on gateway response are treated as incomplete, not a terminal mismatch.
+      return { kind: "open", held: false };
     }
-    // A try not yet decided stays open, to be read again even once another try made the checkout paid.
-    // A refund, void, or partial capture is decided: it is kept in `read` so a repeat is not a second payment.
-    if (paid.length) return { paid, read: ids.filter(id => !undecided.includes(id)) };
-    if (pending || held) return { pending: true };
-    if (refused) throw new AuthorizeNetError(refused);
-    return { unpaid: ids.length };
+    if (transaction.invoiceNumber !== identity && transaction.refId !== identity) {
+      return { kind: "terminal", disposition: { kind: "mismatch", reason: "identity_mismatch" } };
+    }
+    let outcome: ReturnType<typeof transactionOutcome>;
+    try {
+      outcome = transactionOutcome(transaction, total);
+    } catch (error) {
+      if (error instanceof AuthorizeNetError && error.message === "amount_or_currency_mismatch") {
+        if (error.provenance === "semantic") {
+          return { kind: "terminal", disposition: { kind: "mismatch", reason: "amount_or_currency_mismatch" } };
+        }
+        // Incomplete or malformed numeric fields stay open for recheck.
+        return { kind: "open", held: false };
+      }
+      return { kind: "open", held: false };
+    }
+    if (outcome === "paid") return { kind: "paid", id: transaction.id };
+    if (outcome === "unpaid") return { kind: "terminal", disposition: { kind: "unpaid" } };
+    if (outcome === "nonpayment") return { kind: "terminal", disposition: { kind: "nonpayment" } };
+    if (outcome === "partial") {
+      return isFinalPartial(transaction)
+        ? { kind: "terminal", disposition: { kind: "partial" } }
+        : { kind: "open", held: true };
+    }
+    return { kind: "open", held: false };
+  }
+
+  interface TriesEvaluation {
+    paid: string[];
+    dispositions: Record<string, AuthorizeNetTerminalDisposition>;
+    inspected: Set<string>;
+    pending: boolean;
+    held: boolean;
+    legacyHold: boolean;
+    budgetYielded: boolean;
+    refused?: "amount_or_currency_mismatch" | "identity_mismatch";
   }
 
   /**
-   * Keeps the first proven paid try for good, and any further paid one as a payment the owner must refund by
-   * hand. Returns the kept paid try and any try notified while this one was being read.
+   * Inspects uncached tries of `record` once within `meter` (reserving `reserve` calls for commit/alarm/response).
+   * Never rereads terminal dispositions or untyped legacy `settled[]` entries on the hot path.
    */
-  function remember(attemptId: string, paid: readonly string[], read: readonly string[]): { paidId: string; unread: string[] } {
-    return options.store.transaction(tx => {
-      const current = tx.read(attemptId);
-      if (!current) return { paidId: paid[0], unread: [] };
-      // Only a paid checkout keeps track of the tries read since.
-      if (!current.paidId && !paid.length) return { paidId: paid[0], unread: [] };
-      const paidId = current.paidId ?? paid[0];
-      const before = current.alsoPaid ?? [];
-      const alsoPaid = [...new Set([...before, ...paid])].filter(id => id !== paidId).slice(0, AUTHORIZE_NET_ALSO_PAID_PER_ATTEMPT);
-      const tried = transactionsOf(current), wasSettled = current.settled ?? [];
-      // Only tries still on the list are kept, so the list stays as short as the try list.
-      // A paid try beyond the alsoPaid cap is already decided, so count it read instead of retrying it.
-      const settled = tried.filter(id => wasSettled.includes(id) || (read.includes(id) || paid.includes(id)) && id !== paidId && !alsoPaid.includes(id));
-      // A full try list drops its oldest try, so the read list can change while keeping its length.
-      const resettled = settled.length !== wasSettled.length || settled.some(id => !wasSettled.includes(id));
-      if (current.paidId !== paidId || alsoPaid.length !== before.length || resettled) {
-        const { settled: _wasSettled, ...kept } = current;
-        const next = { ...kept, paidId, ...(alsoPaid.length ? { alsoPaid } : {}), ...(settled.length ? { settled } : {}) };
-        tx.write(attemptId, next);
-        if (alsoPaid.length !== before.length) options.paidTwice?.(attemptId, next);
+  async function evaluateTries(
+    attemptId: string,
+    record: AuthorizeNetAttemptRecord,
+    total: { minor: string; currency: "USD" },
+    meter: SandboxCallMeter,
+    reserve: number,
+    alreadyInspected: Set<string> = new Set(),
+    onlyIds?: readonly string[],
+  ): Promise<TriesEvaluation> {
+    const ids = onlyIds ? [...onlyIds] : transactionsOf(record);
+    const identity = await recordInvoiceReference(options.siteId, attemptId, record);
+    const paid: string[] = [];
+    const dispositions: Record<string, AuthorizeNetTerminalDisposition> = {};
+    let pending = false, held = false, legacyHold = false, budgetYielded = false;
+    let refused: "amount_or_currency_mismatch" | "identity_mismatch" | undefined;
+
+    for (const id of ids) {
+      if (id === record.paidId || record.alsoPaid?.includes(id)) {
+        paid.push(id);
+        continue;
       }
-      return { paidId, unread: openOf({ ...current, paidId, alsoPaid, settled }) };
+      const existingDisp = record.dispositions?.[id];
+      if (existingDisp) {
+        if (existingDisp.kind === "nonpayment" || existingDisp.kind === "partial") held = true;
+        else if (existingDisp.kind === "mismatch") refused ??= existingDisp.reason;
+        continue;
+      }
+      if (record.settled?.includes(id)) {
+        // Untyped legacy `settled[]` entry: non-refetched terminal on paid attempts, conservative hold on unpaid attempts.
+        if (!record.paidId) legacyHold = true;
+        continue;
+      }
+      if (alreadyInspected.has(id)) {
+        pending = true;
+        continue;
+      }
+      if (!meter.canAdmit(1 + reserve)) {
+        budgetYielded = true;
+        pending = true;
+        continue;
+      }
+      alreadyInspected.add(id);
+      let transaction: AuthorizeNetTransaction;
+      try {
+        transaction = await fetchTransaction(meter, id);
+      } catch (error) {
+        if (error instanceof AuthorizeNetError && error.message === "sandbox_budget_exhausted") {
+          budgetYielded = true;
+        }
+        pending = true;
+        continue;
+      }
+      const verdict = await classifyFetchedTransaction(transaction, identity, total);
+      if (verdict.kind === "paid") {
+        paid.push(verdict.id);
+      } else if (verdict.kind === "terminal") {
+        dispositions[id] = verdict.disposition;
+        if (verdict.disposition.kind === "nonpayment" || verdict.disposition.kind === "partial") held = true;
+        else if (verdict.disposition.kind === "mismatch") refused ??= verdict.disposition.reason;
+      } else {
+        if (verdict.held) held = true;
+        else pending = true;
+      }
+    }
+    return { paid, dispositions, inspected: alreadyInspected, pending, held, legacyHold, budgetYielded, refused };
+  }
+
+  function commitEvaluation(
+    meter: SandboxCallMeter,
+    attemptId: string,
+    input: {
+      paid?: readonly string[];
+      dispositions?: Record<string, AuthorizeNetTerminalDisposition>;
+      recheckCursor?: string;
+      clearLegacySettled?: ReadonlySet<string>;
+    },
+  ): { record: AuthorizeNetAttemptRecord | null; paidId?: string; unread: string[] } {
+    const paid = input.paid ?? [];
+    const incomingDisps = input.dispositions ?? {};
+    return runTx(meter, tx => {
+      const current = tx.read(attemptId);
+      if (!current) return { record: null, paidId: paid[0], unread: [] };
+      const paidId = current.paidId ?? paid[0];
+      const beforeAlsoPaid = current.alsoPaid ?? [];
+      const mergedAlsoPaid = paidId
+        ? [...new Set([...beforeAlsoPaid, ...paid])].filter(id => id !== paidId)
+        : [];
+      const alsoPaid = mergedAlsoPaid.slice(0, AUTHORIZE_NET_ALSO_PAID_PER_ATTEMPT);
+      const overflowPaid = mergedAlsoPaid.slice(AUTHORIZE_NET_ALSO_PAID_PER_ATTEMPT);
+      const newAlsoPaid = alsoPaid.filter(id => !beforeAlsoPaid.includes(id));
+      const beforePending = current.pendingPaidTwice ?? [];
+      const pendingPaidTwice = [...new Set([...beforePending, ...newAlsoPaid])];
+
+      const tried = transactionsOf(current);
+      const existingDisps = current.dispositions ?? {};
+      const nextDisps: Record<string, AuthorizeNetTerminalDisposition> = {};
+      for (const id of tried) {
+        if (id === paidId || alsoPaid.includes(id) || overflowPaid.includes(id)) continue;
+        const disp = existingDisps[id] ?? incomingDisps[id];
+        if (disp) nextDisps[id] = disp;
+      }
+
+      const wasSettled = current.settled ?? [];
+      const settled = tried.filter(id =>
+        id !== paidId &&
+        !alsoPaid.includes(id) &&
+        (Boolean(nextDisps[id]) ||
+          overflowPaid.includes(id) ||
+          (wasSettled.includes(id) && !input.clearLegacySettled?.has(id))),
+      );
+
+      const nextCursor = input.recheckCursor !== undefined ? input.recheckCursor : current.recheckCursor;
+      const changed =
+        current.paidId !== paidId ||
+        alsoPaid.length !== beforeAlsoPaid.length ||
+        alsoPaid.some((id, idx) => beforeAlsoPaid[idx] !== id) ||
+        pendingPaidTwice.length !== beforePending.length ||
+        pendingPaidTwice.some((id, idx) => beforePending[idx] !== id) ||
+        settled.length !== wasSettled.length ||
+        settled.some((id, idx) => wasSettled[idx] !== id) ||
+        JSON.stringify(nextDisps) !== JSON.stringify(existingDisps) ||
+        nextCursor !== current.recheckCursor;
+
+      if (!changed) {
+        return { record: current, paidId, unread: authorizeNetOpenTries(current) };
+      }
+      const {
+        paidId: _oldPaidId,
+        alsoPaid: _oldAlsoPaid,
+        pendingPaidTwice: _oldPending,
+        dispositions: _oldDisps,
+        settled: _oldSettled,
+        recheckCursor: _oldCursor,
+        ...kept
+      } = current;
+      const next: AuthorizeNetAttemptRecord = {
+        ...kept,
+        version: recordVersion(current) + 1,
+        ...(paidId !== undefined ? { paidId } : {}),
+        ...(alsoPaid.length ? { alsoPaid } : {}),
+        ...(pendingPaidTwice.length ? { pendingPaidTwice } : {}),
+        ...(Object.keys(nextDisps).length ? { dispositions: nextDisps } : {}),
+        ...(settled.length ? { settled } : {}),
+        ...(nextCursor !== undefined ? { recheckCursor: nextCursor } : {}),
+      };
+      tx.write(attemptId, next);
+      return { record: next, paidId, unread: authorizeNetOpenTries(next) };
     });
   }
 
-  async function checkLateTry(attemptId: string, transactionId: string): Promise<void> {
-    const record = read(attemptId);
-    // Already counted, or already decided not to be a further payment. A repeat refund, void, or partial
-    // capture must not read Authorize.net again or be recorded as another payment.
-    if (!record?.paidId || record.paidId === transactionId || record.alsoPaid?.includes(transactionId) ||
-        record.settled?.includes(transactionId) || !record.amountMinor) return;
-    // A provider error is left to throw, so Authorize.net delivers the notice again later.
-    const transaction = await options.gateway.getTransaction(transactionId);
+  async function deliverPendingPaidTwice(
+    attemptId: string,
+    meter: SandboxCallMeter,
+    currentHint?: AuthorizeNetAttemptRecord | null,
+    postDeliveryReserve = 0,
+  ): Promise<boolean> {
+    const current = currentHint !== undefined ? currentHint : readWith(meter, attemptId);
+    const pending = current?.pendingPaidTwice ?? [];
+    if (!current || !current.paidId || pending.length === 0) return true;
+    let remainingCount = pending.length;
+    for (let index = 0; index < pending.length; index++) {
+      const txId = pending[index];
+      const callbackCost = (hostMetered ? 4 : 3) + postDeliveryReserve;
+      if (!meter.canAdmit(callbackCost)) return false;
+      if (options.paidTwice) {
+        if (!hostMetered) meter.charge("paidTwice");
+        const visibleAlsoPaid = (current.alsoPaid ?? []).filter(id => {
+          const pIdx = pending.indexOf(id);
+          return pIdx === -1 || pIdx <= index;
+        });
+        const snapshot: AuthorizeNetAttemptRecord = { ...current, alsoPaid: visibleAlsoPaid };
+        await options.paidTwice(attemptId, snapshot, {
+          transactionId: txId,
+          idempotencyKey: `${attemptId}:${txId}`,
+        });
+      }
+      remainingCount = runTx(meter, tx => {
+        const latest = tx.read(attemptId);
+        if (!latest?.pendingPaidTwice?.includes(txId)) return latest?.pendingPaidTwice?.length ?? 0;
+        const remaining = latest.pendingPaidTwice.filter(id => id !== txId);
+        const { pendingPaidTwice: _dropped, ...rest } = latest;
+        tx.write(attemptId, {
+          ...rest,
+          ...(remaining.length ? { pendingPaidTwice: remaining } : {}),
+          version: recordVersion(latest) + 1,
+        });
+        return remaining.length;
+      });
+    }
+    return remainingCount === 0;
+  }
+
+  async function inspectLateTryWithMeter(
+    attemptId: string,
+    transactionId: string,
+    meter: SandboxCallMeter,
+    reserve: number,
+    throwOnBudget = false,
+  ): Promise<void> {
+    const record = readWith(meter, attemptId);
+    if (!record?.paidId || !record.amountMinor) return;
+    if (isSettledOrTerminal(record, transactionId)) {
+      if (record.pendingPaidTwice?.includes(transactionId)) {
+        await deliverPendingPaidTwice(attemptId, meter, record, lateTryNotifyTailReserve);
+      }
+      return;
+    }
+    if (!meter.canAdmit(1 + reserve)) {
+      if (throwOnBudget) throw new AuthorizeNetError("sandbox_budget_exhausted");
+      return;
+    }
+    const transaction = await fetchTransaction(meter, transactionId);
     const identity = await recordInvoiceReference(options.siteId, attemptId, record);
-    // Not this checkout's payment, or not a payment: read, so it is not read again.
-    if (transaction.invoiceNumber !== identity && transaction.refId !== identity) return void remember(attemptId, [], [transactionId]);
-    let outcome;
-    try { outcome = transactionOutcome(transaction, savedTotal(record)); }
-    catch { return void remember(attemptId, [], [transactionId]); }
-    if (outcome === "paid") remember(attemptId, [transaction.id], []);
-    // A refund, void, or partial capture is recorded once, so the same notice is not a second payment.
-    // Still undecided at Authorize.net (held for review, say): left open, to be read again.
-    else if (outcome !== "unknown") remember(attemptId, [], [transactionId]);
+    const verdict = await classifyFetchedTransaction(transaction, identity, savedTotal(record));
+    let committed: AuthorizeNetAttemptRecord | null = null;
+    if (verdict.kind === "paid") {
+      committed = commitEvaluation(meter, attemptId, { paid: [verdict.id] }).record;
+    } else if (verdict.kind === "terminal") {
+      committed = commitEvaluation(meter, attemptId, { dispositions: { [transactionId]: verdict.disposition } }).record;
+    }
+    if (committed?.pendingPaidTwice?.length) {
+      await deliverPendingPaidTwice(attemptId, meter, committed, lateTryNotifyTailReserve);
+    }
+  }
+
+  async function checkLateTry(attemptId: string, transactionId: string): Promise<void> {
+    const meter = getMeter();
+    await inspectLateTryWithMeter(attemptId, transactionId, meter, lateTryPostReserve, false);
   }
 
   function openTries(attemptId: string): string[] {
     const record = read(attemptId);
-    return record ? openOf(record) : [];
+    return record ? authorizeNetOpenTries(record) : [];
   }
 
-  /** A paid checkout's tries not yet read for a second payment. */
-  const openOf = (record: AuthorizeNetAttemptRecord) => record.paidId
-    ? transactionsOf(record).filter(id => id !== record.paidId && !record.alsoPaid?.includes(id) && !record.settled?.includes(id))
-    : [];
-
-  /** Records the paid result, then reads any try notified meanwhile, so a second payment is never missed. */
-  async function settle(attemptId: string, paid: readonly string[], ids: readonly string[]): Promise<string> {
-    const { paidId, unread } = remember(attemptId, paid, ids);
-    for (const id of unread) await checkLateTry(attemptId, id).catch(() => {});
-    return paidId;
+  /**
+   * Single-pass `settle()`: persists paid/terminal verdicts atomically and inspects ONLY newly arrived
+   * concurrent delta IDs not already in `inspected` while strictly above commit/alarm/response reserve.
+   */
+  async function settle(
+    attemptId: string,
+    paid: readonly string[],
+    dispositions: Record<string, AuthorizeNetTerminalDisposition>,
+    inspected: Set<string>,
+    meter: SandboxCallMeter,
+    reserve: number,
+    notifyTailReserve = lookupNotifyTailReserve,
+  ): Promise<{ paidId: string; record: AuthorizeNetAttemptRecord | null }> {
+    const committed = commitEvaluation(meter, attemptId, { paid, dispositions });
+    let latestRecord = committed.record;
+    const paidId = committed.paidId ?? paid[0];
+    const delta = committed.unread.filter(id => !inspected.has(id));
+    if (delta.length > 0 && latestRecord?.amountMinor) {
+      const total = savedTotal(latestRecord);
+      const evalDelta = await evaluateTries(attemptId, latestRecord, total, meter, reserve, inspected, delta);
+      if (evalDelta.paid.length > 0 || Object.keys(evalDelta.dispositions).length > 0) {
+        latestRecord = commitEvaluation(meter, attemptId, {
+          paid: evalDelta.paid,
+          dispositions: evalDelta.dispositions,
+        }).record;
+      }
+    }
+    if (latestRecord?.pendingPaidTwice?.length) {
+      await deliverPendingPaidTwice(attemptId, meter, latestRecord, notifyTailReserve).catch(() => false);
+    }
+    return { paidId, record: latestRecord };
   }
 
-  async function lookup(request: PaymentRequest): Promise<PaymentOutcome> {
+  function checkDeterministicUnpaid(
+    current: AuthorizeNetAttemptRecord,
+    evalResult: Pick<TriesEvaluation, "pending" | "held" | "legacyHold" | "budgetYielded" | "refused">,
+  ): { state: "unknown" } | { state: "refused"; reason: "amount_or_currency_mismatch" | "identity_mismatch" } | { state: "unpaid" } {
+    if (current.overflow || evalResult.pending || evalResult.held || evalResult.legacyHold || evalResult.budgetYielded) {
+      return { state: "unknown" };
+    }
+    // Re-check stored dispositions on `current` for completeness.
+    const ids = transactionsOf(current);
+    let storedRefused: "amount_or_currency_mismatch" | "identity_mismatch" | undefined = evalResult.refused;
+    for (const id of ids) {
+      if (id === current.paidId || current.alsoPaid?.includes(id)) continue;
+      const disp = current.dispositions?.[id];
+      if (disp) {
+        if (disp.kind === "nonpayment" || disp.kind === "partial") return { state: "unknown" };
+        if (disp.kind === "mismatch") storedRefused ??= disp.reason;
+      } else if (current.settled?.includes(id)) {
+        return { state: "unknown" };
+      } else {
+        return { state: "unknown" };
+      }
+    }
+    if (storedRefused) return { state: "refused", reason: storedRefused };
+    return { state: "unpaid" };
+  }
+
+  async function lookupWithMeter(
+    request: PaymentRequest,
+    meter: SandboxCallMeter,
+    preloadedExisting?: AuthorizeNetAttemptRecord,
+  ): Promise<PaymentOutcome> {
     assertUsd(request);
     assertValidAttemptId(request.attemptId);
-    const existing = read(request.attemptId);
+    let existing = preloadedExisting;
+    if (!existing) {
+      if (!meter.canAdmit(1)) return { outcome: "unknown" };
+      existing = readWith(meter, request.attemptId) ?? undefined;
+    }
     if (!existing) return { outcome: "unknown" };
     refuseChanged(existing, request);
-    // The saved checkout decides the amount checked and answered, never the request.
     const total = savedTotal(existing);
     const fields = { attemptId: request.attemptId, total, session: asSession(existing) };
     if (existing.paidId) return { outcome: "paid", ...fields, paymentId: existing.paidId };
-    if (transactionsOf(existing).length === 0) return { outcome: "unknown" };
+    const existingIds = transactionsOf(existing);
+    if (existing.overflow || existingIds.length === 0) return { outcome: "unknown" };
     try {
-      const result = await tries(request.attemptId, existing, total);
-      const current = read(request.attemptId);
+      const inspected = new Set<string>();
+      const result = await evaluateTries(request.attemptId, existing, total, meter, lookupPostReserve, inspected);
+      if (result.paid.length > 0) {
+        const settled = await settle(request.attemptId, result.paid, result.dispositions, inspected, meter, lookupPostReserve);
+        const current = settled.record ?? existing;
+        return {
+          outcome: "paid",
+          attemptId: request.attemptId,
+          total: savedTotal(current),
+          session: asSession(current),
+          paymentId: settled.paidId,
+        };
+      }
+      if (result.budgetYielded && Object.keys(result.dispositions).length === 0) {
+        return { outcome: "unknown" };
+      }
+      if (!meter.canAdmit(2)) {
+        return { outcome: "unknown" };
+      }
+      // Persist any newly discovered terminal dispositions & perform CAS re-read in one transaction.
+      const commitRes = commitEvaluation(meter, request.attemptId, { dispositions: result.dispositions });
+      let current = commitRes.record;
       if (!current) return { outcome: "unknown" };
+      if (current.paidId) {
+        return {
+          outcome: "paid",
+          attemptId: request.attemptId,
+          total: savedTotal(current),
+          session: asSession(current),
+          paymentId: current.paidId,
+        };
+      }
+      if (result.budgetYielded) {
+        return { outcome: "unknown" };
+      }
+      // Check ONLY for genuinely new concurrent deltas arrived during gateway evaluation.
+      const existingIdSet = new Set(existingIds);
+      const deltaIds = transactionsOf(current).filter(id =>
+        !existingIdSet.has(id) && !isSettledOrTerminal(current!, id) && !inspected.has(id),
+      );
+      let combined: TriesEvaluation = result;
+      if (deltaIds.length > 0) {
+        const deltaEval = await evaluateTries(request.attemptId, current, savedTotal(current), meter, lookupPostReserve, inspected, deltaIds);
+        if (deltaEval.paid.length > 0) {
+          const settled = await settle(request.attemptId, deltaEval.paid, deltaEval.dispositions, inspected, meter, lookupPostReserve);
+          const after = settled.record ?? current;
+          return {
+            outcome: "paid",
+            attemptId: request.attemptId,
+            total: savedTotal(after),
+            session: asSession(after),
+            paymentId: settled.paidId,
+          };
+        }
+        if (Object.keys(deltaEval.dispositions).length > 0 && meter.canAdmit(2)) {
+          const deltaCommit = commitEvaluation(meter, request.attemptId, { dispositions: deltaEval.dispositions });
+          current = deltaCommit.record ?? current;
+        }
+        if (current.paidId) {
+          return {
+            outcome: "paid",
+            attemptId: request.attemptId,
+            total: savedTotal(current),
+            session: asSession(current),
+            paymentId: current.paidId,
+          };
+        }
+        combined = {
+          paid: [],
+          dispositions: { ...result.dispositions, ...deltaEval.dispositions },
+          inspected,
+          pending: result.pending || deltaEval.pending,
+          held: result.held || deltaEval.held,
+          legacyHold: result.legacyHold || deltaEval.legacyHold,
+          budgetYielded: result.budgetYielded || deltaEval.budgetYielded,
+          refused: result.refused ?? deltaEval.refused,
+        };
+      } else if ((current.notices ?? 0) !== (existing.notices ?? 0) ||
+                 !sameTransactionList(transactionsOf(current), existingIds)) {
+        return { outcome: "unknown" };
+      }
+
+      const gate = checkDeterministicUnpaid(current, combined);
+      if (gate.state === "unknown") return { outcome: "unknown" };
+      if (gate.state === "refused") throw new AuthorizeNetError(gate.reason, undefined, "semantic");
+
       const currentFields = { attemptId: request.attemptId, total: savedTotal(current), session: asSession(current) };
-      if ("paid" in result) return { outcome: "paid", ...currentFields, paymentId: await settle(request.attemptId, result.paid, result.read) };
-      if ("pending" in result) return { outcome: "unknown" };
-      // Re-check store state after awaiting the gateway so a concurrent settlement, late try, or refreshed
-      // card token never produces a stale open or expired-unpaid result.
-      if (current.paidId) return { outcome: "paid", ...currentFields, paymentId: current.paidId };
-      if ((current.notices ?? 0) !== (existing.notices ?? 0) ||
-          !sameTransactionList(transactionsOf(current), transactionsOf(existing))) return { outcome: "unknown" };
-      // Every try so far is unpaid. The shopper can still try again until the checkout ends, and a card form
-      // opened just before the end stays usable for a while after it.
       const at = seconds();
       if (at < current.expiresAt) return { outcome: "open", ...currentFields };
       if (at < settlesAt(current)) return { outcome: "unknown" };
@@ -759,9 +1240,19 @@ export function createAuthorizeNetPaymentPort(options: {
     }
   }
 
+  async function lookup(request: PaymentRequest): Promise<PaymentOutcome> {
+    return lookupWithMeter(request, getMeter());
+  }
+
   /** Resolves an already-stored attempt authoritatively instead of assuming it is still open. */
-  async function resolveExisting(request: PaymentRequest, existing: AuthorizeNetAttemptRecord): Promise<PaymentOutcome> {
-    if (existing.paidId || transactionsOf(existing).length > 0) return lookup(request);
+  async function resolveExisting(
+    request: PaymentRequest,
+    existing: AuthorizeNetAttemptRecord,
+    meter: SandboxCallMeter,
+  ): Promise<PaymentOutcome> {
+    if (existing.paidId || existing.overflow || transactionsOf(existing).length > 0) {
+      return lookupWithMeter(request, meter, existing);
+    }
     if (seconds() >= existing.expiresAt) return { outcome: "unknown" };
     return {
       outcome: "open",
@@ -773,17 +1264,18 @@ export function createAuthorizeNetPaymentPort(options: {
 
   return {
     async ensureSession(request) {
+      const meter = getMeter();
       assertUsd(request);
       assertValidAttemptId(request.attemptId);
-      const existing = read(request.attemptId);
+      const existing = readWith(meter, request.attemptId);
       if (existing) {
         refuseChanged(existing, request);
-        return resolveExisting(request, existing);
+        return resolveExisting(request, existing, meter);
       }
       if (!options.returnUrl || !options.cancelUrl) throw new AuthorizeNetError("invalid_return_url");
       if (!options.payPageUrl) throw new AuthorizeNetError("invalid_pay_page_url");
       const fingerprint = requestFingerprint(request);
-      const allocation = options.store.transaction<{ existing: AuthorizeNetAttemptRecord } | { shortRef: string }>(tx => {
+      const allocation = runTx<{ existing: AuthorizeNetAttemptRecord } | { shortRef: string }>(meter, tx => {
         const current = tx.read(request.attemptId);
         if (current) {
           refuseChanged(current, request);
@@ -824,10 +1316,11 @@ export function createAuthorizeNetPaymentPort(options: {
         tx.bindShortRef?.(allocated, request.attemptId);
         return { shortRef: allocated };
       });
-      if ("existing" in allocation) return resolveExisting(request, allocation.existing);
+      if ("existing" in allocation) return resolveExisting(request, allocation.existing, meter);
       const shortRef = allocation.shortRef;
+      if (!meter.canAdmit(3)) return { outcome: "unknown" };
       try {
-        const created = await options.gateway.createHostedPayment({
+        const created = await mintHostedPayment(meter, {
           attemptId: request.attemptId,
           siteId: options.siteId,
           shortRef,
@@ -841,7 +1334,7 @@ export function createAuthorizeNetPaymentPort(options: {
           ? request.paymentWindow.maxSeconds : request.paymentWindowSeconds);
         const sessionId = newPaySessionId(request.attemptId);
         let existed = false;
-        const saved = options.store.transaction(tx => {
+        const saved = runTx(meter, tx => {
           const current = tx.read(request.attemptId);
           if (current) {
             refuseChanged(current, request);
@@ -856,7 +1349,7 @@ export function createAuthorizeNetPaymentPort(options: {
             tx.bindShortRef?.(shortRef, request.attemptId);
           }
           const record: AuthorizeNetAttemptRecord = {
-            token: created.token, requestFingerprint: fingerprint, transactionId: null, createdAt, expiresAt,
+            token: created.token, requestFingerprint: fingerprint, version: 1, transactionId: null, createdAt, expiresAt,
             bindingRef: request.bindingRef, siteId: options.siteId, shortRef,
             amountMinor: request.total.minor, currency: request.total.currency,
             ...(request.pricing?.tax ? { taxMinor: request.pricing.tax.minor } : {}),
@@ -866,7 +1359,7 @@ export function createAuthorizeNetPaymentPort(options: {
           tx.write(request.attemptId, record);
           return record;
         });
-        if (existed) return resolveExisting(request, saved);
+        if (existed) return resolveExisting(request, saved, meter);
         return {
           outcome: "open",
           attemptId: request.attemptId,
@@ -889,9 +1382,10 @@ export function createAuthorizeNetPaymentPort(options: {
     lookup,
     checkLateTry,
     async payPage(sessionId) {
+      const meter = getMeter();
       const attemptId = payPageAttemptId(sessionId);
       if (!attemptId) return { action: "not_found" };
-      const record = read(attemptId);
+      const record = readWith(meter, attemptId);
       if (!record?.sessionId || !sameText(record.sessionId, sessionId) || record.siteId !== options.siteId ||
           !record.returnUrl || !record.cancelUrl || !record.amountMinor || record.currency !== "USD") {
         return { action: "not_found" };
@@ -899,35 +1393,47 @@ export function createAuthorizeNetPaymentPort(options: {
       const total = savedTotal(record);
       const back = { action: "redirect" as const, url: record.returnUrl };
       const ended = { action: "redirect" as const, url: record.cancelUrl };
-      // Only a checkout with no try, or only unpaid tries, gets a card form. Paid or still being decided goes
-      // back to the store, where Commerce shows the result; so does a checkout that has ended. The end is
-      // checked again after every provider call, so a visit that crosses it never gets a token.
-      if (record.paidId) return back;
+      if (record.paidId || record.overflow) return back;
       if (seconds() >= record.expiresAt) return ended;
       let latest = record;
       const seenTries = transactionsOf(record), seenNotices = record.notices ?? 0;
-      // A notice that landed while this visit was waiting on Authorize.net. The count catches a notice
-      // even when later notices rotate the bounded try list back to the ids this visit read.
-      const noticed = (value: AuthorizeNetAttemptRecord) => (value.notices ?? 0) !== seenNotices || transactionsOf(value).some(id => !seenTries.includes(id));
+      const noticed = (value: AuthorizeNetAttemptRecord) =>
+        (value.notices ?? 0) !== seenNotices || transactionsOf(value).some(id => !seenTries.includes(id));
+
       if (seenTries.length > 0) {
-        let result;
-        try { result = await tries(attemptId, record, total); }
-        catch { return back; }
-        if ("paid" in result) await settle(attemptId, result.paid, result.read);
-        if (!("unpaid" in result)) return back;
-        // A payment notice can land while earlier tries are being read.
-        const current = read(attemptId);
+        const inspected = new Set<string>();
+        let evalRes: TriesEvaluation;
+        try {
+          evalRes = await evaluateTries(attemptId, record, total, meter, payPagePostReserve, inspected);
+        } catch {
+          return back;
+        }
+        if (evalRes.paid.length > 0) {
+          await settle(attemptId, evalRes.paid, evalRes.dispositions, inspected, meter, payPagePostReserve, hostMetered ? 4 : 0);
+          return back;
+        }
+        const commitRes = commitEvaluation(meter, attemptId, { dispositions: evalRes.dispositions });
+        const current = commitRes.record;
         if (!current?.sessionId || !sameText(current.sessionId, sessionId)) return { action: "not_found" };
-        if (current.paidId || noticed(current) || !sameTransactionList(transactionsOf(current), seenTries)) return back;
+        if (current.paidId || current.overflow || noticed(current) || !sameTransactionList(transactionsOf(current), seenTries)) {
+          return back;
+        }
+        const gate = checkDeterministicUnpaid(current, evalRes);
+        if (gate.state !== "unpaid") return back;
         if (seconds() >= current.expiresAt) return ended;
         latest = current;
       }
-      // One live card form per checkout: its token is handed out until Authorize.net stops showing it.
-      const usable = (value: AuthorizeNetAttemptRecord) => seconds() - (value.tokenAt ?? value.createdAt) < AUTHORIZE_NET_FORM_TOKEN_SECONDS;
+
+      const usable = (value: AuthorizeNetAttemptRecord) =>
+        seconds() - (value.tokenAt ?? value.createdAt) < AUTHORIZE_NET_FORM_TOKEN_SECONDS;
       if (usable(latest)) return { action: "post", hostedUrl: options.hostedUrl, token: latest.token };
+
+      const mintVersion = recordVersion(latest);
+      const mintTokenAt = latest.tokenAt ?? latest.createdAt;
+      if (!meter.canAdmit(payPageMintTailReserve)) return ended;
       let created;
       try {
-        created = await options.gateway.createHostedPayment({
+        created = await mintHostedPayment(meter, {
           attemptId, siteId: options.siteId, shortRef: latest.shortRef, total, ...(latest.taxMinor ? { tax: latest.taxMinor } : {}),
           returnUrl: latest.returnUrl ?? record.returnUrl, cancelUrl: latest.cancelUrl ?? record.cancelUrl,
         });
@@ -935,17 +1441,24 @@ export function createAuthorizeNetPaymentPort(options: {
         return ended;
       }
       const tokenAt = seconds();
-      // A token minted after the end is never stored or shown.
       if (tokenAt >= latest.expiresAt) return ended;
-      // Two visits can mint at once. The first to store its token wins and both get it; the other token is never shown.
-      const shown = options.store.transaction(tx => {
+
+      const shown = runTx(meter, tx => {
         const current = tx.read(attemptId);
         if (!current || current.sessionId !== record.sessionId) return null;
-        if (current.paidId || noticed(current) || !sameTransactionList(transactionsOf(current), transactionsOf(latest))) return back;
-        if ((current.tokenAt ?? current.createdAt) !== (latest.tokenAt ?? latest.createdAt)) {
+        if (current.paidId || current.overflow || noticed(current) || !sameTransactionList(transactionsOf(current), seenTries)) {
+          return back;
+        }
+        if ((current.tokenAt ?? current.createdAt) !== mintTokenAt) {
+          // Concurrent token mint or unrelated mutation: verify no blocking disposition arrived before returning token.
+          const currentGate = checkDeterministicUnpaid(current, {
+            pending: false, held: false, legacyHold: false, budgetYielded: false,
+          });
+          if (currentGate.state !== "unpaid" && transactionsOf(current).length > 0) return back;
           return usable(current) ? current.token : null;
         }
-        tx.write(attemptId, { ...current, token: created.token, tokenAt });
+        if (recordVersion(current) !== mintVersion) return back;
+        tx.write(attemptId, { ...current, token: created.token, tokenAt, version: recordVersion(current) + 1 });
         return created.token;
       });
       if (shown === null) return ended;
@@ -953,28 +1466,184 @@ export function createAuthorizeNetPaymentPort(options: {
       return { action: "post", hostedUrl: options.hostedUrl, token: shown };
     },
     openTries,
-    async recheck(attemptId) {
-      for (const id of openTries(attemptId)) await checkLateTry(attemptId, id).catch(() => {});
-      return openTries(attemptId).length === 0;
+    async recheck(attemptId, recheckOptions) {
+      const meter = getMeter();
+      const record = readWith(meter, attemptId);
+      if (!record) return true;
+      let afterNotify: AuthorizeNetAttemptRecord | null = record;
+      if (record.pendingPaidTwice?.length) {
+        const acked = await deliverPendingPaidTwice(attemptId, meter, record, recheckNotifyTailReserve).catch(() => false);
+        if (acked && meter.canAdmit(1)) afterNotify = readWith(meter, attemptId);
+      }
+      if (!afterNotify) return true;
+      const open = authorizeNetOpenTries(afterNotify);
+      if (open.length === 0) {
+        return (afterNotify.pendingPaidTwice?.length ?? 0) === 0;
+      }
+      if (!afterNotify.amountMinor) return false;
+      const total = savedTotal(afterNotify);
+      const identity = await recordInvoiceReference(options.siteId, attemptId, afterNotify);
+
+      // Fair round-robin ordering starting after `recheckCursor`.
+      const cursorIdx = afterNotify.recheckCursor ? open.indexOf(afterNotify.recheckCursor) : -1;
+      const ordered = cursorIdx >= 0
+        ? [...open.slice(cursorIdx + 1), ...open.slice(0, cursorIdx + 1)]
+        : open;
+      const maxReads = recheckOptions?.maxReads ?? ordered.length;
+      const paid: string[] = [];
+      const dispositions: Record<string, AuthorizeNetTerminalDisposition> = {};
+      let readsDone = 0;
+      let lastCursor: string | undefined;
+
+      for (const id of ordered) {
+        if (readsDone >= maxReads) break;
+        if (!meter.canAdmit(1 + recheckPostReserve)) break;
+        readsDone += 1;
+        lastCursor = id;
+        let transaction: AuthorizeNetTransaction;
+        try {
+          transaction = await fetchTransaction(meter, id);
+        } catch (error) {
+          if (error instanceof AuthorizeNetError && error.message === "sandbox_budget_exhausted") break;
+          continue;
+        }
+        const verdict = await classifyFetchedTransaction(transaction, identity, total);
+        if (verdict.kind === "paid") paid.push(verdict.id);
+        else if (verdict.kind === "terminal") dispositions[id] = verdict.disposition;
+      }
+
+      let latest: AuthorizeNetAttemptRecord | null = afterNotify;
+      if (paid.length > 0 || Object.keys(dispositions).length > 0 || lastCursor !== undefined) {
+        latest = commitEvaluation(meter, attemptId, {
+          paid,
+          dispositions,
+          ...(lastCursor !== undefined ? { recheckCursor: lastCursor } : {}),
+        }).record;
+      }
+      if (latest?.pendingPaidTwice?.length) {
+        const acked = await deliverPendingPaidTwice(attemptId, meter, latest, recheckNotifyTailReserve).catch(() => false);
+        if (acked && meter.canAdmit(1)) latest = readWith(meter, attemptId);
+      }
+      return !latest || (authorizeNetOpenTries(latest).length === 0 && (latest.pendingPaidTwice?.length ?? 0) === 0);
+    },
+    async repairLegacySettled(attemptId, repairOptions) {
+      const meter = getMeter();
+      const record = readWith(meter, attemptId);
+      if (!record || !record.amountMinor) return { repaired: 0, remaining: 0 };
+      const untyped = (record.settled ?? []).filter(id =>
+        id !== record.paidId &&
+        !record.alsoPaid?.includes(id) &&
+        !record.dispositions?.[id],
+      );
+      if (untyped.length === 0) return { repaired: 0, remaining: 0 };
+      const total = savedTotal(record);
+      const identity = await recordInvoiceReference(options.siteId, attemptId, record);
+      const maxReads = repairOptions?.maxReads ?? untyped.length;
+      const paid: string[] = [];
+      const dispositions: Record<string, AuthorizeNetTerminalDisposition> = {};
+      const clearLegacySettled = new Set<string>();
+      let readsDone = 0;
+
+      for (const id of untyped) {
+        if (readsDone >= maxReads) break;
+        if (!meter.canAdmit(1 + recheckPostReserve)) break;
+        readsDone += 1;
+        let transaction: AuthorizeNetTransaction;
+        try {
+          transaction = await fetchTransaction(meter, id);
+        } catch (error) {
+          if (error instanceof AuthorizeNetError && error.message === "sandbox_budget_exhausted") break;
+          continue;
+        }
+        const verdict = await classifyFetchedTransaction(transaction, identity, total);
+        if (verdict.kind === "paid") {
+          paid.push(verdict.id);
+        } else if (verdict.kind === "terminal") {
+          dispositions[id] = verdict.disposition;
+        } else {
+          // Unknown / interim partial: clear from legacy settled so it re-enters normal open recheck.
+          clearLegacySettled.add(id);
+        }
+      }
+      const repairedCount = paid.length + Object.keys(dispositions).length + clearLegacySettled.size;
+      if (repairedCount > 0) {
+        const committed = commitEvaluation(meter, attemptId, { paid, dispositions, clearLegacySettled });
+        if (committed.record?.pendingPaidTwice?.length) {
+          await deliverPendingPaidTwice(attemptId, meter, committed.record).catch(() => false);
+        }
+      }
+      return { repaired: repairedCount, remaining: untyped.length - repairedCount };
     },
     recordTransaction(attemptId, transactionId) {
       assertValidAttemptId(attemptId);
       if (!/^[0-9]+$/.test(transactionId)) throw new AuthorizeNetError("invalid_transaction_id");
+      let overflowed = false;
       options.store.transaction(tx => {
         const current = tx.read(attemptId);
         if (!current) return;
-        const resolved = (id: string) =>
-          id === current.paidId || Boolean(current.alsoPaid?.includes(id)) || Boolean(current.settled?.includes(id));
-        // Keep the latest tries in arrival order; when full, evict oldest already-resolved tries
-        // before dropping any unread/unsettled try. A proven paid try is also kept apart in paidId.
-        const ids = transactionsOf(current).filter(id => id !== transactionId);
-        ids.push(transactionId);
-        while (ids.length > AUTHORIZE_NET_TRANSACTIONS_PER_ATTEMPT) {
-          const resolvedIndex = ids.findIndex(resolved);
-          ids.splice(resolvedIndex >= 0 ? resolvedIndex : 0, 1);
+        const nextNotices = (current.notices ?? 0) + 1;
+        const nextVersion = recordVersion(current) + 1;
+        const existingIds = transactionsOf(current);
+        const isEvictableResolved = (id: string) => {
+          if (id === current.paidId) return true;
+          if (current.alsoPaid?.includes(id)) return !current.pendingPaidTwice?.includes(id);
+          const disp = current.dispositions?.[id];
+          // On unpaid attempts, only definitive `unpaid` may be evicted; partial/nonpayment/mismatch and
+          // untyped legacy `settled[]` entries are blocking holds that fail closed without eviction.
+          if (!current.paidId) return disp?.kind === "unpaid";
+          return Boolean(disp) || Boolean(current.settled?.includes(id));
+        };
+
+        if (existingIds.includes(transactionId)) {
+          const ids = existingIds.filter(id => id !== transactionId);
+          ids.push(transactionId);
+          tx.write(attemptId, {
+            ...current,
+            transactionId: ids.at(-1) ?? transactionId,
+            transactionIds: ids,
+            notices: nextNotices,
+            version: nextVersion,
+          });
+          return;
         }
-        tx.write(attemptId, { ...current, transactionId: ids.at(-1) ?? transactionId, transactionIds: ids, notices: (current.notices ?? 0) + 1 });
+
+        if (existingIds.length >= AUTHORIZE_NET_TRANSACTIONS_PER_ATTEMPT && isEvictableResolved(transactionId)) {
+          // Replay of an already-resolved transaction must never evict an unresolved try.
+          tx.write(attemptId, {
+            ...current,
+            notices: nextNotices,
+            version: nextVersion,
+          });
+          return;
+        }
+
+        const ids = [...existingIds, transactionId];
+        if (ids.length > AUTHORIZE_NET_TRANSACTIONS_PER_ATTEMPT) {
+          const resolvedIndex = ids.findIndex((id, idx) => idx < ids.length - 1 && isEvictableResolved(id));
+          if (resolvedIndex >= 0) {
+            ids.splice(resolvedIndex, 1);
+          } else {
+            // All 20 slots are unresolved or pending notification: fail closed without silent eviction.
+            ids.pop();
+            overflowed = true;
+            tx.write(attemptId, {
+              ...current,
+              overflow: true,
+              notices: nextNotices,
+              version: nextVersion,
+            });
+            return;
+          }
+        }
+        tx.write(attemptId, {
+          ...current,
+          transactionId: ids.at(-1) ?? transactionId,
+          transactionIds: ids,
+          notices: nextNotices,
+          version: nextVersion,
+        });
       });
+      if (overflowed) throw new AuthorizeNetError("transaction_overflow");
     },
   };
 }

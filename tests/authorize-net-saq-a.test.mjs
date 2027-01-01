@@ -435,19 +435,26 @@ test("a return redirect alone never marks a checkout paid; only a verified notic
 
   // A verified notice only names the try; the server-side lookup decides, and a declined or pending try is not paid.
   const genuine = await signed(notice);
-  transaction = { ...transaction, responseCode: 2, transactionStatus: "declined" };
+  transaction = { ...transaction, responseCode: 2, transactionStatus: "declined", settleAmount: "0.00" };
   await handle(genuine.payload, genuine.upper, "n-paid");
   assert.deepEqual(recorded, ["123"]);
   assert.equal((await port.lookup(payment)).outcome, "open");
   assert.equal(lookups, 1);
-  transaction = { ...transaction, responseCode: 1, transactionStatus: "authorizedPendingCapture" };
+  // A declined try is terminal, so subsequent updates arrive as distinct transaction IDs.
+  transaction = { ...transaction, transId: "124", responseCode: 1, transactionStatus: "authorizedPendingCapture", settleAmount: "0.00" };
+  port.recordTransaction(payment.attemptId, "124");
   assert.deepEqual(await port.lookup(payment), { outcome: "unknown" });
-  transaction = { ...transaction, transactionStatus: "settledSuccessfully", authAmount: "1.00", settleAmount: "1.00" };
+  // Pending 124 resolves to declined; a mismatched 125 then refuses deterministically.
+  transaction = { ...transaction, transId: "124", responseCode: 2, transactionStatus: "declined", settleAmount: "0.00" };
+  assert.equal((await port.lookup(payment)).outcome, "open");
+  transaction = { ...transaction, transId: "125", responseCode: 1, transactionStatus: "settledSuccessfully", authAmount: "1.00", settleAmount: "1.00" };
+  port.recordTransaction(payment.attemptId, "125");
   await assert.rejects(port.lookup(payment), /amount_or_currency_mismatch/);
   assert.equal(records.get(payment.attemptId).paidId, undefined);
-  transaction = { ...transaction, authAmount: "12.00", settleAmount: "12.00" };
+  transaction = { ...transaction, transId: "126", authAmount: "12.00", settleAmount: "12.00" };
+  port.recordTransaction(payment.attemptId, "126");
   const paid = await port.lookup(payment);
   assert.equal(paid.outcome, "paid");
-  assert.equal(paid.paymentId, "123");
-  assert.equal(records.get(payment.attemptId).paidId, "123");
+  assert.equal(paid.paymentId, "126");
+  assert.equal(records.get(payment.attemptId).paidId, "126");
 });

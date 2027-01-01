@@ -351,8 +351,11 @@ export function createAnetService(options: CoreOptions & {
     return { matches, complete, at, cut, ...(next > start ? { next } : {}) };
   }
 
-  const fits = ({ responseCode, settleAmountMinor, authAmountMinor }: AuthorizeNetTransaction) =>
-    responseCode === 1 && (settleAmountMinor ?? 0) > 0 && settleAmountMinor! <= (authAmountMinor ?? 0);
+  const fits = ({ responseCode, settleAmountMinor, authAmountMinor, currency }: AuthorizeNetTransaction) =>
+    currency === "USD" && responseCode === 1 &&
+    typeof authAmountMinor === "number" && Number.isSafeInteger(authAmountMinor) && authAmountMinor > 0 &&
+    typeof settleAmountMinor === "number" && Number.isSafeInteger(settleAmountMinor) && settleAmountMinor > 0 &&
+    settleAmountMinor <= authAmountMinor;
   /** Only a payment that was taken can be disputed. A dispute can also be a transaction of its own, which names the payment. */
   const wasTaken = (tx: AuthorizeNetTransaction) => isDisp(tx) && !tx.refTransId && fits(tx);
   /** What one payment proves. `amountMinor` is what was really taken. */
@@ -365,7 +368,10 @@ export function createAnetService(options: CoreOptions & {
     let outcome: string;
     try {
       outcome = transactionOutcome(tx, { minor: String(row.amountMinor), currency: "USD" });
-    } catch { outcome = "partial"; }
+    } catch (error) {
+      if (!(error instanceof AuthorizeNetError) || error.message !== "amount_or_currency_mismatch") throw error;
+      outcome = "partial";
+    }
     // Another amount than was asked for is still money taken, if the two amounts Authorize.net gives fit each other.
     const paid = outcome === "paid" || (outcome === "partial" && CAPTURED.includes(status) && fits(tx));
     return as(paid ? "paid" : "unclear");

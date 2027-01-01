@@ -153,7 +153,7 @@ test("transaction lookup is authoritative and unknown is distinct from unpaid", 
   }, { minor: "1200", currency: "USD" });
   const unpaid = transactionOutcome({
     id: "124", responseCode: 2, status: "declined",
-    amountMinor: 1200, authAmountMinor: 1200, settleAmountMinor: 1200,
+    amountMinor: 1200, authAmountMinor: 1200, settleAmountMinor: 0,
     currency: "USD", invoiceNumber: "attempt-one", refId: null,
   }, { minor: "1200", currency: "USD" });
   const pending = transactionOutcome({
@@ -180,12 +180,22 @@ test("transaction details distinguish an omitted settlement amount from an unrea
     transport: { request: async () => ({ messages: { resultCode: "Ok" }, transaction: details }) },
   });
   const total = { minor: "1200", currency: "USD" };
-  for (const settleAmount of [null, "not-a-number", "12.001", "12.0001", "12.00000", "90071992547409.92"]) {
+  for (const settleAmount of ["not-a-number", "12.001", "12.0001", "12.00000", "90071992547409.92"]) {
     details = { ...transaction, settleAmount };
     await assert.rejects(gateway.getTransaction("123"), /invalid_provider_response/);
   }
   details = transaction;
   assert.equal(transactionOutcome(await gateway.getTransaction("123"), total), "paid");
+  // D5: explicit JSON settleAmount: null behaves identically to omitted settleAmount.
+  details = { ...transaction, settleAmount: null };
+  assert.equal(transactionOutcome(await gateway.getTransaction("123"), total), "paid");
+  details = { ...transaction, transactionStatus: "settledSuccessfully", settleAmount: null };
+  assert.equal(transactionOutcome(await gateway.getTransaction("123"), total), "unknown");
+  // D2: explicit JSON authAmount: null maps to incomplete amount_or_currency_mismatch.
+  details = { ...transaction, authAmount: null };
+  const incompleteAuthTx = await gateway.getTransaction("123");
+  assert.equal(incompleteAuthTx.authAmountMinor, null);
+  assert.throws(() => transactionOutcome(incompleteAuthTx, total), err => err.message === "amount_or_currency_mismatch" && err.provenance === "incomplete");
   details = { ...transaction, settleAmount: "11.00" };
   const partial = await gateway.getTransaction("123");
   assert.equal(transactionOutcome(partial, total), "partial");
@@ -211,7 +221,9 @@ test("refunds, voids, and partial captures are not payments, and amounts stay in
   assert.equal(decide({ status: "refundPendingSettlement" }), "nonpayment");
   assert.equal(decide({ status: "refundSettledSuccessfully" }), "nonpayment");
   assert.equal(decide({ transactionType: "voidTransaction", status: "capturedPendingSettlement", refTransId: "122" }), "nonpayment");
-  assert.equal(decide({ status: "voided" }), "unpaid");
+  assert.equal(decide({ status: "voided", settleAmountMinor: 0 }), "unpaid");
+  // Contradictory positive settlement on a voided sale is quarantined as unknown.
+  assert.equal(decide({ status: "voided" }), "unknown");
   // A refund for less than the checkout is in bounds and still not a payment. A larger one is refused.
   assert.equal(decide({
     transactionType: "refundTransaction", status: "refundSettledSuccessfully",
@@ -226,7 +238,7 @@ test("refunds, voids, and partial captures are not payments, and amounts stay in
   }), "partial");
   assert.equal(decide({ settleAmountMinor: null, status: "capturedPendingSettlement" }), "paid");
   assert.throws(() => decide({ settleAmountMinor: 2000 }), /amount_or_currency_mismatch/);
-  assert.throws(() => decide({ settleAmountMinor: 0 }), /amount_or_currency_mismatch/);
+  assert.equal(decide({ settleAmountMinor: 0 }), "unknown");
   assert.throws(() => decide({ authAmountMinor: 0, amountMinor: 0, settleAmountMinor: null }), /amount_or_currency_mismatch/);
   for (const minor of ["", "0", "00", "01200", "12.00", "1e3", "-1200", "9007199254740993"]) {
     assert.throws(() => decide({}, minor), /amount_or_currency_mismatch/, minor);
@@ -420,27 +432,35 @@ test("wired payment port persists hosted session and reports authoritative paid,
   assert.equal((await port.lookup(payment)).outcome, "paid");
   assert.equal(records.get(payment.attemptId).paidId, "123");
   // Paid is absorbing: once Authorize.net proved it, the checkout stays paid without asking again.
-  response = { ...response, transId: "123", responseCode: 2, transactionStatus: "declined" };
+  response = { ...response, transId: "123", responseCode: 2, transactionStatus: "declined", settleAmount: "0.00" };
   assert.equal((await port.lookup(payment)).paymentId, "123");
-  // The rest of this test reads one try in each state, as a checkout not yet proven paid.
+  // The rest of this test reads distinct tries on a checkout not yet proven paid.
   delete records.get(payment.attemptId).paidId;
+  delete records.get(payment.attemptId).dispositions;
+  delete records.get(payment.attemptId).settled;
   records.get(payment.attemptId).transactionId = "123";
+  records.get(payment.attemptId).transactionIds = ["123"];
   // A declined shopper can still try again until the checkout ends.
   assert.equal((await port.lookup(payment)).outcome, "open");
   clock += 1861_000;
   assert.deepEqual(await port.lookup(payment), { outcome: "unknown" });
   clock += 300_000;
   assert.equal((await port.lookup(payment)).outcome, "expired-unpaid");
-  response = { ...response, transId: "123", responseCode: 1, transactionStatus: "pendingSettlement" };
-  records.get(payment.attemptId).transactionId = "123";
+  response = { ...response, transId: "124", responseCode: 1, transactionStatus: "pendingSettlement", settleAmount: "12.00" };
+  port.recordTransaction(payment.attemptId, "124");
   assert.equal((await port.lookup(payment)).outcome, "unknown");
-  response = { ...response, transId: "123", authAmount: "9.00", settleAmount: "9.00" };
-  records.get(payment.attemptId).transactionId = "123";
+  response = { ...response, transId: "125", authAmount: "9.00", settleAmount: "9.00" };
+  port.recordTransaction(payment.attemptId, "125");
+  assert.equal((await port.lookup(payment)).outcome, "unknown"); // pending 124 still prevents refusal
+  // Clearing open 124 lets verified semantic mismatch 125 refuse deterministically.
+  response = { ...response, transId: "124", responseCode: 2, transactionStatus: "declined", settleAmount: "0.00" };
   await assert.rejects(port.lookup(payment), /amount_or_currency_mismatch/);
   await assert.rejects(port.ensureSession({ ...payment, total: { currency: "USD", minor: "1300" } }), /attempt_mismatch/);
-  response = { transId: "123", responseCode: 1, transactionStatus: "settledSuccessfully", authAmount: "12.00", settleAmount: "12.00", order: { invoiceNumber: "other-att" } };
-  records.get(payment.attemptId).transactionId = "123";
-  await assert.rejects(port.lookup(payment), /identity_mismatch/);
+  const otherIdentityAttempt = { ...payment, attemptId: "attempt-id-mismatch" };
+  await port.ensureSession(otherIdentityAttempt);
+  response = { transId: "126", responseCode: 1, transactionStatus: "settledSuccessfully", authAmount: "12.00", settleAmount: "12.00", order: { invoiceNumber: "other-att" } };
+  port.recordTransaction(otherIdentityAttempt.attemptId, "126");
+  await assert.rejects(port.lookup(otherIdentityAttempt), /identity_mismatch/);
 });
 
 test("wired creation remains unknown after a lost response and can recover durably", async () => {
@@ -548,7 +568,7 @@ test("a paid transaction stays paid when a declined try's notice for the same ch
   const identity = await buildAuthorizeNetInvoiceReference(siteId, payment.attemptId);
   const transactions = {
     111: { transId: "111", responseCode: 1, transactionStatus: "settledSuccessfully", authAmount: "12.00", settleAmount: "12.00", order: { invoiceNumber: identity } },
-    222: { transId: "222", responseCode: 2, transactionStatus: "declined", authAmount: "12.00", settleAmount: "12.00", order: { invoiceNumber: identity } },
+    222: { transId: "222", responseCode: 2, transactionStatus: "declined", authAmount: "12.00", settleAmount: "0.00", order: { invoiceNumber: identity } },
   };
   const gateway = createAuthorizeNetGateway({
     ...credentials,
@@ -577,7 +597,7 @@ test("a checkout reads unpaid only when every notified try is unpaid, and a try 
   const records = new Map();
   let clock = 1_800_000_000_000;
   const identity = await buildAuthorizeNetInvoiceReference(siteId, payment.attemptId);
-  const declined = id => ({ transId: id, responseCode: 2, transactionStatus: "declined", authAmount: "12.00", settleAmount: "12.00", order: { invoiceNumber: identity } });
+  const declined = id => ({ transId: id, responseCode: 2, transactionStatus: "declined", authAmount: "12.00", settleAmount: "0.00", order: { invoiceNumber: identity } });
   const transactions = { 301: declined("301"), 302: declined("302"),
     303: { transId: "303", responseCode: 1, transactionStatus: "pendingSettlement", authAmount: "12.00", settleAmount: "12.00", order: { invoiceNumber: identity } } };
   const looked = [];
@@ -609,7 +629,8 @@ test("a checkout reads unpaid only when every notified try is unpaid, and a try 
   assert.equal((await port.lookup(payment)).outcome, "expired-unpaid");
   port.recordTransaction(payment.attemptId, "303");
   assert.deepEqual(await port.lookup(payment), { outcome: "unknown" });
-  assert.deepEqual(looked, ["301", "302", "301", "302", "301", "302", "303"]);
+  // Terminal unpaid dispositions (301, 302) are never refetched across subsequent lookups.
+  assert.deepEqual(looked, ["301", "302", "303"]);
 });
 
 test("a try that can't be read now doesn't hide a later paid one, and the kept tries stay bounded", async () => {
@@ -643,7 +664,10 @@ test("a try that can't be read now doesn't hide a later paid one, and the kept t
   assert.equal(outcome.outcome, "paid");
   assert.equal(outcome.paymentId, "402");
 
-  for (let id = 500; id < 530; id++) port.recordTransaction(payment.attemptId, String(id));
+  for (let id = 500; id < 530; id++) {
+    port.recordTransaction(payment.attemptId, String(id));
+    if ((id - 499) % 10 === 0) await port.recheck(payment.attemptId);
+  }
   const kept = records.get(payment.attemptId);
   assert.equal(kept.transactionIds.length, AUTHORIZE_NET_TRANSACTIONS_PER_ATTEMPT);
   assert.equal(kept.transactionIds.at(-1), "529");
@@ -654,7 +678,7 @@ test("a try that can't be read now doesn't hide a later paid one, and the kept t
   assert.equal((await port.lookup(payment)).paymentId, "402");
   assert.equal(reads, 0);
   // A record whose latest try sits outside a full list still reads at most the limit.
-  const { paidId, ...unproven } = kept;
+  const { paidId, alsoPaid: _alsoPaid, settled: _settled, dispositions: _dispositions, ...unproven } = kept;
   assert.equal(paidId, "402");
   records.set(payment.attemptId, { ...unproven, transactionId: "999" });
   reads = 0;
@@ -747,17 +771,18 @@ test("the pay page sends a paid, undecided or ended checkout back to the store a
   const { state, port, transactions } = payPageHarness();
   const { session } = await port.ensureSession(payment);
   port.recordTransaction(payment.attemptId, "601");
-  transactions[601] = { responseCode: 2, transactionStatus: "declined" };
+  transactions[601] = { responseCode: 2, transactionStatus: "declined", settleAmount: "0.00" };
   assert.deepEqual(await port.payPage(session.sessionId), post("token-1"));
-  transactions[601] = { responseCode: 4, transactionStatus: "FDSPendingReview" };
+  port.recordTransaction(payment.attemptId, "602");
+  transactions[602] = { responseCode: 4, transactionStatus: "FDSPendingReview", settleAmount: "0.00" };
   assert.deepEqual(await port.payPage(session.sessionId), { action: "redirect", url: "https://store.example/checkout/success" });
-  delete transactions[601];
+  delete transactions[602];
   assert.deepEqual(await port.payPage(session.sessionId), { action: "redirect", url: "https://store.example/checkout/success" });
-  transactions[601] = { responseCode: 1, transactionStatus: "capturedPendingSettlement" };
+  transactions[602] = { responseCode: 1, transactionStatus: "capturedPendingSettlement" };
   assert.deepEqual(await port.payPage(session.sessionId), { action: "redirect", url: "https://store.example/checkout/success" });
   // Once proven paid it stays paid: a later visit, even after the checkout ended, goes to the store's result page
   // without asking Authorize.net again.
-  transactions[601] = { responseCode: 2, transactionStatus: "declined" };
+  transactions[602] = { responseCode: 2, transactionStatus: "declined", settleAmount: "0.00" };
   state.clock += 1860_000;
   state.calls = 0;
   assert.deepEqual(await port.payPage(session.sessionId), { action: "redirect", url: "https://store.example/checkout/success" });
@@ -776,7 +801,7 @@ test("unpaid is final only after the last card form can no longer be used, and a
   const { state, port, transactions } = payPageHarness();
   const { session } = await port.ensureSession(payment);
   port.recordTransaction(payment.attemptId, "701");
-  transactions[701] = { responseCode: 2, transactionStatus: "declined" };
+  transactions[701] = { responseCode: 2, transactionStatus: "declined", settleAmount: "0.00" };
   // A token minted 10 seconds before the checkout ends can be used for 15 minutes after that.
   state.clock += 1850_000;
   assert.deepEqual(await port.payPage(session.sessionId), post("token-2"));
@@ -788,7 +813,9 @@ test("unpaid is final only after the last card form can no longer be used, and a
   state.clock += 1_000;
   assert.equal((await port.lookup(payment)).outcome, "expired-unpaid");
   for (const status of ["FDSPendingReview", "FDSAuthorizedPendingReview"]) {
-    transactions[701] = { responseCode: 4, transactionStatus: status };
+    const holdId = status === "FDSPendingReview" ? "702" : "703";
+    port.recordTransaction(payment.attemptId, holdId);
+    transactions[holdId] = { responseCode: 4, transactionStatus: status, settleAmount: "0.00" };
     assert.deepEqual(await port.lookup(payment), { outcome: "unknown" }, status);
   }
 });
@@ -870,7 +897,7 @@ test("a checkout stored before the pay page keeps its session and still reconcil
   const records = new Map([[payment.attemptId, structuredClone(preChangeRecord)]]);
   const identity = await buildAuthorizeNetInvoiceReference(siteId, payment.attemptId);
   let calls = 0;
-  let status = { responseCode: 2, transactionStatus: "declined" };
+  let status = { responseCode: 2, transactionStatus: "declined", settleAmount: "0.00" };
   const port = createAuthorizeNetPaymentPort({
     gateway: createAuthorizeNetGateway({ ...credentials, transport: { request: async body => {
       calls += 1;
@@ -893,14 +920,16 @@ test("a checkout stored before the pay page keeps its session and still reconcil
   assert.deepEqual(await port.lookup(payment), { outcome: "open", attemptId: payment.attemptId, total: payment.total, session: legacySession });
   port.recordTransaction(payment.attemptId, "124");
   status = { responseCode: 1, transactionStatus: "capturedPendingSettlement" };
-  assert.deepEqual(await port.lookup(payment), { outcome: "paid", attemptId: payment.attemptId, total: payment.total, session: legacySession, paymentId: "123" });
+  assert.deepEqual(await port.lookup(payment), { outcome: "paid", attemptId: payment.attemptId, total: payment.total, session: legacySession, paymentId: "124" });
   assert.deepEqual(await port.payPage(`${"0".repeat(32)}.${payment.attemptId}`), { action: "not_found" });
-  // Both tries read as paid here, so the record keeps the first and notes the second as paid twice. The one
-  // notice since the upgrade starts the record's notice count.
-  assert.deepEqual(records.get(payment.attemptId), { ...preChangeRecord, transactionId: "124", transactionIds: ["123", "124"], paidId: "123", alsoPaid: ["124"], notices: 1 });
-  // ensureSession resolves the stored transaction authoritatively (1), then one lookup reads 123 (1) and the
-  // next reads both tries (2).
-  assert.equal(calls, 4);
+  // 123 was persisted terminal unpaid, 124 settled paid.
+  const savedAfter = records.get(payment.attemptId);
+  assert.equal(savedAfter.paidId, "124");
+  assert.equal(savedAfter.alsoPaid, undefined);
+  assert.deepEqual(savedAfter.dispositions, { "123": { kind: "unpaid" } });
+  assert.deepEqual(savedAfter.settled, ["123"]);
+  assert.equal(savedAfter.notices, 1);
+  assert.equal(calls, 2);
 });
 
 test("ensureSession resolves stored Authorize.Net attempts authoritatively across paid, expired, and late-paid states", async () => {
@@ -925,7 +954,7 @@ test("ensureSession resolves stored Authorize.Net attempts authoritatively acros
 
   // Late paid transaction arriving even after expiry/settle resolves authoritatively as paid on ensureSession.
   port.recordTransaction(payment.attemptId, "911");
-  transactions[911] = { responseCode: 1, transactionStatus: "settledSuccessfully" };
+  transactions[911] = { responseCode: 1, transactionStatus: "settledSuccessfully", settleAmount: "12.00" };
   const paid = await port.ensureSession(payment);
   assert.equal(paid.outcome, "paid");
   assert.equal(paid.paymentId, "911");

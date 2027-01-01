@@ -24,11 +24,17 @@ import {
 } from "../checkout/playground.js";
 import { createStripeOnboarding } from "../stripe/onboarding.js";
 import {
+  AUTHORIZE_NET_SANDBOX_CALL_LIMIT,
   authorizeNetEndpoints,
+  authorizeNetOpenTries,
   authorizeNetStoreTag,
+  createAuthorizeNetFetchTransport,
   createAuthorizeNetGateway,
   createAuthorizeNetPaymentPort,
+  createSandboxCallMeter,
   parseAuthorizeNetInvoiceReference,
+  type AuthorizeNetAttemptRecord,
+  type SandboxCallMeter,
 } from "../authorize-net/checkout.js";
 import { AuthorizeNetWebhookError, createAuthorizeNetWebhookHandler } from "../authorize-net/webhook.js";
 import type { PaymentOutcome, PaymentRequest } from "../commerce/checkout-port.js";
@@ -106,8 +112,7 @@ export class PaymentConnection extends DurableObject<Env> {
       },
     };
   }
-  private connection() {
-    const sql = this.ctx.storage.sql;
+  private connection(sql: SqlStorage = this.ctx.storage.sql) {
     return createConnectionService({
       mode: "test",
       store: { transaction: fn => this.ctx.storage.transactionSync(() => fn({
@@ -127,6 +132,30 @@ export class PaymentConnection extends DurableObject<Env> {
       providerId: (this.env.PAYMENT_PROVIDER as string) === "authorize_net" ? "authorize_net" : "stripe",
       authorizeNetMerchantId: (this.env.AUTHORIZE_NET_MERCHANT_ID as string) || this.env.AUTHORIZE_NET_API_LOGIN_ID,
     });
+  }
+  private meteredScope(initialUsed = 0) {
+    const meter = createSandboxCallMeter(AUTHORIZE_NET_SANDBOX_CALL_LIMIT, initialUsed);
+    const rawSql = this.ctx.storage.sql;
+    const sql = {
+      exec: <T extends Record<string, SqlStorageValue> = Record<string, SqlStorageValue>>(
+        query: string,
+        ...bindings: unknown[]
+      ) => {
+        meter.charge("sql");
+        return rawSql.exec<T>(query, ...bindings);
+      },
+    } as SqlStorage;
+    const alarmStorage = {
+      getAlarm: () => {
+        meter.charge("alarm.get");
+        return this.ctx.storage.getAlarm();
+      },
+      setAlarm: (at: number) => {
+        meter.charge("alarm.set");
+        return this.ctx.storage.setAlarm(at);
+      },
+    };
+    return { meter, sql, alarmStorage };
   }
   private checkout(returnPages?: ReturnPages, playground = false) {
     const sql = this.ctx.storage.sql;
@@ -192,8 +221,7 @@ export class PaymentConnection extends DurableObject<Env> {
     return this.checkout(undefined, true).lookupAttemptFor(principal, row.attemptId);
   }
   /** Deletes playground checkout records and rate-limit hits older than the retention window. */
-  purgePlayground(now = Date.now()): number {
-    const sql = this.ctx.storage.sql;
+  purgePlayground(now = Date.now(), sql: SqlStorage = this.ctx.storage.sql): number {
     const cutoff = now - PLAYGROUND_RETENTION_MS;
     return this.ctx.storage.transactionSync(() => {
       const stale = sql.exec<{ attemptId: string }>("SELECT attempt_id AS attemptId FROM playground_attempts WHERE created_at<=?", cutoff).toArray();
@@ -207,77 +235,232 @@ export class PaymentConnection extends DurableObject<Env> {
   }
   async alarm() {
     const now = Date.now();
-    this.purgePlayground(now);
-    await this.recheckOpenTries(now);
-    await this.scheduleAlarm(now);
+    const { meter, sql, alarmStorage } = this.meteredScope();
+    this.purgePlayground(now, sql);
+    await this.recheckOpenTries(now, meter, sql);
+    if (meter.canAdmit(3)) await this.scheduleAlarm(now, sql, alarmStorage);
   }
-  /** One alarm serves the playground's purge and Authorize.net's open tries, whichever is due first. */
-  private async scheduleAlarm(now = Date.now()) {
-    const sql = this.ctx.storage.sql;
-    const oldest = sql.exec<{ oldest: number | null }>("SELECT MIN(created_at) AS oldest FROM playground_attempts").toArray()[0]?.oldest;
-    const open = sql.exec<{ next: number | null }>("SELECT MIN(next_at) AS next FROM authorize_net_open_tries").toArray()[0]?.next;
-    const due = [typeof oldest === "number" ? oldest + PLAYGROUND_RETENTION_MS : null, open ?? null].filter((at): at is number => typeof at === "number");
+  /** One alarm serves the playground's purge, Authorize.net's open tries, and untracked pending paidTwice alerts, whichever is due first. */
+  private async scheduleAlarm(
+    now = Date.now(),
+    sql: SqlStorage = this.ctx.storage.sql,
+    alarmStorage: Pick<DurableObjectStorage, "getAlarm" | "setAlarm"> = this.ctx.storage,
+  ) {
+    const row = sql.exec<{ oldest: number | null; open: number | null; hasUntrackedNotify: number }>(
+      `SELECT
+        (SELECT MIN(created_at) FROM playground_attempts) AS oldest,
+        (SELECT MIN(next_at) FROM authorize_net_open_tries) AS open,
+        EXISTS (
+          SELECT 1 FROM authorize_net_attempts a
+          WHERE json_array_length(json_extract(a.value, '$.pendingPaidTwice')) > 0
+            AND NOT EXISTS (SELECT 1 FROM authorize_net_open_tries o WHERE o.attempt_id = a.attempt_id)
+        ) AS hasUntrackedNotify`,
+    ).toArray()[0];
+    const due = [
+      typeof row?.oldest === "number" ? row.oldest + PLAYGROUND_RETENTION_MS : null,
+      row?.open ?? null,
+      row?.hasUntrackedNotify ? now + 1000 : null,
+    ].filter((at): at is number => typeof at === "number");
     if (!due.length) return;
     const at = Math.max(now + 1000, Math.min(...due));
-    const current = await this.ctx.storage.getAlarm();
-    if (current === null || current > at || current <= now) await this.ctx.storage.setAlarm(at);
+    const current = await alarmStorage.getAlarm();
+    if (current === null || current > at || current <= now) await alarmStorage.setAlarm(at);
   }
-  /** Keeps a paid checkout with an open try on the alarm's list, or takes it off once none is left. */
-  private async noteOpenTries(siteId: string, attemptId: string, port: { openTries(attemptId: string): string[] }) {
-    const sql = this.ctx.storage.sql, owner = this.checkoutOwner(attemptId);
-    if (!owner || !port.openTries(attemptId).length) {
-      sql.exec("DELETE FROM authorize_net_open_tries WHERE attempt_id=?", attemptId);
+  /** Keeps a paid checkout with an open try or pending paidTwice alert on the alarm's list, or takes it off once none is left. */
+  private async noteOpenTries(
+    siteId: string,
+    attemptId: string,
+    tracker: {
+      needsAlarm(): boolean;
+      wroteOpenOrPending(): boolean;
+      owner(): string | null;
+      meter: SandboxCallMeter;
+      sql: SqlStorage;
+      alarmStorage: Pick<DurableObjectStorage, "getAlarm" | "setAlarm">;
+    },
+  ) {
+    const { meter, sql, alarmStorage } = tracker;
+    const owner = tracker.owner();
+    if (!owner || !tracker.needsAlarm()) {
+      if (meter.canAdmit(1)) sql.exec("DELETE FROM authorize_net_open_tries WHERE attempt_id=?", attemptId);
       return;
     }
-    sql.exec("INSERT OR IGNORE INTO authorize_net_open_tries (attempt_id,site_id,next_at,tries,owner_account) VALUES (?,?,?,0,?)", attemptId, siteId, Date.now() + OPEN_TRY_FIRST_DELAY_MS, owner);
-    await this.scheduleAlarm();
+    if (!tracker.wroteOpenOrPending() && meter.canAdmit(1)) {
+      sql.exec(
+        "INSERT OR IGNORE INTO authorize_net_open_tries (attempt_id,site_id,next_at,tries,owner_account) VALUES (?,?,?,0,?)",
+        attemptId, siteId, Date.now() + OPEN_TRY_FIRST_DELAY_MS, owner,
+      );
+    }
+    if (meter.canAdmit(3)) await this.scheduleAlarm(Date.now(), sql, alarmStorage);
   }
-  /** Reads each due open try again, backing off up to a day between reads, and gives up after OPEN_TRY_READS. */
-  private async recheckOpenTries(now: number) {
-    const sql = this.ctx.storage.sql;
+  /** Reads due open tries and untracked pending paidTwice alerts within the shared 30-call meter, fairly rotating across attempts. */
+  private async recheckOpenTries(now: number, meter: SandboxCallMeter, sql: SqlStorage) {
+    const alarmEndReserve = 4;
+    if (!meter.canAdmit(1 + alarmEndReserve)) return;
     const due = sql.exec<{ attemptId: string; siteId: string; tries: number; owner: string }>(
-      "SELECT attempt_id AS attemptId, site_id AS siteId, tries, owner_account AS owner FROM authorize_net_open_tries WHERE next_at<=? ORDER BY next_at LIMIT ?", now, OPEN_TRY_BATCH,
+      "SELECT attempt_id AS attemptId, site_id AS siteId, tries, owner_account AS owner FROM authorize_net_open_tries WHERE next_at<=? ORDER BY next_at ASC, attempt_id ASC LIMIT ?",
+      now, OPEN_TRY_BATCH,
     ).toArray();
-    for (const row of due) {
-      // Work for a connection that is gone, replaced, or now owned by another account, is dropped before Authorize.net is asked.
-      if (this.checkoutOwner(row.attemptId) !== row.owner) {
-        sql.exec("DELETE FROM authorize_net_open_tries WHERE attempt_id=?", row.attemptId);
+    const pendingNotifyRows = meter.canAdmit(1 + alarmEndReserve)
+      ? sql.exec<{ attemptId: string; siteId: string | null }>(
+          `SELECT a.attempt_id AS attemptId, json_extract(a.value, '$.siteId') AS siteId
+           FROM authorize_net_attempts a
+           WHERE json_array_length(json_extract(a.value, '$.pendingPaidTwice')) > 0
+             AND NOT EXISTS (SELECT 1 FROM authorize_net_open_tries o WHERE o.attempt_id = a.attempt_id)
+           ORDER BY a.attempt_id ASC LIMIT ?`,
+          OPEN_TRY_BATCH,
+        ).toArray()
+      : [];
+    const seenIds = new Set(due.map(row => row.attemptId));
+    const queue: Array<{ attemptId: string; siteId: string; tries: number; owner: string | null; discoveredNotify: boolean }> = [
+      ...due.map(row => ({ ...row, discoveredNotify: false })),
+      ...pendingNotifyRows
+        .filter(row => !seenIds.has(row.attemptId))
+        .map(row => ({ attemptId: row.attemptId, siteId: row.siteId ?? "", tries: 0, owner: null, discoveredNotify: true })),
+    ];
+    if (queue.length === 0) return;
+
+    const perAttemptOverhead = 10;
+    const fairSlice = queue.length > 1
+      ? Math.max(1, Math.min(OPEN_TRY_MULTI_SLICE, Math.floor(Math.max(1, meter.remaining() - alarmEndReserve - queue.length * perAttemptOverhead) / queue.length)))
+      : undefined;
+
+    const connRow = sql.exec<{ value: string }>("SELECT value FROM connection_state WHERE id=1").toArray()[0];
+    type ConnSnapshot = { owner?: { accountId?: unknown }; providerId?: unknown; mode?: unknown; bindingRef?: unknown };
+    let conn: ConnSnapshot | null = null;
+    try { conn = connRow ? JSON.parse(connRow.value) as ConnSnapshot : null; } catch { conn = null; }
+
+    for (const row of queue) {
+      if (!meter.canAdmit(6 + alarmEndReserve)) break;
+      const checkoutRow = sql.exec<{ value: string }>("SELECT value FROM authorize_net_attempts WHERE attempt_id=?", row.attemptId).toArray()[0];
+      let checkout: AuthorizeNetAttemptRecord | null = null;
+      try { checkout = checkoutRow ? JSON.parse(checkoutRow.value) as AuthorizeNetAttemptRecord : null; } catch { checkout = null; }
+      const currentOwner = conn?.providerId === "authorize_net" && conn.mode === "test" &&
+        typeof conn.owner?.accountId === "string" && typeof conn.bindingRef === "string" &&
+        checkout?.bindingRef === conn.bindingRef
+        ? conn.owner.accountId
+        : null;
+
+      if (!row.discoveredNotify && currentOwner !== row.owner) {
+        if (meter.canAdmit(1 + alarmEndReserve)) sql.exec("DELETE FROM authorize_net_open_tries WHERE attempt_id=?", row.attemptId);
+        if (checkout?.pendingPaidTwice?.length && meter.canAdmit(1 + alarmEndReserve)) {
+          const { pendingPaidTwice: _dropped, ...rest } = checkout;
+          sql.exec("UPDATE authorize_net_attempts SET value=? WHERE attempt_id=?", JSON.stringify(rest), row.attemptId);
+        }
         continue;
       }
-      const port = this.authorizeNetCheckout(row.siteId);
-      const done = await port.recheck(row.attemptId).catch(() => false);
-      if (done || row.tries + 1 >= OPEN_TRY_READS) {
+      if (row.discoveredNotify && (!currentOwner || !row.siteId)) {
+        if (checkout?.pendingPaidTwice?.length && meter.canAdmit(1 + alarmEndReserve)) {
+          const { pendingPaidTwice: _dropped, ...rest } = checkout;
+          sql.exec("UPDATE authorize_net_attempts SET value=? WHERE attempt_id=?", JSON.stringify(rest), row.attemptId);
+        }
+        continue;
+      }
+
+      const { port, tracker } = this.authorizeNetCheckout(row.siteId, undefined, undefined, { meter, sql, initialConn: conn, skipAutoOpenTries: true });
+      const done = await port.recheck(row.attemptId, fairSlice !== undefined ? { maxReads: fairSlice } : undefined).catch(() => false);
+      if (!meter.canAdmit(1 + (alarmEndReserve - 1))) break;
+
+      const hasPendingNotify = tracker.hasPendingNotify();
+      if (done || (row.tries + 1 >= OPEN_TRY_READS && !hasPendingNotify)) {
         sql.exec("DELETE FROM authorize_net_open_tries WHERE attempt_id=?", row.attemptId);
         if (!done) console.warn("[payments] an Authorize.net try stayed unreadable; check the checkout in Authorize.net by hand", { attemptId: row.attemptId });
       } else {
-        sql.exec("UPDATE authorize_net_open_tries SET tries=?, next_at=? WHERE attempt_id=?", row.tries + 1,
-          now + Math.min(OPEN_TRY_FIRST_DELAY_MS * 2 ** (row.tries + 1), OPEN_TRY_MAX_DELAY_MS), row.attemptId);
+        const nextAt = now + Math.min(OPEN_TRY_FIRST_DELAY_MS * 2 ** (row.tries + 1), OPEN_TRY_MAX_DELAY_MS);
+        sql.exec(
+          "INSERT INTO authorize_net_open_tries (attempt_id,site_id,next_at,tries,owner_account) VALUES (?,?,?,?,?) ON CONFLICT(attempt_id) DO UPDATE SET tries=excluded.tries, next_at=excluded.next_at",
+          row.attemptId, row.siteId, nextAt, row.tries + 1, currentOwner!,
+        );
       }
     }
   }
-  private authorizeNetCheckout(siteId: string, returnPages?: ReturnPages, origin?: string) {
-    const sql = this.ctx.storage.sql;
+  private authorizeNetCheckout(
+    siteId: string,
+    returnPages?: ReturnPages,
+    origin?: string,
+    scope?: {
+      meter: SandboxCallMeter;
+      sql: SqlStorage;
+      alarmStorage?: Pick<DurableObjectStorage, "getAlarm" | "setAlarm">;
+      initialConn?: { owner?: { accountId?: unknown }; providerId?: unknown; mode?: unknown; bindingRef?: unknown } | null;
+      skipAutoOpenTries?: boolean;
+    },
+  ) {
+    const active = scope ?? this.meteredScope();
+    const { meter, sql } = active;
+    const alarmStorage = active.alarmStorage ?? {
+      getAlarm: () => { meter.charge("alarm.get"); return this.ctx.storage.getAlarm(); },
+      setAlarm: (at: number) => { meter.charge("alarm.set"); return this.ctx.storage.setAlarm(at); },
+    };
+    const endpoints = authorizeNetEndpoints("test");
     const gateway = createAuthorizeNetGateway({
       apiLoginId: this.env.AUTHORIZE_NET_API_LOGIN_ID,
       transactionKey: this.env.AUTHORIZE_NET_TRANSACTION_KEY,
       merchantCurrency: "USD",
       mode: "test",
+      transport: createAuthorizeNetFetchTransport({
+        endpoint: endpoints.api,
+        fetch: (url, init) => {
+          meter.charge("gateway.fetch");
+          return fetch(url, init);
+        },
+      }),
     });
-    return createAuthorizeNetPaymentPort({
+
+    type ConnSnapshot = { owner?: { accountId?: unknown }; providerId?: unknown; mode?: unknown; bindingRef?: unknown };
+    let cachedConn: ConnSnapshot | null | undefined = scope?.initialConn;
+    const getConn = () => {
+      if (cachedConn !== undefined) return cachedConn;
+      const row = sql.exec<{ value: string }>("SELECT value FROM connection_state WHERE id=1").toArray()[0];
+      try { cachedConn = row ? JSON.parse(row.value) as ConnSnapshot : null; } catch { cachedConn = null; }
+      return cachedConn;
+    };
+    const ownerForRecord = (record: Pick<AuthorizeNetAttemptRecord, "bindingRef"> | null): string | null => {
+      if (!record) return null;
+      if (cachedConn === undefined && !meter.canAdmit(1)) return null;
+      const conn = getConn();
+      return conn?.providerId === "authorize_net" && conn.mode === "test" &&
+        typeof conn.owner?.accountId === "string" && typeof conn.bindingRef === "string" &&
+        record.bindingRef === conn.bindingRef
+        ? conn.owner.accountId
+        : null;
+    };
+
+    let lastRecord: AuthorizeNetAttemptRecord | null = null;
+    let wroteOpenOrPendingFlag = false;
+
+    const port = createAuthorizeNetPaymentPort({
       gateway,
       siteId,
-      hostedUrl: authorizeNetEndpoints("test").hosted,
+      hostedUrl: endpoints.hosted,
       returnUrl: returnPages?.successUrl,
       cancelUrl: returnPages?.cancelUrl,
       payPageUrl: origin ? `${origin}${authorizeNetPayPagePath(siteId)}` : undefined,
+      meter,
+      meterManagedByHost: true,
       store: {
         transaction: fn => this.ctx.storage.transactionSync(() => fn({
           read: attemptId => {
             const row = sql.exec<{ value: string }>("SELECT value FROM authorize_net_attempts WHERE attempt_id=?", attemptId).toArray()[0];
-            return row ? JSON.parse(row.value) : null;
+            const parsed = row ? JSON.parse(row.value) as AuthorizeNetAttemptRecord : null;
+            lastRecord = parsed;
+            return parsed;
           },
           write: (attemptId, value) => {
+            lastRecord = value;
             sql.exec("INSERT INTO authorize_net_attempts (attempt_id,value) VALUES (?,?) ON CONFLICT(attempt_id) DO UPDATE SET value=excluded.value", attemptId, JSON.stringify(value));
+            const hasPendingNotify = Boolean(value.pendingPaidTwice?.length);
+            const hasOpen = Boolean(value.paidId && authorizeNetOpenTries(value).length > 0);
+            if (!scope?.skipAutoOpenTries && (hasPendingNotify || hasOpen)) {
+              const owner = ownerForRecord(value);
+              if (owner) {
+                wroteOpenOrPendingFlag = true;
+                sql.exec(
+                  "INSERT OR IGNORE INTO authorize_net_open_tries (attempt_id,site_id,next_at,tries,owner_account) VALUES (?,?,?,0,?)",
+                  attemptId, value.siteId ?? siteId, hasPendingNotify ? Date.now() + 1000 : Date.now() + OPEN_TRY_FIRST_DELAY_MS, owner,
+                );
+              }
+            }
           },
           readByShortRef: shortRef => {
             const row = sql.exec<{ attemptId: string }>(
@@ -302,24 +485,56 @@ export class PaymentConnection extends DurableObject<Env> {
           },
         })),
       },
-      paidTwice: (attemptId, record) => {
+      paidTwice: (attemptId, record, notice) => {
         // Kept only while the connection the checkout was opened under still stands, and only for its account.
-        const owner = this.checkoutOwner(attemptId);
+        const owner = ownerForRecord(record);
         if (!owner) return;
+        const txId = notice?.transactionId;
+        const allPaidIds = [record.paidId, ...(record.alsoPaid ?? [])].filter((id): id is string => typeof id === "string" && id.length > 0);
+        // Receiver-side durable deduplication by (attemptId, transactionId): a retry after receiver commit
+        // and pre-ack crash performs zero duplicate writes.
+        const existing = sql.exec<{ ids: string }>(
+          "SELECT transaction_ids AS ids FROM authorize_net_paid_twice WHERE attempt_id=?",
+          attemptId,
+        ).toArray()[0];
+        if (existing) {
+          let existingIds: string[] = [];
+          try { existingIds = JSON.parse(existing.ids) as string[]; } catch { existingIds = []; }
+          if (txId && existingIds.includes(txId)) return;
+          if (!txId && allPaidIds.every(id => existingIds.includes(id))) return;
+          const mergedIds = [...new Set([...existingIds, ...allPaidIds])];
+          sql.exec(
+            "UPDATE authorize_net_paid_twice SET transaction_ids=? WHERE attempt_id=?",
+            JSON.stringify(mergedIds),
+            attemptId,
+          );
+          return;
+        }
         sql.exec(
-          "INSERT INTO authorize_net_paid_twice (attempt_id,transaction_ids,amount_minor,noticed_at,owner_account) VALUES (?,?,?,?,?) ON CONFLICT(attempt_id) DO UPDATE SET transaction_ids=excluded.transaction_ids",
-          attemptId, JSON.stringify([record.paidId, ...(record.alsoPaid ?? [])]), record.amountMinor ?? "", Date.now(), owner,
+          "INSERT INTO authorize_net_paid_twice (attempt_id,transaction_ids,amount_minor,noticed_at,owner_account) VALUES (?,?,?,?,?)",
+          attemptId, JSON.stringify(allPaidIds), record.amountMinor ?? "", Date.now(), owner,
         );
       },
     });
+    return {
+      port,
+      tracker: {
+        needsAlarm: () => Boolean(lastRecord && ((lastRecord.pendingPaidTwice?.length ?? 0) > 0 || (lastRecord.paidId && authorizeNetOpenTries(lastRecord).length > 0))),
+        hasPendingNotify: () => Boolean(lastRecord?.pendingPaidTwice?.length),
+        wroteOpenOrPending: () => wroteOpenOrPendingFlag,
+        owner: () => ownerForRecord(lastRecord),
+        meter,
+        sql,
+        alarmStorage,
+      },
+    };
   }
   /**
    * The account a checkout belongs to: the owner of this store's Authorize.net connection, but only while it is the
    * connection the checkout was opened under. Every connection gets a new binding, so after a reconnect or a new owner
    * the checkout has none, as its lookups already do, and no late notice or queued read acts for it.
    */
-  private checkoutOwner(attemptId: string): string | null {
-    const sql = this.ctx.storage.sql;
+  private checkoutOwner(attemptId: string, sql: SqlStorage = this.ctx.storage.sql): string | null {
     const read = (query: string, ...binds: unknown[]) => {
       const row = sql.exec<{ value: string }>(query, ...binds).toArray()[0];
       try { return row ? JSON.parse(row.value) as Record<string, unknown> : null; } catch { return null; }
@@ -430,22 +645,36 @@ export class PaymentConnection extends DurableObject<Env> {
     // The playground creates sessions only through playgroundEnsureSession (rate limited).
     if (isPlayground(principal)) throw new CheckoutError("binding_mismatch");
     if ((this.env.PAYMENT_PROVIDER as string) === "authorize_net") {
-      const binding = await this.connection().checkoutBinding(principal, request.bindingRef);
+      const { meter, sql, alarmStorage } = this.meteredScope();
+      const binding = await this.connection(sql).checkoutBinding(principal, request.bindingRef);
       if (!binding || binding.providerId !== "authorize_net") return { outcome: "unknown" as const };
-      const port = this.authorizeNetCheckout(principal.siteId, storeReturnPages(principal, "authorize_net"), origin);
-      try { return this.notePaid(principal, request, await port.ensureSession(request)); }
-      finally { await this.noteOpenTries(principal.siteId, request.attemptId, port); }
+      const initialConn = { owner: principal, providerId: binding.providerId, mode: binding.mode, bindingRef: binding.bindingRef };
+      const { port, tracker } = this.authorizeNetCheckout(principal.siteId, storeReturnPages(principal, "authorize_net"), origin, { meter, sql, alarmStorage, initialConn });
+      try {
+        const outcome = await port.ensureSession(request);
+        if (outcome.outcome === "paid" && meter.canAdmit(1)) this.recordPaid(binding, outcome, sql);
+        return outcome;
+      } finally {
+        await this.noteOpenTries(principal.siteId, request.attemptId, tracker);
+      }
     }
     return this.notePaid(principal, request, await this.checkout(storeReturnPages(principal, "stripe")).ensureSessionFor(principal, request));
   }
   async lookup(principal: Principal, request: PaymentRequest) {
     if (isPlayground(principal)) return this.playgroundLookup(principal, request);
     if ((this.env.PAYMENT_PROVIDER as string) === "authorize_net") {
-      const binding = await this.connection().existingBinding(principal, request.bindingRef);
+      const { meter, sql, alarmStorage } = this.meteredScope();
+      const binding = await this.connection(sql).existingBinding(principal, request.bindingRef);
       if (!binding || binding.providerId !== "authorize_net") return { outcome: "unknown" as const };
-      const port = this.authorizeNetCheckout(principal.siteId);
-      try { return this.notePaid(principal, request, await port.lookup(request)); }
-      finally { await this.noteOpenTries(principal.siteId, request.attemptId, port); }
+      const initialConn = { owner: principal, providerId: binding.providerId, mode: binding.mode, bindingRef: binding.bindingRef };
+      const { port, tracker } = this.authorizeNetCheckout(principal.siteId, undefined, undefined, { meter, sql, alarmStorage, initialConn });
+      try {
+        const outcome = await port.lookup(request);
+        if (outcome.outcome === "paid" && meter.canAdmit(1)) this.recordPaid(binding, outcome, sql);
+        return outcome;
+      } finally {
+        await this.noteOpenTries(principal.siteId, request.attemptId, tracker);
+      }
     }
     return this.notePaid(principal, request, await this.checkout().lookupFor(principal, request));
   }
@@ -459,9 +688,13 @@ export class PaymentConnection extends DurableObject<Env> {
     if (binding) this.recordPaid(binding, outcome);
     return outcome;
   }
-  private recordPaid(binding: CheckoutBinding, outcome: Extract<PaymentOutcome, { outcome: "paid" }>): void {
+  private recordPaid(
+    binding: CheckoutBinding,
+    outcome: Extract<PaymentOutcome, { outcome: "paid" }>,
+    sql: SqlStorage = this.ctx.storage.sql,
+  ): void {
     if (binding.mode !== "test") return;
-    this.ctx.storage.sql.exec(
+    sql.exec(
       "INSERT OR IGNORE INTO paid_test_checkouts (attempt_id,binding_ref,provider,account_ref,amount_minor,currency,paid_at) VALUES (?,?,?,?,?,?,?)",
       outcome.attemptId, binding.bindingRef, binding.providerId, receivingAccount(binding), outcome.total.minor, outcome.total.currency, Date.now(),
     );
@@ -646,14 +879,16 @@ export class PaymentConnection extends DurableObject<Env> {
   }
   /** The shopper's visit to the Authorize.net pay page; the session segment is the only credential. */
   async authorizeNetPayPage(siteId: string, sessionId: string) {
-    const port = this.authorizeNetCheckout(siteId), attemptId = payPageAttemptId(sessionId);
+    const { meter, sql, alarmStorage } = this.meteredScope();
+    const { port, tracker } = this.authorizeNetCheckout(siteId, undefined, undefined, { meter, sql, alarmStorage });
+    const attemptId = payPageAttemptId(sessionId);
     let page: Awaited<ReturnType<typeof port.payPage>> | undefined;
     // Only a visit whose session the pay page accepted may queue reads of Authorize.net.
     try { return page = await port.payPage(sessionId); }
-    finally { if (attemptId && page && page.action !== "not_found") await this.noteOpenTries(siteId, attemptId, port); }
+    finally { if (attemptId && page && page.action !== "not_found") await this.noteOpenTries(siteId, attemptId, tracker); }
   }
   async receiveAuthorizeNetWebhook(payload: Uint8Array, signature: string, eventId: string, siteId: string): Promise<{ ignored?: boolean }> {
-    const sql = this.ctx.storage.sql;
+    const { meter, sql, alarmStorage } = this.meteredScope();
     const seen = new Set(sql.exec<{ eventId: string }>("SELECT event_id AS eventId FROM authorize_net_webhook_events").toArray().map(row => row.eventId));
     let ignored = false;
     await createAuthorizeNetWebhookHandler({
@@ -700,7 +935,7 @@ export class PaymentConnection extends DurableObject<Env> {
         if ((await authorizeNetStoreTag(stored.siteId)) !== parsed.storeTag) {
           throw new AuthorizeNetWebhookError("site_mismatch");
         }
-        const port = this.authorizeNetCheckout(siteId);
+        const { port, tracker } = this.authorizeNetCheckout(siteId, undefined, undefined, { meter, sql, alarmStorage });
         if (event.transactionId) port.recordTransaction(attemptId, event.transactionId);
         // Authorize.net notifications are only reconciliation hints. The
         // authoritative lookup remains the checkout port's getTransaction.
@@ -714,9 +949,9 @@ export class PaymentConnection extends DurableObject<Env> {
         );
         // A try notified after the checkout was paid is read now, so a second payment reaches the owner: only while
         // the connection the checkout was opened under stands, so a replaced connection's account never sees it.
-        if (event.transactionId && this.checkoutOwner(attemptId)) {
+        if (event.transactionId && this.checkoutOwner(attemptId, sql)) {
           try { await port.checkLateTry(attemptId, event.transactionId); }
-          finally { await this.noteOpenTries(siteId, attemptId, port); }
+          finally { await this.noteOpenTries(siteId, attemptId, tracker); }
         }
       },
     })(payload, signature, eventId);
@@ -783,7 +1018,8 @@ const PAID_TWICE_SHOWN = 10;
 const OPEN_TRY_FIRST_DELAY_MS = 5 * 60 * 1000;
 const OPEN_TRY_MAX_DELAY_MS = 24 * 60 * 60 * 1000;
 const OPEN_TRY_READS = 12;
-const OPEN_TRY_BATCH = 20;
+const OPEN_TRY_BATCH = 10;
+const OPEN_TRY_MULTI_SLICE = 6;
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
