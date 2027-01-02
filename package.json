@@ -1,6 +1,6 @@
 {
   "name": "@dinkuskit/payments",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "The open-source payment-provider plugin for EmDash commerce sites",
   "type": "module",
   "engines": {
