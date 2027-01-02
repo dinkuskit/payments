@@ -1,5 +1,33 @@
 # @dinkuskit/payments
 
+## 0.8.0
+
+### Minor Changes
+
+- [#187](https://github.com/dinkuskit/payments/pull/187) [`a063bac`](https://github.com/dinkuskit/payments/commit/a063bac1655243ac8c670c87d3dd43a10f3ade42) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Add idempotent Stripe `0s` `settlement/cancel`, Authorize.net `AcceptUI.js` SAQ-A lightbox (`publicClientKey` auto-discovery + lazy backfill, `settlement/submit`, `0s` `settlement/cancel`, and safe `20m` legacy `Accept Hosted` drain), and drain-on-switch `provider_keys` retention (`{ active, draining }` with auto-retire and explicit `Remove draining key` override).
+
+- [#197](https://github.com/dinkuskit/payments/pull/197) [`6a0bef8`](https://github.com/dinkuskit/payments/commit/6a0bef8d8def28c6e0002286c8faf495a527a56e) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Add versioned `settlement/capabilities` protocol preflight, atomic idempotent pre-creation `settlement/cancel` tombstones that permanently fence late `settlement/start` calls with `not-created` evidence while preserving `UNKNOWN_ATTEMPT` probes on `settlement/verify`, and strict `displayedTotal`/`idempotencyKey` validation on `settlement/submit`.
+
+- [#199](https://github.com/dinkuskit/payments/pull/199) [`2357424`](https://github.com/dinkuskit/payments/commit/23574249b660c563a5751e36b80249df77fb267d) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Add two read-only EmDash MCP tools for Editors and Administrators to check recorded payment status and gross USD sales without contacting a processor. Shorten Payment settings guidance to keep the sandbox within its byte budget.
+
+- [#200](https://github.com/dinkuskit/payments/pull/200) [`b9b8139`](https://github.com/dinkuskit/payments/commit/b9b8139852cda1fba6af3d8428888c538d67ba0d) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Reduce the Registry backend size by sharing repeated strings and property names at build time and consolidating duplicate payment handling logic.
+
+- [#188](https://github.com/dinkuskit/payments/pull/188) [`6c61906`](https://github.com/dinkuskit/payments/commit/6c61906ba7be4de841cd3b6062e3e8c3360dba67) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Exercise a single-offer Buy button and a gross Sales list in test mode on sites without Commerce. The standalone helpers are internal and leave the installed plugin unchanged.
+
+### Patch Changes
+
+- [#195](https://github.com/dinkuskit/payments/pull/195) [`5e3208c`](https://github.com/dinkuskit/payments/commit/5e3208cafa13f267962c01bbf057d7f2215662b4) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Classify Authorize.net $0 settlements, provisional holds, and `settlementError` as non-terminal `unknown`, persist bounded terminal try dispositions with single-pass `settle()` and CAS guards, enforce an invocation-wide 30-call sandbox meter with fair alarm rotation and 20-item overflow protection, and make `paidTwice` notifications durably idempotent and alarm-discoverable.
+
+- [#196](https://github.com/dinkuskit/payments/pull/196) [`1a19117`](https://github.com/dinkuskit/payments/commit/1a191171c3c37415dcdd7da16d36ecd14afb8e8e) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Resolve candidate ledger keys via bounded `getMany` batches and persist typed Stripe/order-scan recovery continuations within EmDash's 30-call bridge budget, validate exact capture identities before recording Authorize.net voids with fenced `paid_twice` wake delivery, and separate Authorize.net discovery vs. verified settlement watermarks with bounded spill and gap repair.
+
+- [#194](https://github.com/dinkuskit/payments/pull/194) [`1b4f416`](https://github.com/dinkuskit/payments/commit/1b4f4168d3cd8da536ae9e829093cdb105a974b9) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Batch ledger lookups, deduplicate invoice reference queries, and persist mid-page resume state in the Authorize.net sweep so large transaction pages stay within EmDash's 30-call sandbox bridge limit across ticks.
+
+- [#183](https://github.com/dinkuskit/payments/pull/183) [`f175350`](https://github.com/dinkuskit/payments/commit/f1753509ef57abdc78c023935475da115c9e4cd5) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Fix npm package entrypoints (`main`, `types`, `exports`), declare `peerDependencies` and `engines`, omit Wrangler dry-run worker artifacts and duplicate build directories from the published tarball while including `emdash-plugin.jsonc`, move unused runtime dependencies (`stripe`, `jose`) to `devDependencies`, and update README links and usage instructions.
+
+- [#189](https://github.com/dinkuskit/payments/pull/189) [`6b565d4`](https://github.com/dinkuskit/payments/commit/6b565d4edbcb707d32a9a4332c9a7bc60802b868) Thanks [@saarius](https://github.com/saarius)! - After a failed Authorize.net payment lookup, Payments now checks for a refund you made in the Merchant Interface before trying to issue its own.
+
+- [#185](https://github.com/dinkuskit/payments/pull/185) [`460d17e`](https://github.com/dinkuskit/payments/commit/460d17e4512f044dbd036e64f9cab58fc1566f48) Thanks [@saarius](https://github.com/saarius)! - Payment settings now lists test orders separately from live orders, even after you switch accounts. A failed test refund no longer tells you to pay a shopper back.
+
 ## 0.7.0
 
 ### Minor Changes
